@@ -14,10 +14,10 @@ index 416d75d..9018661 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/sagit_thermal.c b/bsd/dev/sagit_thermal.c
 new file mode 100644
-index 0000000..a71c02c
+index 0000000..d7d141c
 --- /dev/null
 +++ b/bsd/dev/sagit_thermal.c
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,181 @@
 +/*
 + * SAGIT (Xiaomi Mi 6, MSM8998): temperatures on the console and a software throttle. Everything is off without its boot-arg.
 + *
@@ -31,6 +31,7 @@ index 0000000..a71c02c
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
 +#include <sys/systm.h>
++#include <mach/thread_act.h>
 +#include <kern/clock.h>
 +#include <kern/thread.h>
 +#include <kern/sched_prim.h>
@@ -146,7 +147,7 @@ index 0000000..a71c02c
 +			if (want != level) {
 +				level = want;
 +				sched_perfcontrol_update_recommended_cores(mask[level]);
-+				printf("SAGIT THROTTLE: hottest %d.%d C, now using %s\n", hot / 10, ABS(hot) % 10, what[level]);
++				printf("SAGIT THROTTLE: hottest %d.%d C, now using %s\n", hot / 10, (hot < 0 ? -hot : hot) % 10, what[level]);
 +			}
 +		}
 +		if (print_s && second % print_s == 0) {
