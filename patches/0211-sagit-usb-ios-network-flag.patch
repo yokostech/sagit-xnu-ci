@@ -1,0 +1,14 @@
+Build the USB network driver with the same IONetworkingFamily class layout as the rest
+
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index ac11cb3..dcfd2c2 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -66,6 +66,7 @@ SAILFISH_NET_FILES = IOEthernetController IOEthernetInterface IOKernelDebugger \
+ $(foreach f,$(SAILFISH_NET_FILES),$(eval $(f).cpo_CFLAGS_ADD += -D__PRIVATE_SPI__))
+ $(foreach f,$(SAILFISH_NET_FILES),$(eval $(f).cpo_INCFLAGS = -I$(SRCROOT)/bsd -I$(SRCROOT)/iokit/IOKit/network))
+ SailfishWLAN.cpo_CFLAGS_ADD += -D__PRIVATE_SPI__
++SagitUSBNet.cpo_CFLAGS_ADD += -D__PRIVATE_SPI__
+ 
+ #
+ # Diagnostic opt-outs.  We need to make this list empty.
