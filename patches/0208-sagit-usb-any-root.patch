@@ -1,0 +1,36 @@
+SAGIT: sagit_usb also works with other roots than UFS.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 254b45d..f19c075 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -95,8 +95,13 @@ sweet_usb_probe(void)
+ 
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
++	static bool once;
+ 	(void)PE_parse_boot_argn("sagit_usb", &sagit_usb, sizeof(sagit_usb));
+ 	if (sagit_usb) {
++		if (once) {
++			return;
++		}
++		once = true;
+ 		enabled = (int)sagit_usb;
+ 	}
+ 	if (!enabled) {
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index bd7ec2e..af969a1 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -781,6 +781,11 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		extern void sagit_wled_init(void), sagit_info_init(void);       // both off without their boot-args
+ 		sagit_wled_init();
+ 		sagit_info_init();
++		uint32_t sagit_usb = 0;
++		if (PE_parse_boot_argn("sagit_usb", &sagit_usb, sizeof(sagit_usb)) && sagit_usb) {
++			extern void sweet_usb_probe(void);
++			sweet_usb_probe();              // with any root: runs only once
++		}
+ 	}
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
