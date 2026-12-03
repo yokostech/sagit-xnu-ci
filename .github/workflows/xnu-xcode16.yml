@@ -23,7 +23,7 @@ jobs:
       MACHINE_CONFIG: SWEET
       # Shown in the kernel's version line, so on the phone's screen too.
       KERNEL_BUILDER: XCODE16
-      KERNEL_BUILD_OBJROOT: xnu-8796.141.3-XCODE16-F4
+      KERNEL_BUILD_OBJROOT: xnu-8796.141.3-XCODE16-F5
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
