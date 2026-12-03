@@ -22,6 +22,8 @@ No iOS files, no IPSW, no Xcode, no Kernel Debug Kit, no phone firmware and no b
 
 **UFS write block.** Patch `0196` makes the kernel refuse every command that could write to the phone's storage. The build stops if that patch or the file it changes is different, or if the finished kernel lacks it.
 
+**RAM layer (patch `0198`, off by default).** With `ufsram=MiB` the kernel keeps writes to its root disk in RAM, so a read-write system can run without a single write to the phone. They are gone after a reset. The write block stays as it is.
+
 ## Result
 
 The run's `sagit-XCODE16-kernel` artifact holds `kernel.development.sweet.XCODE16`, the build log, the list of source hashes, a report and `SHA256SUMS`. If the build fails, the run page lists each different compiler error once.

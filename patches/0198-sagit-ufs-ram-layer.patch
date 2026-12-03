@@ -1,0 +1,217 @@
+SAGIT: boot-arg ufsram=MiB keeps writes to ufsroot0 in RAM. Nothing is written to the UFS, the write block (0196) is unchanged.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 59d2795..63bde13 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -19,6 +19,12 @@
+  * right before the only doorbell write and refuses anything but TEST UNIT
+  * READY and READ(10). The driver has no code for query, task management or
+  * UIC requests.
++ *
++ * SAGIT: boot-arg ufsram=MiB adds a copy-on-write layer in RAM above the
++ * driver. Writes to ufsroot0 change only that memory, and reads see them.
++ * They are gone after a reset. Nothing more can reach the device: the write
++ * block is unchanged, su.writable stays false and ufs_write_blocks() is not
++ * used.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -119,6 +125,11 @@ static struct {
+ 	int bmajor, cmajor;
+ 	dev_t bdev;
+ 	bool ready;
++	/* ufsram: RAM copies of written blocks, found by open-addressing hash */
++	uint8_t *ram;                           /* ram_max blocks, NULL: layer off */
++	uint32_t *ram_key;                      /* partition block + 1, 0: free entry */
++	uint32_t *ram_slot;
++	uint32_t ram_used, ram_max, ram_mask;
+ } su;
+ 
+ static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
+@@ -454,13 +465,110 @@ sagit_ufs_check_gpt(void)
+ 	return crc32(0, b, nent * esz) == ecrc ? 0 : EBADMSG;
+ }
+ 
++/* ---- ufsram: copy-on-write layer in RAM (all under sweet_ufs_lock) ---- */
++
++/* The RAM copy of a partition block, or NULL. *at: its hash entry, or the free one. */
++static uint8_t *
++sagit_ram_find(uint64_t block, uint32_t *at)
++{
++	uint32_t key = (uint32_t)block + 1, i = (key * 2654435761u) & su.ram_mask;
++
++	while (su.ram_key[i] != 0 && su.ram_key[i] != key) {
++		i = (i + 1) & su.ram_mask;
++	}
++	*at = i;
++	return su.ram_key[i] ? su.ram + (uint64_t)su.ram_slot[i] * UFS_BLOCK : NULL;
++}
++
++/* Put newer RAM copies over blocks just read into the bounce buffer. */
++static void
++sagit_ram_overlay(uint64_t block, uint32_t count)
++{
++	for (uint32_t i = 0; su.ram_used && i < count; i++) {
++		uint32_t at;
++		const uint8_t *page = sagit_ram_find(block + i, &at);
++		if (page) {
++			memcpy((uint8_t *)(su.dma + DMA_BOUNCE) + i * UFS_BLOCK, page, UFS_BLOCK);
++		}
++	}
++}
++
++/* Store count bytes at byte offset off of the partition. Never sends a write. */
++static int
++sagit_ram_write(uint64_t off, const uint8_t *from, uint32_t count)
++{
++	while (count) {
++		uint64_t block = off / UFS_BLOCK;
++		uint32_t skip = (uint32_t)(off % UFS_BLOCK), n = MIN(count, UFS_BLOCK - skip), at;
++		uint8_t *page = sagit_ram_find(block, &at);
++
++		if (!page) {
++			if (su.ram_used == su.ram_max) {
++				printf("SAGIT UFS RAM: FULL, all %u MiB used, write refused\n", su.ram_max >> 8);
++				return ENOSPC;
++			}
++			page = su.ram + (uint64_t)su.ram_used * UFS_BLOCK;
++			if (n != UFS_BLOCK) {           /* keep the rest of the block */
++				int error = ufs_read_blocks(su.first_block + block, 1);
++				if (error) {
++					return error;
++				}
++				memcpy(page, (const void *)(su.dma + DMA_BOUNCE), UFS_BLOCK);
++			}
++			su.ram_slot[at] = su.ram_used++;
++			su.ram_key[at] = (uint32_t)block + 1;
++			if ((su.ram_used & 8191) == 0) {
++				printf("SAGIT UFS RAM: %u of %u MiB used\n", su.ram_used >> 8, su.ram_max >> 8);
++			}
++		}
++		memcpy(page + skip, from, n);
++		off += n;
++		from += n;
++		count -= n;
++	}
++	return 0;
++}
++
++static void
++sagit_ram_init(void)
++{
++	uint32_t mib = 0, entries = 1024;
++	vm_offset_t data = 0, index = 0;
++
++	if (!PE_parse_boot_argn("ufsram", &mib, sizeof(mib)) || mib == 0 || su.writable) {
++		return;
++	}
++	mib = MIN(mib, 1024);
++	while (entries < mib * 256 * 2) {
++		entries *= 2;                   /* at most half full */
++	}
++	if (kmem_alloc(kernel_map, &data, (vm_size_t)mib << 20, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
++	    kmem_alloc(kernel_map, &index, round_page(entries * 2 * sizeof(uint32_t)), KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("SAGIT UFS RAM: no memory for %u MiB, the root stays read-only\n", mib);
++		return;
++	}
++	su.ram_key = (uint32_t *)index;
++	su.ram_slot = su.ram_key + entries;
++	su.ram_mask = entries - 1;
++	su.ram_max = mib * 256;
++	su.ram = (uint8_t *)data;
++	printf("SAGIT UFS RAM: writes go to %u MiB of RAM and are lost at reset. UFS write block %s\n",
++	    mib, SAGIT_UFS_WRITE_BLOCK ? "ON" : "OFF");
++}
++
++static inline bool
++sagit_ufs_accepts_writes(void)
++{
++	return su.writable || su.ram != NULL;
++}
++
+ static int
+ sweet_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+ {
+ 	if (!su.ready) {
+ 		return ENXIO;
+ 	}
+-	return ((flags & FWRITE) && !su.writable) ? EROFS : 0;
++	return ((flags & FWRITE) && !sagit_ufs_accepts_writes()) ? EROFS : 0;
+ }
+ 
+ static int
+@@ -481,7 +589,7 @@ sweet_ufs_strategy(buf_t bp)
+ 	bool rd = buf_flags(bp) & B_READ;
+ 
+ 	buf_setresid(bp, count);
+-	if (!rd && !su.writable) {
++	if (!rd && !sagit_ufs_accepts_writes()) {
+ 		error = EROFS;
+ 		goto done;
+ 	}
+@@ -498,6 +606,13 @@ sweet_ufs_strategy(buf_t bp)
+ 	}
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
++	if (!rd && su.ram) {
++		error = sagit_ram_write(off, (const uint8_t *)vaddr, count);
++		if (!error) {
++			buf_setresid(bp, 0);
++		}
++		goto unlock;
++	}
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint64_t pos = off + done;
+ 		uint64_t lba = pos / UFS_BLOCK;
+@@ -508,6 +623,7 @@ sweet_ufs_strategy(buf_t bp)
+ 		if (rd) {
+ 			error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			if (!error) {
++				sagit_ram_overlay(lba, blocks);
+ 				memcpy(vaddr + done, (const char *)bounce + skip, want);
+ 			}
+ 		} else {
+@@ -526,6 +642,7 @@ sweet_ufs_strategy(buf_t bp)
+ 		done += want;
+ 		buf_setresid(bp, count - done);
+ 	}
++unlock:
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	buf_unmap(bp);
+ 
+@@ -563,7 +680,7 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*o = su.nblocks * UFS_BLOCK / su.secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+-		*f = su.writable;
++		*f = sagit_ufs_accepts_writes();
+ 		return 0;
+ 	case DKIOCSYNCHRONIZE:
+ 	case DKIOCSYNCHRONIZECACHE: {
+@@ -579,7 +696,7 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*o = BOUNCE_SIZE / su.secsize;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTWRITE:
+-		*o = su.writable ? BOUNCE_SIZE / su.secsize : 0;
++		*o = sagit_ufs_accepts_writes() ? BOUNCE_SIZE / su.secsize : 0;
+ 		return 0;
+ 	case DKIOCGETMAXSEGMENTCOUNTREAD:
+ 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+@@ -617,7 +734,7 @@ sweet_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
+ static int
+ sweet_ufs_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	if (!su.writable) {
++	if (!sagit_ufs_accepts_writes()) {
+ 		return EROFS;
+ 	}
+ 	return physio(sweet_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
+@@ -733,6 +850,7 @@ sweet_ufs_init(bool probe_only)
+ #else
+ 	su.writable = (rw != 0);
+ #endif
++	sagit_ram_init();
+ 	su.ready = true;
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
