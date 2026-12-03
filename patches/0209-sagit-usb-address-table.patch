@@ -1,0 +1,51 @@
+SAGIT: USB addresses in a table for the VM test.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index f19c075..103e360 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -52,6 +52,8 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ #define CBCR_CLK_OFF            (1u << 31)
+ 
+ static uint32_t sagit_usb;
++/* GCC, DWC3, QUSB2 PHY, wrapper. A table in data, so the VM test can point it at plain memory. */
++uint32_t sagit_usb_pa[4] = { 0x00100000, 0x0a800000, 0x0c012000, 0x0a8f8800 };
+ static const struct usb_clk {
+ 	const char *name;
+ 	uint32_t    off;
+@@ -108,7 +110,7 @@ sweet_usb_probe(void)
+ 		return;
+ 	}
+ 	const struct usb_clk *usb_cbcr = sagit_usb ? usb_cbcr_sagit : usb_cbcr_sweet;
+-	vm_offset_t gcc = ml_io_map(GCC_PA, GCC_SIZE);
++	vm_offset_t gcc = ml_io_map(sagit_usb ? sagit_usb_pa[0] : GCC_PA, GCC_SIZE);
+ 	if (gcc == 0) {
+ 		printf("SWEET USB: GCC map failed\n");
+ 		return;
+@@ -129,7 +131,7 @@ sweet_usb_probe(void)
+ 		}
+ 		return;
+ 	}
+-	vm_offset_t dwc = ml_io_map(sagit_usb ? 0x0a800000 : DWC3_PA, DWC3_SIZE);
++	vm_offset_t dwc = ml_io_map(sagit_usb ? sagit_usb_pa[1] : DWC3_PA, DWC3_SIZE);
+ 	if (dwc == 0) {
+ 		printf("SWEET USB: DWC3 map failed\n");
+ 		return;
+@@ -156,7 +158,7 @@ sweet_usb_probe(void)
+ 		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
+ 		return;
+ 	}
+-	vm_offset_t phy = ml_io_map(sagit_usb ? 0x0c012000 : QUSB2_PA, QUSB2_SIZE);
++	vm_offset_t phy = ml_io_map(sagit_usb ? sagit_usb_pa[2] : QUSB2_PA, QUSB2_SIZE);
+ 	if (phy == 0) {
+ 		return;
+ 	}
+@@ -1040,7 +1042,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	dwc_wr(DALEPENA, 0x3);
+ 	ud_start_setup();
+ 
+-	vm_offset_t qs = ml_io_map(sagit_usb ? 0x0a8f8800 : QSCRATCH_PA, 0x100);
++	vm_offset_t qs = ml_io_map(sagit_usb ? sagit_usb_pa[3] : QSCRATCH_PA, 0x100);
+ 	if (qs != 0) {
+ 		uint32_t hs = usb_rd(qs, QSCRATCH_HS_PHY_CTRL), ss = usb_rd(qs, QSCRATCH_SS_PHY_CTRL);
+ 		printf("SWEET USB: QSCRATCH HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x GENERAL_CFG 0x%08x\n",
