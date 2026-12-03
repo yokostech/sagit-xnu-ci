@@ -1,0 +1,265 @@
+SAGIT: the touch chip's capacitive buttons act as Home (sagit_capkeys), and a read-only report of the GPU's supply and clocks (sagit_gpuinfo=1).
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 9018661..3a85f27 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,7 @@ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sagit_thermal.c			standard
++bsd/dev/sagit_gpuinfo.c			standard
+ bsd/dev/sweet_perf.c			standard
+ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/sagit_gpuinfo.c b/bsd/dev/sagit_gpuinfo.c
+new file mode 100644
+index 0000000..54897dd
+--- /dev/null
++++ b/bsd/dev/sagit_gpuinfo.c
+@@ -0,0 +1,94 @@
++/*
++ * SAGIT (Xiaomi Mi 6, MSM8998): how did the bootloader leave the Adreno 540? Boot-arg sagit_gpuinfo=1, otherwise off.
++ *
++ * Nothing is written: no regulator, clock, power domain or GPU register. The GPU itself is not read either.
++ *   - PM8005 S1 (GPU supply, SID 5, 0x1400) through the PMIC arbiter's observer channel, which can only read.
++ *   - Three branch clock registers in GCC, which is always accessible.
++ *   - The GPU clock controller (GPUCC), but only if its bus clock is already running: an access without the clock can hang the bus.
++ * Addresses: Linux msm8998.dtsi, gcc-msm8998.c, gpucc-msm8998.c, and the phone's own device tree.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++void sagit_gpuinfo_init(void);
++
++/* GCC 0x71000, GCC 0x46000, GPUCC 0, GPUCC 0x1000. Not const and not static: the VM test points them at plain memory. */
++uint32_t sagit_gpu_pa[4] = { 0x00171000u, 0x00146000u, 0x05065000u, 0x05066000u };
++#define GFX_PPID        0x514u
++static int gpuinfo_chan;
++
++static uint32_t
++gpu_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dsb sy" ::: "memory");
++	return v;
++}
++
++static void
++gpuinfo_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	uint64_t deadline;
++	clock_interval_to_deadline(15, NSEC_PER_SEC, &deadline);
++	(void)assert_wait_deadline(&gpuinfo_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++
++	static const uint8_t regs[8] = { 0x04, 0x05, 0x08, 0x09, 0x40, 0x41, 0x45, 0x46 };
++	uint8_t v[8] = {0};
++	bool ok = true;
++	for (unsigned i = 0; i < 8; i++) {
++		ok = sweet_pmic_read(GFX_PPID, regs[i], &v[i]) && ok;
++	}
++	if (ok) {
++		printf("SAGIT GPU: supply PM8005 S1: type %#x/%#x status %#x/%#x set %#x/%#x mode %#x enable %#x\n",
++		    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
++		printf("SAGIT GPU: RESULT: the GPU supply is %s\n", (v[7] & 0x80) ? "ON" : "OFF");
++	} else {
++		printf("SAGIT GPU: RESULT: the GPU supply could not be read\n");
++	}
++
++	vm_offset_t a = ml_io_map(sagit_gpu_pa[0], 0x1000), b = ml_io_map(sagit_gpu_pa[1], 0x1000);
++	if (!a || !b) {
++		goto out;
++	}
++	uint32_t ahb = gpu_rd(a, 0x004);
++	printf("SAGIT GPU: GCC clocks: gpu_cfg_ahb %#x gpu_bimc_gfx %#x bimc_gfx %#x\n", ahb, gpu_rd(a, 0x010), gpu_rd(b, 0x040));
++	if (!(ahb & 1u) || (ahb >> 31)) {
++		printf("SAGIT GPU: RESULT: the GPU clock controller has no bus clock, so it was not read\n");
++		goto out;
++	}
++	vm_offset_t c = ml_io_map(sagit_gpu_pa[2], 0x1000), d = ml_io_map(sagit_gpu_pa[3], 0x1000);
++	if (!c || !d) {
++		goto out;
++	}
++	uint32_t cx = gpu_rd(d, 0x004), gx = gpu_rd(d, 0x094);
++	printf("SAGIT GPU: PLL mode %#x, gfx3d source %#x/%#x clock %#x\n", gpu_rd(c, 0), gpu_rd(d, 0x070), gpu_rd(d, 0x074), gpu_rd(d, 0x098));
++	printf("SAGIT GPU: RESULT: power domains: CX %s (%#x), GX %s (%#x)\n", (cx >> 31) ? "ON" : "OFF", cx, (gx >> 31) ? "ON" : "OFF", gx);
++out:
++	printf("SAGIT GPU: done, nothing was written\n");
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++sagit_gpuinfo_init(void)
++{
++	uint32_t on = 0;
++	thread_t thread;
++
++	if (PE_parse_boot_argn("sagit_gpuinfo", &on, sizeof(on)) && on &&
++	    kernel_thread_start(gpuinfo_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index c41fc67..1d76e28 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -374,6 +374,96 @@ qup_init(void)
+ 	return st.rx_max >= 16;
+ }
+ 
++/*
++ * SAGIT: the touch chip also has the capacitive buttons under the glass (F1A,
++ * usually on page 2). The phone's device tree names them Back, Menu and Home.
++ * Boot-arg sagit_capkeys is the mask of those that act as Home, default all.
++ */
++static struct {
++	bool found, page_moved;
++	uint8_t page, data, count, bit, down;
++	uint32_t home;
++} capkeys = { .home = 0xff };
++extern void sweet_hid_key(int key, int down);
++
++static int
++rmi_page(uint8_t page)
++{
++	capkeys.page_moved = true;
++	int err = rmi_write(0xff, &page, 1);
++	if (!err && page == 0) {
++		capkeys.page_moved = false;
++	}
++	return err;
++}
++
++/* irq: interrupt sources counted on page 0, they go on counting over the pages */
++static void
++capkeys_find(unsigned irq)
++{
++	uint8_t e[6], q = 0, en = 0;
++	capkeys.found = false;
++	(void)PE_parse_boot_argn("sagit_capkeys", &capkeys.home, sizeof(capkeys.home));
++	for (uint8_t page = 1; page < 5 && !capkeys.found; page++) {
++		if (rmi_page(page)) {
++			break;
++		}
++		for (unsigned a = 0xe9; a >= 0x0a; a -= 6) {
++			if (rmi_read((uint8_t)a, e, 6) || e[5] == 0) {
++				break;
++			}
++			printf("SAGIT TOUCH: page %u F%02x query=%#x data=%#x irqs=%u (bit %u)\n", page, e[5], e[0], e[3], e[4] & 7u, irq);
++			if (e[5] == 0x1a && !rmi_read(e[0], &q, 1)) {
++				capkeys.page = page;
++				capkeys.data = e[3];
++				capkeys.count = (uint8_t)((q & 7u) + 1u);
++				capkeys.bit = (uint8_t)irq;
++				capkeys.found = true;
++				break;
++			}
++			irq += e[4] & 7u;
++		}
++	}
++	if (rmi_page(0)) {
++		printf("SAGIT TOUCH: page 0 could not be selected again\n");
++	}
++	if (!capkeys.found) {
++		printf("SAGIT TOUCH: RESULT: the touch chip reports no front buttons\n");
++		return;
++	}
++	printf("SAGIT TOUCH: RESULT: FRONT BUTTONS FOUND: %u, acting as Home: mask %#x\n", capkeys.count, capkeys.home);
++	if (capkeys.bit < 8 && !rmi_read(st.f01_ctrl + 1, &en, 1) && !(en & (1u << capkeys.bit))) {
++		en |= (uint8_t)(1u << capkeys.bit);
++		(void)rmi_write(st.f01_ctrl + 1, &en, 1);
++	}
++}
++
++static int
++capkeys_poll(void)
++{
++	uint8_t now = 0;
++	int err = rmi_page(capkeys.page);
++	if (!err) {
++		err = rmi_read(capkeys.data, &now, 1);
++	}
++	int back = rmi_page(0);
++	if (err || back) {
++		return err ? err : back;
++	}
++	now &= (uint8_t)((1u << capkeys.count) - 1u);
++	uint8_t was = capkeys.down;
++	capkeys.down = now;
++	for (unsigned i = 0; i < capkeys.count; i++) {
++		if (((was ^ now) >> i) & 1u) {
++			printf("SAGIT TOUCH: front button %u %s\n", i, ((now >> i) & 1u) ? "down" : "up");
++		}
++	}
++	if (!(was & capkeys.home) != !(now & capkeys.home)) {
++		sweet_hid_key(3, (now & capkeys.home) != 0);
++	}
++	return 0;
++}
++
+ static bool
+ rmi_init(void)
+ {
+@@ -443,6 +533,9 @@ rmi_init(void)
+ 		en |= (uint8_t)(1u << st.f12_bit);
+ 		(void)rmi_write(st.f01_ctrl + 1, &en, 1);
+ 	}
++	if (sagit_touch) {
++		capkeys_find(irq);
++	}
+ 	return true;
+ }
+ 
+@@ -500,7 +593,14 @@ touch_poll(void)
+ {
+ 	uint8_t status[4] = {0}, att[2] = {0}, d[TOUCH_MAX * 8];
+ 	int x[TOUCH_MAX] = {0}, y[TOUCH_MAX] = {0};
+-	int err = rmi_read(st.f01_data + 1, status, st.irq_bytes);        /* read clears */
++	int err = capkeys.page_moved ? rmi_page(0) : 0;
++	if (!err) {
++		err = rmi_read(st.f01_data + 1, status, st.irq_bytes);        /* read clears */
++	}
++	/* While a button is down look every time, so that its release cannot be missed. */
++	if (!err && capkeys.found && (capkeys.down || capkeys.bit >= 8 || (status[0] & (1u << capkeys.bit)))) {
++		err = capkeys_poll();
++	}
+ 	if (err || !(status[st.f12_bit / 8] & (1u << (st.f12_bit % 8)))) {
+ 		return err;
+ 	}
+@@ -675,6 +775,10 @@ found:
+ 				}
+ 				if (errors == 10) {
+ 					touch_report(0, st.x, st.y);   /* release after persistent bad reads */
++					if (capkeys.down & capkeys.home) {
++						sweet_hid_key(3, 0);
++					}
++					capkeys.down = 0;
+ 				}
+ 				(void)qup_init();
+ 			} else {
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 21ea99c..d03d2b3 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -770,6 +770,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	{
+ 		extern void sagit_thermal_init(void);   // off without its boot-args (bsd/dev/sagit_thermal.c)
+ 		sagit_thermal_init();
++		extern void sagit_gpuinfo_init(void);   // off without its boot-arg, only reads (bsd/dev/sagit_gpuinfo.c)
++		sagit_gpuinfo_init();
+ 		extern void sweet_keys_init(void), sweet_touch_init(void);
+ 		uint32_t sagit_input = 0;
+ 		if (PE_parse_boot_argn("sagit_input", &sagit_input, sizeof(sagit_input)) && sagit_input) {
