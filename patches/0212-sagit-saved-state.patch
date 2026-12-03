@@ -1,0 +1,179 @@
+sagit_state=1: start the RAM write layer from blocks in the boot image (reads only), and a clock guard for USB networking
+
+diff --git a/bsd/dev/sagit_info.c b/bsd/dev/sagit_info.c
+index 5159c27..f8686ad 100644
+--- a/bsd/dev/sagit_info.c
++++ b/bsd/dev/sagit_info.c
+@@ -147,6 +147,10 @@ sagit_info_init(void)
+ 	if (offset && rtc_read(&raw)) {
+ 		epoch = offset + raw;
+ 	}
++	uint32_t usb = 0;
++	if (epoch == 0 && PE_parse_boot_argn("sagit_usb", &usb, sizeof(usb)) && usb > 1) {
++		epoch = 86400;  /* with a clock near 0 the first ARP route gets expiry time 0 and route.c panics */
++	}
+ 	if (epoch) {
+ 		clock_set_calendar_microtime(epoch, 0);
+ 		printf("SAGIT CLOCK: set to %u, %s\n", epoch, raw ? "from the phone's counter" : "a fixed start value");
+diff --git a/bsd/dev/sagit_state.h b/bsd/dev/sagit_state.h
+new file mode 100644
+index 0000000..ecada0e
+--- /dev/null
++++ b/bsd/dev/sagit_state.h
+@@ -0,0 +1,135 @@
++/*
++ * sagit_state=1: start the RAM write layer (ufsram, sweet_ufs.c) with blocks
++ * from the boot image instead of empty, for example an iOS that has finished
++ * its first start. Nothing is sent to the storage device: the blocks only go
++ * into the RAM layer, and 0196's write block is not involved.
++ *
++ * The RAM disk of the boot image (/chosen/memory-map RAMDisk) holds:
++ *   "SAGITST1" | u32 blocks | u32 checks | u32 packed bytes | u32 0
++ *   checks x { u32 block, u8 sha256[32] }: blocks as they must be on the
++ *     device. One difference and nothing is loaded.
++ *   zlib stream of: blocks x u32 number, then blocks x 4096 bytes
++ *
++ * Included by sweet_ufs.c after the layer itself.
++ */
++#include <libkern/zlib.h>
++#include <libkern/crypto/sha2.h>
++#include <kern/kalloc.h>
++
++struct sagit_state_head {
++	char magic[8];
++	uint32_t blocks, checks, packed, zero;
++};
++struct sagit_state_check {
++	uint32_t block;
++	uint8_t hash[32];
++};
++
++static void *
++sagit_state_zalloc(__unused void *opaque, u_int items, u_int size)
++{
++	return kalloc_data((vm_size_t)items * size, Z_WAITOK);
++}
++
++static void
++sagit_state_zfree(__unused void *opaque, void *ptr)
++{
++	kfree_data_addr(ptr);
++}
++
++/* Fill the still unused layer. Under sweet_ufs_lock, before the device node can be opened. */
++static const char *
++sagit_state_load(const uint8_t *from, uint64_t size)
++{
++	const struct sagit_state_head *h = (const void *)from;
++	const struct sagit_state_check *c = (const void *)(h + 1);
++	vm_offset_t list = 0;
++	z_stream z = { .zalloc = sagit_state_zalloc, .zfree = sagit_state_zfree };
++	const char *why = NULL;
++
++	if (size < sizeof(*h) || memcmp(h->magic, "SAGITST1", 8) != 0) {
++		return "the RAM disk is not a saved state";
++	}
++	if (h->blocks == 0 || h->blocks > su.ram_max / 2 || h->checks == 0 || h->checks > 4096 ||
++	    h->packed > size || sizeof(*h) + h->checks * sizeof(*c) + h->packed > size) {
++		return "bad size in the header";
++	}
++	for (uint32_t i = 0; i < h->checks; i++) {
++		SHA256_CTX ctx;
++		uint8_t hash[32];
++		if (c[i].block >= su.nblocks || ufs_read_blocks(su.first_block + c[i].block, 1) != 0) {
++			return "a check block could not be read";
++		}
++		SHA256_Init(&ctx);
++		SHA256_Update(&ctx, (const void *)(su.dma + DMA_BOUNCE), UFS_BLOCK);
++		SHA256_Final(hash, &ctx);
++		if (memcmp(hash, c[i].hash, sizeof(hash)) != 0) {
++			printf("SAGIT STATE: block 0x%x is different\n", c[i].block);
++			return "the root on the phone is not the one this state was made from";
++		}
++	}
++	vm_size_t list_size = round_page(h->blocks * sizeof(uint32_t));
++	if (kmem_alloc(kernel_map, &list, list_size, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return "no memory";
++	}
++	if (inflateInit2(&z, 15) != Z_OK) {
++		kmem_free(kernel_map, list, list_size);
++		return "no memory for unpacking";
++	}
++	const uint32_t *block = (const uint32_t *)list;
++	z.next_in = (Bytef *)(uintptr_t)(c + h->checks);
++	z.avail_in = h->packed;
++	z.next_out = (Bytef *)list;
++	z.avail_out = h->blocks * (uint32_t)sizeof(uint32_t);
++	int r = inflate(&z, Z_SYNC_FLUSH);
++	if (r == Z_OK && z.avail_out == 0) {
++		z.next_out = su.ram;
++		z.avail_out = h->blocks * UFS_BLOCK;
++		r = inflate(&z, Z_FINISH);              /* Z_STREAM_END: also the checksum is right */
++	}
++	if (r != Z_STREAM_END || z.avail_out != 0) {
++		why = "the packed data is damaged";
++	}
++	inflateEnd(&z);
++	for (uint32_t i = 0; why == NULL && i < h->blocks; i++) {
++		if (block[i] >= su.nblocks || (i && block[i] <= block[i - 1])) {
++			why = "bad block list";
++		}
++	}
++	for (uint32_t i = 0; why == NULL && i < h->blocks; i++) {
++		uint32_t at;
++		(void)sagit_ram_find(block[i], &at);
++		su.ram_slot[at] = i;
++		su.ram_key[at] = block[i] + 1;
++	}
++	if (why == NULL) {
++		su.ram_used = su.ram_shown = h->blocks;
++		printf("SAGIT STATE: loaded %u MiB into the RAM layer, %u blocks of the root checked. Nothing was written to the phone\n",
++		    h->blocks >> 8, h->checks);
++	}
++	kmem_free(kernel_map, list, list_size);
++	return why;
++}
++
++static void
++sagit_state_init(void)
++{
++	uint32_t on = 0;
++	DTEntry node;
++	const uint64_t *v;
++	unsigned int size;
++
++	if (su.ram == NULL || !PE_parse_boot_argn("sagit_state", &on, sizeof(on)) || on != 1) {
++		return;
++	}
++	const char *why = "no RAM disk";
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) == kSuccess &&
++	    SecureDTGetProperty(node, "RAMDisk", (void const **)&v, &size) == kSuccess && size == 16) {
++		lck_mtx_lock(&sweet_ufs_lock);
++		why = sagit_state_load((const uint8_t *)phystokv(v[0]), v[1]);
++		lck_mtx_unlock(&sweet_ufs_lock);
++	}
++	if (why) {
++		printf("SAGIT STATE: NOT loaded, %s. iOS starts from the root as it is\n", why);
++	}
++}
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index c42c0cd..6710ff8 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -612,6 +612,8 @@ sagit_ram_init(void)
+ 	    mib, SAGIT_UFS_WRITE_BLOCK ? "ON" : "OFF");
+ }
+ 
++#include "sagit_state.h"
++
+ static inline bool
+ sagit_ufs_accepts_writes(void)
+ {
+@@ -907,6 +909,7 @@ sweet_ufs_init(bool probe_only)
+ 	su.writable = (rw != 0);
+ #endif
+ 	sagit_ram_init();
++	sagit_state_init();
+ 	su.ready = true;
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
