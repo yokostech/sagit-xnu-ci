@@ -1,0 +1,768 @@
+SAGIT: battery values from the PMI8998, read-only (sagit_battery). Brightness slider by darkening the picture or through the backlight level registers only (sagit_bl, sagit_wledtest). Clock from the PMIC counter (sagit_rtc, sagit_epoch), hardware report (sagit_info), two fake fingers for the VM test.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 3a85f27..f82e535 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,9 @@ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sagit_thermal.c			standard
+ bsd/dev/sagit_gpuinfo.c			standard
++bsd/dev/sagit_battery.c			standard
++bsd/dev/sagit_wled.c			standard
++bsd/dev/sagit_info.c			standard
+ bsd/dev/sweet_perf.c			standard
+ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/sagit_battery.c b/bsd/dev/sagit_battery.c
+new file mode 100644
+index 0000000..9d8f4db
+--- /dev/null
++++ b/bsd/dev/sagit_battery.c
+@@ -0,0 +1,77 @@
++/*
++ * SAGIT (Xiaomi Mi 6): battery and charger state from the PMI8998 (SID 2). Only reads, there is no write path in this file.
++ *
++ * Boot-arg sagit_battery=1: SweetBattery.cpp gives these values to iOS. =2: also a line on the console when something changes.
++ *
++ * Registers: Qualcomm fg-reg.h / qpnp-fg-gen3.c and smb-reg.h / smb-lib.c (the phone's kernel, LineageOS msm8998).
++ *   0x4009/0x400a  state of charge 0..255 and its copy, must match      0x41a0..a3  voltage, current (copy at 0x41a6..a9)
++ *   0x4010 bit 1   fuel gauge ready    0x4046 bit 7  enabled            0x4150/51   temperature, quarter Kelvin
++ *   0x4107 bits 0-2 battery missing    0x1006 bits 0-2 charger state    0x160b      bit 0 USB input in use, bits 3-4 valid input
++ * The charger, its limits and the fuel gauge memory (0x4400, needs writes) are never touched.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include "sagit_battery.h"
++
++bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++
++static bool
++rd(uint16_t address, uint8_t *v, unsigned n)
++{
++	for (unsigned i = 0; i < n; i++) {
++		if (!sweet_pmic_read((uint16_t)(0x200u | (address >> 8)), (uint8_t)(address + i), &v[i])) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* 0: s is valid. Otherwise what went wrong: 1 read, 2 not a PMI8998, 3 no battery, 4 gauge not running, 5 values changed while reading, 6 nonsense */
++int
++sagit_battery_sample(struct sagit_battery *s)
++{
++	uint8_t id[3], type[2], sys, en, ready, restart;
++	if (!rd(0x103, id, 3) || !rd(0x4005, &type[0], 1) || !rd(0x4105, &type[1], 1)) {
++		return 1;
++	}
++	if (id[1] != 0x51 || id[2] != 0x15 || id[0] < 1 || id[0] > 2 || type[0] != 0x10 || type[1] != 0x11) {
++		return 2;
++	}
++	if (!rd(0x4107, &sys, 1) || !rd(0x4046, &en, 1) || !rd(0x4010, &ready, 1) || !rd(0x4048, &restart, 1)) {
++		return 1;
++	}
++	if (sys & 7u) {
++		return 3;
++	}
++	if (!(en & 0x80u) || !(ready & 2u) || (restart & 1u)) {
++		return 4;
++	}
++	for (int attempt = 0; attempt < 5; attempt++) {
++		uint8_t soc[2], vi[4], copy[4], t[2], tsts, chg[2], en7, path;
++		if (!rd(0x4009, soc, 2) || !rd(0x41a0, vi, 4) || !rd(0x41a6, copy, 4) || !rd(0x4106, &tsts, 1) ||
++		    !rd(0x4150, t, 2) || !rd(0x1006, chg, 2) || !rd(0x100d, &en7, 1) || !rd(0x160b, &path, 1)) {
++			return 1;
++		}
++		if (soc[0] != soc[1] || memcmp(vi, copy, 4) != 0) {
++			continue;
++		}
++		bool swapped = id[0] == 1;      /* PMI8998 v1 */
++		uint32_t v = swapped ? (uint32_t)vi[0] << 8 | vi[1] : (uint32_t)vi[1] << 8 | vi[0];
++		int32_t c = (int16_t)(swapped ? (uint32_t)vi[2] << 8 | vi[3] : (uint32_t)vi[3] << 8 | vi[2]);
++		s->raw = soc[0];
++		s->percent = soc[0] == 255 ? 100 : soc[0] == 0 ? 0 : (((uint32_t)soc[0] - 1) * 98 + 126) / 253 + 1;
++		s->mv = (int32_t)((uint64_t)v * 122070 / 1000000);
++		s->ma = -(int32_t)((int64_t)c * 488281 / 1000000);      /* the gauge counts discharging as positive, iOS as negative */
++		s->centi_c = (int32_t)((uint32_t)(t[1] & 7u) << 8 | t[0]) * 25 - 27315;
++		s->temp_ok = (tsts & 1u) && s->centi_c > -4000 && s->centi_c < 10000;
++		s->external = (path & 1u) && (path & 0x18u);
++		s->state = chg[0] & 7u;
++		s->faults = chg[1] & 0x73u;
++		s->charging = s->external && !s->faults && s->state <= 4 && (en7 & 0xf0u);
++		s->full = s->external && !s->faults && (s->state == 5 || s->state == 6) && s->percent >= 99;
++		return s->mv < 2500 || s->mv > 4800 || s->ma < -12000 || s->ma > 12000 ? 6 : 0;
++	}
++	return 5;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sagit_battery.h b/bsd/dev/sagit_battery.h
+new file mode 100644
+index 0000000..b100ab8
+--- /dev/null
++++ b/bsd/dev/sagit_battery.h
+@@ -0,0 +1,13 @@
++/* SAGIT: see sagit_battery.c */
++#pragma once
++#include <stdint.h>
++#include <stdbool.h>
++struct sagit_battery {
++	uint32_t raw, percent, state, faults;
++	int32_t mv, ma, centi_c;        /* ma: negative while the battery is being drained */
++	bool temp_ok, external, charging, full;
++};
++#ifdef __cplusplus
++extern "C"
++#endif
++int sagit_battery_sample(struct sagit_battery *s);
+diff --git a/bsd/dev/sagit_info.c b/bsd/dev/sagit_info.c
+new file mode 100644
+index 0000000..5159c27
+--- /dev/null
++++ b/bsd/dev/sagit_info.c
+@@ -0,0 +1,159 @@
++/*
++ * SAGIT (Xiaomi Mi 6, MSM8998): clock, and reports about how the bootloader left the hardware. Nothing is written to any device.
++ *
++ *   sagit_epoch=N    set the wall clock to N (seconds since 1970) at boot. A rough time, better than 1970.
++ *   sagit_rtc=N      set it to N + the PM8998's running seconds counter. The counter itself is never set, as in the phone's own kernel.
++ *   sagit_info=1     print the counter, the speed of each CPU core, and the state of modem, audio DSP and fingerprint pins
++ *   sagit_info=2     the same, and the CPU speed again every 60 s
++ *
++ * Read: PM8998 RTC 0x6048..0x604b (observer channel, read-only), GCC clock and reset registers (always accessible), and three GPIO
++ * control words. Modem, Wi-Fi, audio and camera blocks are not touched: without their clocks an access hangs the bus.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <mach/thread_act.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);
++extern processor_t cpu_to_processor(int cpu);
++extern processor_t thread_bind(processor_t processor);
++bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++void sagit_info_init(void);
++
++static int info_chan;
++static uint32_t info_on;
++
++static void
++info_wait(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&info_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++rtc_read(uint32_t *seconds)
++{
++	uint8_t b[4], again;
++	for (int attempt = 0; attempt < 3; attempt++) {
++		for (unsigned i = 0; i < 4; i++) {
++			if (!sweet_pmic_read(0x060, (uint8_t)(0x48 + i), &b[i])) {
++				return false;
++			}
++		}
++		if (!sweet_pmic_read(0x060, 0x48, &again)) {
++			return false;
++		}
++		if (again >= b[0]) {            /* the low byte did not roll over in between */
++			*seconds = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
++			return true;
++		}
++	}
++	return false;
++}
++
++/* MHz of the core this runs on: a chain of additions that each need the one before takes one cycle per addition. Best of 5. */
++static uint32_t
++core_mhz(void)
++{
++	uint64_t best = ~0ull;
++	for (int run = 0; run < 5; run++) {
++		uint64_t n = 20000, x = 0, t0 = mach_absolute_time(), ns;
++		__asm__ volatile (
++		    "1:\n"
++		    ".rept 64\n"
++		    "add %1, %1, #1\n"
++		    ".endr\n"
++		    "subs %0, %0, #1\n"
++		    "b.ne 1b\n" : "+r" (n), "+r" (x) : : "cc");
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		best = MIN(best, ns);
++	}
++	return best ? (uint32_t)(20000ull * 64 * 1000 / best) : 0;
++}
++
++static void
++print_cores(void)
++{
++	uint32_t mhz[8] = {0};
++	int n = MIN(ml_get_max_cpu_number() + 1, 8);
++	for (int c = 0; c < n; c++) {
++		processor_t p = cpu_to_processor(c);
++		if (p == PROCESSOR_NULL) {
++			continue;
++		}
++		(void)thread_bind(p);
++		thread_block(THREAD_CONTINUE_NULL);
++		mhz[c] = core_mhz();
++	}
++	(void)thread_bind(PROCESSOR_NULL);
++	thread_block(THREAD_CONTINUE_NULL);
++	printf("SAGIT CPU: measured speed of the cores, about %u %u %u %u MHz\n", mhz[0], mhz[1], mhz[2], mhz[3]);
++}
++
++static uint32_t
++peek(uint32_t pa)
++{
++	vm_offset_t p = ml_io_map(pa & ~0xfffu, 0x1000);
++	uint32_t v = p ? *(volatile uint32_t *)(p + (pa & 0xfffu)) : 0xdeadbeefu;
++	__asm__ volatile("dsb sy" ::: "memory");
++	return v;
++}
++
++static void
++info_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	info_wait(8000);
++	uint32_t raw = 0;
++	if (rtc_read(&raw)) {
++		clock_sec_t s;
++		clock_usec_t us;
++		clock_get_calendar_microtime(&s, &us);
++		printf("SAGIT CLOCK: phone counter %u, iOS time %u. Note the real time of this photo.\n", raw, (uint32_t)s);
++	} else {
++		printf("SAGIT CLOCK: the phone counter could not be read\n");
++	}
++	print_cores();
++	/* Linux gcc-msm8998.c */
++	printf("SAGIT RADIO: modem reset %#x (bit 0: held in reset) bus clock %#x | Wi-Fi and Bluetooth need the modem or their own supplies: not touched\n",
++	    peek(0x00179000), peek(0x0018a000));
++	printf("SAGIT FINGERPRINT: supply GPIO35 %#x/%#x reset GPIO37 %#x/%#x interrupt GPIO121 %#x/%#x (read only)\n",
++	    peek(0x03923000), peek(0x03923004), peek(0x03925000), peek(0x03925004), peek(0x03d79000), peek(0x03d79004));
++	while (info_on >= 2) {
++		info_wait(60000);
++		print_cores();
++	}
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++sagit_info_init(void)
++{
++	uint32_t epoch = 0, offset = 0, raw = 0;
++	thread_t thread;
++
++	(void)PE_parse_boot_argn("sagit_epoch", &epoch, sizeof(epoch));
++	(void)PE_parse_boot_argn("sagit_rtc", &offset, sizeof(offset));
++	if (offset && rtc_read(&raw)) {
++		epoch = offset + raw;
++	}
++	if (epoch) {
++		clock_set_calendar_microtime(epoch, 0);
++		printf("SAGIT CLOCK: set to %u, %s\n", epoch, raw ? "from the phone's counter" : "a fixed start value");
++	}
++	(void)PE_parse_boot_argn("sagit_info", &info_on, sizeof(info_on));
++	if (info_on && kernel_thread_start(info_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sagit_wled.c b/bsd/dev/sagit_wled.c
+new file mode 100644
+index 0000000..33efb1e
+--- /dev/null
++++ b/bsd/dev/sagit_wled.c
+@@ -0,0 +1,113 @@
++/*
++ * SAGIT (Xiaomi Mi 6): backlight level. PMI8998 WLED, SID 3, sink block 0xd900, LED strings 0 and 1 (device tree "qcom,led-strings-list").
++ *
++ * The only PMIC registers that this port can write, four bytes:
++ *     0xd957 / 0xd958   level of string 0, low byte / high 4 bits
++ *     0xd967 / 0xd968   level of string 1, low byte / high 4 bits
++ * Level 16..4095. 4095 is "qcom,mdss-dsi-bl-max-level" in the device tree, 16 is the lower limit of Qualcomm's driver (0.4 %).
++ * The level is never 0, the module is never switched on or off, and current, voltage, dimming mode and protection are never written.
++ *
++ * NOT written: the sync register 0xd947. Qualcomm's driver pulses it after every change to make both strings take the new level.
++ * It is outside of what the owner allowed, so a new level may have no effect until that is decided. sagit_wledtest=1 finds out.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <mach/thread_act.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <pexpert/pexpert.h>
++
++bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++bool sagit_wled_write_level(unsigned string, uint32_t level);   /* sweet_keys.c */
++bool sagit_wled_set(uint32_t level);
++void sagit_wled_init(void);
++
++#define WLED_CTRL       0x3d8u
++#define WLED_SINK       0x3d9u
++#define WLED_MIN        16u
++#define WLED_MAX        4095u
++static int wled_chan;
++
++static bool
++wled_get(unsigned string, uint32_t *level)
++{
++	uint8_t lo, hi;
++	if (!sweet_pmic_read(WLED_SINK, (uint8_t)(0x57 + 0x10 * string), &lo) ||
++	    !sweet_pmic_read(WLED_SINK, (uint8_t)(0x58 + 0x10 * string), &hi)) {
++		return false;
++	}
++	*level = (uint32_t)(hi & 0xfu) << 8 | lo;
++	return true;
++}
++
++bool
++sagit_wled_set(uint32_t level)
++{
++	uint8_t module = 0;
++	uint32_t now[2];
++	level = MIN(MAX(level, WLED_MIN), WLED_MAX);
++	if (!sweet_pmic_read(WLED_CTRL, 0x46, &module) || !(module & 0x80u)) {
++		return false;                   /* the bootloader's backlight is not on: leave everything alone */
++	}
++	return sagit_wled_write_level(0, level) && sagit_wled_write_level(1, level) &&
++	       wled_get(0, &now[0]) && wled_get(1, &now[1]) && now[0] == level && now[1] == level;
++}
++
++static void
++wled_wait(unsigned s)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(s, NSEC_PER_SEC, &deadline);
++	(void)assert_wait_deadline(&wled_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++wled_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	uint32_t test = 0, level[2] = {0, 0};
++	uint8_t c[4] = {0}, s[2] = {0}, str[2][4] = {{0}};
++	(void)PE_parse_boot_argn("sagit_wledtest", &test, sizeof(test));
++	wled_wait(10);
++	static const uint8_t creg[4] = { 0x05, 0x08, 0x10, 0x46 }, sreg[4] = { 0x50, 0x51, 0x52, 0x56 };
++	bool ok = true;
++	for (unsigned i = 0; i < 4; i++) {
++		ok = sweet_pmic_read(WLED_CTRL, creg[i], &c[i]) && ok;
++		ok = sweet_pmic_read(WLED_SINK, sreg[i], &str[0][i]) && sweet_pmic_read(WLED_SINK, (uint8_t)(sreg[i] + 0x10), &str[1][i]) && ok;
++	}
++	ok = sweet_pmic_read(WLED_SINK, 0x46, &s[0]) && sweet_pmic_read(WLED_SINK, 0x47, &s[1]) && wled_get(0, &level[0]) && wled_get(1, &level[1]) && ok;
++	printf("SAGIT BACKLIGHT: %s subtype %#x fault %#x/%#x module %s sinks %#x sync %#x\n", ok ? "read ok," : "READ FAILED,",
++	    c[0], c[1], c[2], (c[3] & 0x80) ? "ON" : "OFF", s[0], s[1]);
++	for (unsigned i = 0; i < 2; i++) {
++		printf("SAGIT BACKLIGHT: string %u level %u of 4095, enable %#x delay %#x current %#x cabc %#x\n", i, level[i],
++		    str[i][0], str[i][1], str[i][2], str[i][3]);
++	}
++	if (test == 1 && ok && (c[3] & 0x80) && level[0] >= WLED_MIN) {
++		static const uint32_t step[4] = { 200, 1000, 4095, 200 };
++		for (unsigned i = 0; i < 4; i++) {
++			wled_wait(5);
++			printf("SAGIT BACKLIGHT: TEST level %u: %s\n", step[i], sagit_wled_set(step[i]) ? "written and read back. Did the brightness change?" : "REFUSED OR FAILED");
++		}
++		wled_wait(5);
++		printf("SAGIT BACKLIGHT: TEST over, back to %u: %s\n", level[0], sagit_wled_set(level[0]) ? "ok" : "FAILED");
++	}
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++sagit_wled_init(void)
++{
++	uint32_t test = 0;
++	thread_t thread;
++	/* 1: look, then change the level four times. 2: only look */
++	if (PE_parse_boot_argn("sagit_wledtest", &test, sizeof(test)) && test &&
++	    kernel_thread_start(wled_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index f7c1eeb..81f5a60 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -43,6 +43,12 @@ static uint32_t keys_cnfg_pa = 0x0400a000u;
+ static uint32_t keys_apids = 256u;      /* core is 0xc00: map 0x800 + 4n */
+ /* SAGIT: spmi@800f000 core, obsrvr, cnfg. Not const: the VM test points them at plain memory. */
+ uint32_t sagit_spmi_pa[3] = { 0x0800f000u, 0x09400000u, 0x0800a000u };
++uint32_t sagit_spmi_chnl_pa = 0x08400000u;      /* write channels, EE 0. Used for the backlight level only */
++/*
++ * 0 on the phone, and no boot-arg sets it. The VM test patches in the address of a 1 MiB table in
++ * plain memory, one byte per PMIC register (ppid << 8 | register).
++ */
++uint32_t sagit_pmic_fake_pa = 0;
+ static bool sagit_keys;
+ #define KEYS_PON_RT      0x0810u
+ #define KEYS_NO_APID     0xffffu
+@@ -137,13 +143,21 @@ sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out)
+ 	}
+ 	if (i == obs_n && i < 32) {
+ 		uint16_t apid = keys_find_apid(ppid);
+-		obs[i] = apid == KEYS_NO_APID ? 0 : ml_io_map(keys_obs_pa + 0x8000u * apid, 0x1000);
++		if (sagit_pmic_fake_pa) {
++			obs[i] = ml_io_map(sagit_pmic_fake_pa + ((uint32_t)(ppid >> 4) << 12), 0x1000);
++			obs[i] += obs[i] ? (vm_offset_t)(ppid & 0xfu) << 8 : 0;
++		} else {
++			obs[i] = apid == KEYS_NO_APID ? 0 : ml_io_map(keys_obs_pa + 0x8000u * apid, 0x1000);
++		}
+ 		if (obs[i] != 0) {
+ 			obs_ppid[i] = ppid;
+ 			obs_n++;
+ 		}
+ 	}
+-	if (i < obs_n) {
++	if (i < obs_n && sagit_pmic_fake_pa) {
++		*out = *(volatile uint8_t *)(obs[i] + addr);
++		ok = true;
++	} else if (i < obs_n) {
+ 		ok = keys_obs_read(obs[i], addr, out);
+ 	}
+ 	static uint16_t failed[8];
+@@ -212,6 +226,56 @@ sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val)
+ 	return ok;
+ }
+ 
++/*
++ * SAGIT: the one PMIC write of this port. Level of one backlight string, see sagit_wled.c for the two
++ * registers per string. Anything else cannot be expressed here: the peripheral and the register offsets
++ * are constants, and the level is refused outside of 16..4095.
++ */
++bool sagit_wled_write_level(unsigned string, uint32_t level);
++bool
++sagit_wled_write_level(unsigned string, uint32_t level)
++{
++	static vm_offset_t ch;
++	const uint16_t ppid = 0x3d9;
++	bool ok = true;
++	if (!sagit_keys || keys_core == 0 || keys_cnfg == 0 || string > 1 || level < 16 || level > 4095) {
++		return false;
++	}
++	lck_mtx_lock(&sweet_pmic_lock);
++	if (ch == 0) {
++		uint16_t apid = keys_find_apid(ppid);
++		if (apid != KEYS_NO_APID && (keys_rd(keys_cnfg, 0x700u + 4u * apid) & 7u) == 0) {
++			ch = ml_io_map(sagit_spmi_chnl_pa + 0x8000u * apid, 0x1000);
++		}
++	}
++	for (unsigned i = 0; i < 2 && ok; i++) {
++		uint32_t addr = 0x57u + 0x10u * string + i, val = i ? level >> 8 : level & 0xffu;
++		ok = false;
++		if (ch == 0) {
++			break;
++		}
++		*(volatile uint32_t *)(ch + 0x10) = val;
++		__asm__ volatile("dmb oshst" ::: "memory");
++		*(volatile uint32_t *)ch = addr << 4;   /* EXT_WRITEL, one byte */
++		__asm__ volatile("dsb osh" ::: "memory");
++		for (unsigned t = 0; t < 1000; ++t) {
++			uint32_t st = keys_rd(ch, 0x08u);
++			if (st & 1u) {
++				ok = (st & 0x0eu) == 0;
++				break;
++			}
++			delay(1);
++		}
++		if (ok && sagit_pmic_fake_pa) {         /* VM: the table takes the new value */
++			static vm_offset_t t;
++			t = t ? t : ml_io_map(sagit_pmic_fake_pa + ((uint32_t)(ppid >> 4) << 12), 0x1000);
++			*(volatile uint8_t *)(t + ((vm_offset_t)(ppid & 0xfu) << 8) + addr) = (uint8_t)val;
++		}
++	}
++	lck_mtx_unlock(&sweet_pmic_lock);
++	return ok;
++}
++
+ static vm_offset_t
+ keys_gpio_map(uint32_t gpio)
+ {
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 1d76e28..641a5c4 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -50,9 +50,9 @@ static int sagit_touch;
+ static uint32_t sagit_max_x, sagit_max_y;       /* largest positions the chip reports, 0: panel pixels */
+ /*
+  * VM test (boot-arg sagit_touchtest=1): no hardware is touched, the test writes
+- * finger 0 here: sequence number, down, x, y in panel pixels.
++ * two fingers here: sequence number, mask of fingers that are down, x0, y0, x1, y1 in panel pixels.
+  */
+-volatile uint32_t sagit_touch_fake[4] = { 0x5a617467u, 0, 0, 0 };
++volatile uint32_t sagit_touch_fake[6] = { 0x5a617467u, 0, 0, 0, 0, 0 };
+ 
+ #define TOUCH_GCC_VOTE_PA 0x00352000u   /* +4: APCS_CLOCK_BRANCH_ENA_VOTE */
+ #define TOUCH_GCC_QUP_PA  0x0031d000u   /* +8: QUP3 I2C CBCR, +0x20: RCGR */
+@@ -653,8 +653,9 @@ touch_thread(void *arg, wait_result_t result)
+ 		for (uint32_t seen = sagit_touch_fake[0];;) {
+ 			if (sagit_touch_fake[0] != seen) {
+ 				seen = sagit_touch_fake[0];
+-				int x = (int)sagit_touch_fake[2], y = (int)sagit_touch_fake[3];
+-				touch_report(sagit_touch_fake[1] & 1u, &x, &y);
++				int x[TOUCH_MAX] = { (int)sagit_touch_fake[2], (int)sagit_touch_fake[4] };
++				int y[TOUCH_MAX] = { (int)sagit_touch_fake[3], (int)sagit_touch_fake[5] };
++				touch_report(sagit_touch_fake[1] & 3u, x, y);
+ 			}
+ 			touch_wait(5);
+ 		}
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index bec47e0..4e993d7 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -27,8 +27,10 @@
+ /* bsd/dev/sweet_keys.c */
+ extern "C" bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+ extern "C" bool sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val);
++#include "../../../bsd/dev/sagit_battery.h"
+ 
+-#define SWEET_BATTERY_MAH       2770    /* Pixel 1 */
++/* Pixel 1: 2770. SAGIT: qcom,nom-batt-capacity-mah of the device tree */
++#define SWEET_BATTERY_MAH       (fSagit ? 3350u : 2770u)
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -41,6 +43,11 @@ private:
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+ 	bool fTimerAdded, fRunning, fReal;
++	uint32_t fSagit;                /* boot-arg sagit_battery: PMI8998, only reads, the charger is never set up */
++	struct sagit_battery fSample;
++	bool fSampleValid;
++	uint32_t fMisses;
++	void pollSagit(void);
+ 	int fLastMode;
+ 	uint8_t fLastRegs[6];
+ 	bool fWasExternal;
+@@ -70,6 +77,8 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+ 	fTimerAdded = fRunning = fReal = false;
++	fSagit = fMisses = 0;
++	fSampleValid = false;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -121,6 +130,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+ 	/* Use consistent mAh units (Pixel 1: 2770 mAh). powerd computes C*100/M. */
++	const bool sagit = measured && fSagit;
+ 	const unsigned capacity = (SWEET_BATTERY_MAH * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+@@ -142,11 +152,11 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putNumber("DesignCapacity", SWEET_BATTERY_MAH);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+ 	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+-	putNumber("Temperature", 2500);
++	putNumber("Temperature", sagit && fSample.temp_ok ? (UInt32)fSample.centi_c : 2500);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+ 	putBool("SweetBatterySOCEstimated", measured);
+-	putBool("SweetBatteryTemperatureEstimated", true);
++	putBool("SweetBatteryTemperatureEstimated", !(sagit && fSample.temp_ok));
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+@@ -173,7 +183,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	int mode = measured ? 1 : 0;
+ 	if (mode != fLastMode) {
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? "PMI8994 fuel gauge" : "static fallback",
++		    measured ? (fSagit ? "PMI8998 fuel gauge (read-only)" : "PMI8994 fuel gauge") : "static fallback",
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -226,9 +236,43 @@ SweetBattery::setupCharger(void)
+ 	    ok ? "ok" : "FAILED", ma[icl], ma[fcc], cmd, il, fc, s1, s2);
+ }
+ 
++void
++SweetBattery::pollSagit(void)
++{
++	struct sagit_battery s;
++	bzero(&s, sizeof(s));
++	int error = sagit_battery_sample(&s);
++	if (error == 0) {
++		bool changed = !fSampleValid || s.percent != fSample.percent || s.external != fSample.external ||
++		    s.charging != fSample.charging || s.state != fSample.state;
++		fSample = s;
++		fSampleValid = true;
++		static uint32_t quiet;
++		if (fSagit >= 2 && (changed || ++quiet >= 2)) {
++			quiet = 0;
++			IOLog("SAGIT BATTERY: %u %% (raw %u) %d mV %d mA %d.%d C | cable %s, %s (state %u, faults %#x)\n",
++			    s.percent, s.raw, s.mv, s.ma, s.centi_c / 100, (s.centi_c < 0 ? -s.centi_c : s.centi_c) / 10 % 10,
++			    s.external ? "yes" : "no", s.full ? "full" : s.charging ? "charging" : "not charging", s.state, s.faults);
++		}
++		fMisses = 0;
++	} else if (fMisses++ == 0 || fMisses == 12) {
++		IOLog("SAGIT BATTERY: no sample, error %d%s\n", error, fSampleValid ? ", keeping the last values" : "");
++	}
++	if (!fSampleValid) {
++		publish(100, 4200, 0, true, true, false, true, false, false);
++		return;
++	}
++	publish(fSample.percent, (unsigned)fSample.mv, fSample.ma, fSample.external, fSample.external,
++	    fSample.charging, fSample.full, true, true);
++}
++
+ void
+ SweetBattery::poll(void)
+ {
++	if (fSagit) {
++		pollSagit();
++		return;
++	}
+ 	uint8_t soc, shadow, usb, input, chgr_rt, chgr;
+ 	bool valid = fReal;
+ 	/* Linux get_monotonic_soc_raw: the two copies must match. */
+@@ -302,6 +346,8 @@ SweetBattery::start(IOService *provider)
+ 	int real = 1;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = real != 0;
++	(void)PE_parse_boot_argn("sagit_battery", &fSagit, sizeof(fSagit));
++	fReal = fReal || fSagit != 0;
+ 	fChargeMA = 1500;
+ 	(void)PE_parse_boot_argn("sweetcharge", &fChargeMA, sizeof(fChargeMA));
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b8610af..2d96f41 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -167,6 +167,7 @@ public:
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
+ 	void presentPending(void);
++	void redraw(void);
+ 	void setPower(bool on);
+ 	bool startScaled(void);
+ 	bool gpuStart(void);
+@@ -203,6 +204,16 @@ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+  * screen out before display sleep. Boot-arg sweetbl=0 leaves it out.
+  */
+ #define SWEET_BL_MAX            255
++
++/*
++ * SAGIT, boot-arg sagit_bl. The slider works on:
++ *   1  the picture: the kernel darkens it while it scales it to the panel. The backlight and the PMIC are not touched.
++ *   2  the two backlight level registers (bsd/dev/sagit_wled.c), nothing else in the PMIC
++ */
++static uint32_t sagit_bl;
++static uint32_t sagit_dim = 256;        /* 256: picture as it is */
++static void sagit_dim_set(uint32_t dim);
++extern "C" bool sagit_wled_set(uint32_t level);
+ #define SWEET_BL_STEP_MS        16
+ 
+ class AppleARMBacklight : public IOService {
+@@ -265,7 +276,14 @@ AppleARMBacklight::apply(uint32_t level)
+ 	if (fKnown && level == fLevel) {
+ 		return;
+ 	}
+-	bool ok = sweet_fbcon_dcs(0x51, (uint8_t)level);
++	bool ok = true;
++	if (sagit_bl == 1) {
++		sagit_dim_set(64 + level * 192 / SWEET_BL_MAX);         /* a quarter to all of each colour value */
++	} else if (sagit_bl == 2) {
++		ok = sagit_wled_set(16 + level * (4095 - 16) / SWEET_BL_MAX);
++	} else {
++		ok = sweet_fbcon_dcs(0x51, (uint8_t)level);
++	}
+ 	if (!ok || !fKnown) {
+ 		IOLog("SWEET BL: panel level %u %s\n", level, ok ? "set" : "FAILED (no DSI command done)");
+ 	}
+@@ -358,6 +376,8 @@ sagitIsIPhone8(IOService *disp)
+ 	       *(const uint32_t *)w->getBytesNoCopy() == SWEET_FB_P1_W;
+ }
+ 
++static AppleCLCD *sagit_fb;
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -463,7 +483,10 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	PE_parse_boot_argn("sweetbl", &bl_on, sizeof(bl_on));
+ 	if (sweet_fbcon_inherited()) {
+-		bl_on = 0;
++		PE_parse_boot_argn("sagit_bl", &sagit_bl, sizeof(sagit_bl));
++		sagit_bl = fScaled || sagit_bl == 2 ? sagit_bl : 0;
++		sagit_fb = this;
++		bl_on = sagit_bl == 1 || sagit_bl == 2;
+ 	}
+ 	AppleARMBacklight *bl = bl_on ? OSTypeAlloc(AppleARMBacklight) : NULL;
+ 	if (bl != NULL && bl->init() && bl->attach(this) && !bl->startBacklight()) {
+@@ -533,6 +556,11 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 		int32_t ly = (int32_t)(y * lh / fPanelH) - dy;
+ 		if (ly != last) {
+ 			memcpy(fRow, (const void *)(src + (uint64_t)(sy + ly) * bpr + (uint64_t)sx * 4), (size_t)w * 4);
++			uint32_t dim = sagit_dim;
++			for (int32_t k = 0; dim < 256 && k < w; k++) {
++				uint32_t p = ((const uint32_t *)fRow)[k];
++				((uint32_t *)fRow)[k] = (((p & 0xff00ffu) * dim >> 8) & 0xff00ffu) | (((p & 0xff00u) * dim >> 8) & 0xff00u) | (p & 0xff000000u);
++			}
+ 			uint32_t i = 0;
+ 			uint32_t *o = (uint32_t *)fOut;
+ 			for (; fPanelBpp == 4 && i < n; i++) {
+@@ -847,6 +875,26 @@ AppleCLCD::presentPending(void)
+ 	sweet_fb_stat_presents++;
+ }
+ 
++void
++AppleCLCD::redraw(void)
++{
++	IOLockLock(fLock);
++	fDirty |= sweet_fb_swap_count != 0;
++	IOLockWakeup(fLock, &fDirty, true);
++	IOLockUnlock(fLock);
++}
++
++static void
++sagit_dim_set(uint32_t dim)
++{
++	if (dim != sagit_dim) {
++		sagit_dim = dim;
++		if (sagit_fb) {
++			sagit_fb->redraw();
++		}
++	}
++}
++
+ /* Display sleep/wake (lock button): black panel, frames held back meanwhile. */
+ void
+ AppleCLCD::setPower(bool on)
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index d03d2b3..bd7ec2e 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -778,6 +778,9 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 			sweet_keys_init();              // with any root: both start only once
+ 			sweet_touch_init();
+ 		}
++		extern void sagit_wled_init(void), sagit_info_init(void);       // both off without their boot-args
++		sagit_wled_init();
++		sagit_info_init();
+ 	}
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
