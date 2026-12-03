@@ -1,0 +1,15 @@
+SAGIT: the fake Home press of sweethidtest=N goes on for 10000 presses instead of 30.
+
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index defe307..b8c9f4c 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -422,7 +422,7 @@ SweetHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
+ 	 */
+ 	bool press = (self->fTestCount & 1) == 0;
+ 	self->key(kHIDUsage_Csmr_Menu, press);
+-	if (++self->fTestCount < 60) {
++	if (++self->fTestCount < 20000) {       /* SAGIT: the first boot alone can take longer than 30 presses */
+ 		sender->setTimeoutMS(press ? 100 : self->fTestSecs * 1000);
+ 	}
+ }
