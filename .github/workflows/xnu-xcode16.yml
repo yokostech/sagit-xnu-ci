@@ -56,6 +56,20 @@ jobs:
       - name: Fetch the pinned sources and add the patches
         run: python3 -B scripts/prepare.py "$SAGIT_WORK"
 
+      - name: Fetch BearSSL with retries (its server often answers 502)
+        run: |
+          # Patch 0020 still asks for its pinned commit and checks it. Git only gets it from this local copy.
+          sha=$(sed -n 's/^bearssl_sha=//p' patches/0020-stage-bearssl.sh)
+          git init -q --bare "$RUNNER_TEMP/bearssl.git"
+          cd "$RUNNER_TEMP/bearssl.git"
+          for i in $(seq 60); do
+            git fetch -q --depth 1 https://www.bearssl.org/git/BearSSL "$sha:refs/heads/pinned" && break
+            sleep 10
+          done
+          [ "$(git rev-parse refs/heads/pinned)" = "$sha" ]
+          git config uploadpack.allowAnySHA1InWant true
+          git config --global "url.file://$RUNNER_TEMP/bearssl.git.insteadOf" https://www.bearssl.org/git/BearSSL
+
       - name: Block KDK downloads
         run: bash scripts/kdk-guard.sh before
 
