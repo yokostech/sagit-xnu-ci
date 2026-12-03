@@ -207,3 +207,4 @@ c1ad9145f03dcb505ae456d7c5c1d07d372576467748f4df593f0cc2e51105b9  0196-sagit-ufs
 00900046808b91f34db670c2756f61538a3dbf97ba139626b05b7a266a365aef  0204-sagit-touch-gentle-and-sleep.patch
 fab1617043eecf1f044886bf5eeefb79337481e9363a497675bdba672bae7713  0205-sagit-front-buttons-gpuinfo.patch
 dc1992e9e67ce7c7746c9b0a2cf0bfcca2b122e8f7a725f41b7e694e545e49b6  0206-sagit-battery-backlight-clock-info.patch
+d4cb30d243e8917ab0650a9e66855e5d5a16848f6e2f38aebcff0f1c285c9987  0207-sagit-usb-network.patch

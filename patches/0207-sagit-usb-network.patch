@@ -1,0 +1,567 @@
+SAGIT: USB state report (sagit_usb=1, reads only) and a USB network device with live kernel log (sagit_usb=2) for the Mi 6. CDC-NCM instead of ECM, so Windows 11 knows it without a driver. Needs USB powered and clocked as the bootloader left it, no regulator, clock or PHY register is written.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 9c42e45..254b45d 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -9,6 +9,13 @@
+  * in after `fastboot boot`. It never writes a register, and it touches the
+  * DWC3 / PHY register blocks only when the GCC status registers say their
+  * power domain and clocks are on (an access to a gated block would hang).
++ *
++ * SAGIT (Mi 6, MSM8998): boot-arg sagit_usb, 1 = report only (reads), 2 = also start the USB network device.
++ * Same controller type at 0x0a800000 (msm8998.dtsi), clock registers from gcc-msm8998.c. No regulator, clock,
++ * reset or PHY register is written: if the bootloader did not leave USB running, the driver stops.
++ * The device is CDC-NCM, which Windows 11, macOS and Linux know. The phone is 169.254.7.2/16, so a PC that
++ * gets no address by itself (link-local) reaches it without any setup. The kernel log is sent to whoever
++ * sends a datagram to UDP port 5140.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -44,10 +51,19 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ #define GCC_USB30_PRIM_GDSCR    0x0f004         /* bit 31: power on */
+ #define CBCR_CLK_OFF            (1u << 31)
+ 
+-static const struct {
++static uint32_t sagit_usb;
++static const struct usb_clk {
+ 	const char *name;
+ 	uint32_t    off;
+-} usb_cbcr[] = {
++} usb_cbcr_sagit[7] = {                 /* same order: 0 and 3 are needed for the controller, 5 for the PHY */
++	{ "master", 0x0f008 },
++	{ "sleep", 0x0f00c },
++	{ "utmi", 0x0f010 },
++	{ "cfg-noc-axi", 0x05018 },
++	{ "aggre-axi", 0x82024 },
++	{ "ahb2phy", 0x6a004 },
++	{ "clkref", 0x88014 },
++}, usb_cbcr_sweet[7] = {
+ 	{ "master", 0x0f010 },
+ 	{ "sleep", 0x0f014 },
+ 	{ "utmi", 0x0f018 },
+@@ -74,14 +90,19 @@ void
+ sweet_usb_probe(void)
+ {
+ 	int enabled = 1;
+-	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
++	uint32_t gdscr, cbcr[7];
+ 	bool clocks_on = true;
+ 
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("sagit_usb", &sagit_usb, sizeof(sagit_usb));
++	if (sagit_usb) {
++		enabled = (int)sagit_usb;
++	}
+ 	if (!enabled) {
+ 		return;
+ 	}
++	const struct usb_clk *usb_cbcr = sagit_usb ? usb_cbcr_sagit : usb_cbcr_sweet;
+ 	vm_offset_t gcc = ml_io_map(GCC_PA, GCC_SIZE);
+ 	if (gcc == 0) {
+ 		printf("SWEET USB: GCC map failed\n");
+@@ -89,7 +110,7 @@ sweet_usb_probe(void)
+ 	}
+ 	gdscr = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
+ 	printf("SWEET USB: GDSC usb30_prim 0x%08x (%s)\n", gdscr, (gdscr & (1u << 31)) ? "on" : "off");
+-	for (unsigned i = 0; i < sizeof(usb_cbcr) / sizeof(usb_cbcr[0]); i++) {
++	for (unsigned i = 0; i < 7; i++) {
+ 		cbcr[i] = usb_rd(gcc, usb_cbcr[i].off);
+ 		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i],
+ 		    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
+@@ -98,9 +119,12 @@ sweet_usb_probe(void)
+ 	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
+ 	if (!clocks_on) {
+ 		printf("SWEET USB: controller unpowered or unclocked; DWC3 not read\n");
++		if (sagit_usb) {
++			printf("SAGIT USB: RESULT: the bootloader left USB off. Nothing was switched on.\n");
++		}
+ 		return;
+ 	}
+-	vm_offset_t dwc = ml_io_map(DWC3_PA, DWC3_SIZE);
++	vm_offset_t dwc = ml_io_map(sagit_usb ? 0x0a800000 : DWC3_PA, DWC3_SIZE);
+ 	if (dwc == 0) {
+ 		printf("SWEET USB: DWC3 map failed\n");
+ 		return;
+@@ -113,6 +137,13 @@ sweet_usb_probe(void)
+ 	printf("SWEET USB: DWC3 GEVNTADR 0x%08x%08x GEVNTSIZ 0x%08x GEVNTCOUNT 0x%08x GHWPARAMS0 0x%08x\n",
+ 	    usb_rd(dwc, 0xc404), usb_rd(dwc, 0xc400), usb_rd(dwc, 0xc408), usb_rd(dwc, 0xc40c),
+ 	    usb_rd(dwc, 0xc140));
++	if (sagit_usb) {
++		uint32_t id = usb_rd(dwc, 0xc120);
++		printf("SAGIT USB: RESULT: USB is powered and clocked, controller %s\n", (id >> 16) == 0x5533 ? "found" : "NOT RECOGNISED");
++		if ((id >> 16) != 0x5533) {
++			return;
++		}
++	}
+ 	if (enabled >= 2) {
+ 		sweet_usb_gadget_start(dwc);
+ 	}
+@@ -120,7 +151,7 @@ sweet_usb_probe(void)
+ 		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
+ 		return;
+ 	}
+-	vm_offset_t phy = ml_io_map(QUSB2_PA, QUSB2_SIZE);
++	vm_offset_t phy = ml_io_map(sagit_usb ? 0x0c012000 : QUSB2_PA, QUSB2_SIZE);
+ 	if (phy == 0) {
+ 		return;
+ 	}
+@@ -202,10 +233,11 @@ sweet_usb_probe(void)
+ #define UD_SETUP        0x1040          /* 8-byte setup packet */
+ #define UD_DATA         0x1100          /* ep0 data stage, 512 bytes */
+ #define UD_NOTIFY       0x1300          /* 16-byte notification */
+-#define UD_RX           0x2000          /* one received frame */
+-#define UD_TX           0x2800          /* one frame to send */
+-#define UD_FRAME_MAX    0x800
+-#define UD_SIZE         0x4000
++#define UD_RX           0x4000          /* one received NTB (block of frames) */
++#define UD_RX_MAX       0x4000
++#define UD_TX           0x8000          /* one NTB with one frame to send */
++#define UD_TX_MAX       0x800
++#define UD_SIZE         0xc000
+ 
+ /* Physical endpoints: 2n = OUT, 2n+1 = IN */
+ #define EP_RX           2               /* 0x01 bulk OUT */
+@@ -226,6 +258,8 @@ static struct {
+ 	uint32_t    events;
+ 	bool        configured;
+ 	uint8_t     data_alt;       /* data interface alternate setting */
++	uint8_t     notify;         /* 1: speed notification running, 2: connection notification running */
++	uint16_t    tx_seq;
+ 	/* network */
+ 	ifnet_t     ifp;
+ 	lck_mtx_t  *lock;           /* TX ring and TX endpoint */
+@@ -326,29 +360,107 @@ ud_stall(void)
+ }
+ 
+ /*
+- * USB descriptors: a CDC-ECM (Ethernet) function, which Linux (cdc_ether)
+- * and macOS drive without extra drivers. VID 0x1209 / PID 0x0001 =
+- * pid.codes test ID, not a product.
++ * USB descriptors: a CDC-NCM (Ethernet) function behind an interface association, as Linux' g_ncm does it.
++ * VID 0x1209 / PID 0x0001 = pid.codes test ID, not a product.
+  */
+ static const uint8_t ud_dev_desc[18] = {
+-	18, 1, 0x00, 0x02, 0x02, 0x00, 0x00, 64,
+-	0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1,
++	18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64,
++	0x09, 0x12, 0x01, 0x00, 0x00, 0x02, 1, 2, 3, 1,
+ };
+-static const uint8_t ud_cfg_desc[80] = {
+-	9, 2, 80, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
+-	9, 4, 0, 0, 1, 0x02, 0x06, 0x00, 0,             /* comm interface 0: CDC ECM, 1 endpoint */
++static const uint8_t ud_cfg_desc[94] = {
++	9, 2, 94, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
++	8, 11, 0, 2, 0x02, 0x0d, 0x00, 0,               /* association: interfaces 0 and 1, CDC NCM */
++	9, 4, 0, 0, 1, 0x02, 0x0d, 0x00, 0,             /* comm interface 0: CDC NCM, 1 endpoint */
+ 	5, 0x24, 0x00, 0x10, 0x01,                      /* header, CDC 1.10 */
+ 	5, 0x24, 0x06, 0, 1,                            /* union: control 0, data 1 */
+ 	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0, /* ethernet: MAC string 4, max segment 1514 */
++	6, 0x24, 0x1a, 0x00, 0x01, 0,                   /* NCM 1.00, no optional requests */
+ 	7, 5, 0x82, 0x03, 16, 0, 9,                     /* ep 0x82 interrupt IN, 16 bytes, 2^(9-1) uframes */
+-	9, 4, 1, 0, 0, 0x0a, 0x00, 0x00, 0,             /* data interface 1 alt 0: no endpoints */
+-	9, 4, 1, 1, 2, 0x0a, 0x00, 0x00, 0,             /* data interface 1 alt 1: two bulk endpoints */
++	9, 4, 1, 0, 0, 0x0a, 0x00, 0x01, 0,             /* data interface 1 alt 0: no endpoints */
++	9, 4, 1, 1, 2, 0x0a, 0x00, 0x01, 0,             /* data interface 1 alt 1: two bulk endpoints */
+ 	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
+ 	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
+ };
++/* GET_NTB_PARAMETERS: 16-bit blocks, IN at most 2048 bytes, OUT at most 16384, everything aligned to 4 */
++static const uint8_t ud_ntb_params[28] = {
++	28, 0, 0x01, 0x00, 0x00, 0x08, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0,
++	0x00, 0x40, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0,
++};
++
++static inline uint32_t
++ncm16(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8;
++}
++
++static inline void
++ncm_put(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++}
++
++#define NCM_TX_HEAD     28u             /* block header 12 + frame table 16, the frame follows */
++
++/* Frame of len bytes is already at b + NCM_TX_HEAD. Returns the size of the whole block. */
++static uint32_t
++ncm_wrap(uint8_t *b, uint32_t len, uint16_t seq)
++{
++	uint32_t total = NCM_TX_HEAD + len;
++	if ((total % 512) == 0) {
++		b[total++] = 0;                 /* a short packet ends the block without a zero-length one */
++	}
++	memcpy(b, "NCMH", 4);
++	ncm_put(b + 4, 12);
++	ncm_put(b + 6, seq);
++	ncm_put(b + 8, total);
++	ncm_put(b + 10, 12);
++	memcpy(b + 12, "NCM0", 4);
++	ncm_put(b + 16, 16);
++	ncm_put(b + 18, 0);
++	ncm_put(b + 20, NCM_TX_HEAD);
++	ncm_put(b + 22, len);
++	ncm_put(b + 24, 0);
++	ncm_put(b + 26, 0);
++	return total;
++}
++
++/* Calls frame() for each Ethernet frame in a received block. Every offset comes from the host and is checked. */
++static void
++ncm_unwrap(const uint8_t *b, uint32_t size, void (*frame)(const uint8_t *p, uint32_t len))
++{
++	if (size < 12 || memcmp(b, "NCMH", 4) != 0 || ncm16(b + 4) != 12) {
++		return;
++	}
++	uint32_t ndp = ncm16(b + 10);
++	for (int tables = 0; ndp != 0 && tables < 8; tables++) {
++		if (ndp + 16 > size || (memcmp(b + ndp, "NCM0", 4) != 0 && memcmp(b + ndp, "NCM1", 4) != 0)) {
++			return;
++		}
++		uint32_t n = ncm16(b + ndp + 4);
++		if (n < 16 || ndp + n > size) {
++			return;
++		}
++		uint32_t tail = memcmp(b + ndp, "NCM1", 4) == 0 ? 4 : 0;        /* NCM1: frames carry a CRC */
++		for (uint32_t e = 8; e + 4 <= n; e += 4) {
++			uint32_t off = ncm16(b + ndp + e), len = ncm16(b + ndp + e + 2);
++			if (off == 0 || len == 0) {
++				break;
++			}
++			if (off + len > size) {
++				return;
++			}
++			if (len > tail) {
++				frame(b + off, len - tail);
++			}
++		}
++		ndp = ncm16(b + ndp + 6);
++	}
++}
++
+ /* The host side's MAC (ECM iMACAddress); the phone's own is ..:02 */
+ static const char *const ud_strings[] = {
+-	NULL, "ios-sweet", "Sweet iOS (USB Ethernet)", "0001", "02005E77EE01",
++	NULL, "ios-sweet", "iOS on Mi 6 (USB network)", "0001", "02005E77EE01",
+ };
+ static const uint8_t ud_phone_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x02 };
+ 
+@@ -381,6 +493,14 @@ static void
+ ud_notify_connected(void)
+ {
+ 	uint8_t *n = (uint8_t *)(ud.dma + UD_NOTIFY);
++	if (ud.notify == 1) {
++		static const uint8_t speed[16] = {              /* CONNECTION_SPEED_CHANGE: 480 Mbit/s both ways */
++			0xa1, 0x2a, 0, 0, 0, 0, 8, 0, 0x00, 0x38, 0x9c, 0x1c, 0x00, 0x38, 0x9c, 0x1c,
++		};
++		memcpy(n, speed, 16);
++		ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 16, TRBCTL_NORMAL);
++		return;
++	}
+ 	n[0] = 0xa1; n[1] = 0x00;       /* NETWORK_CONNECTION */
+ 	n[2] = 1; n[3] = 0;             /* connected */
+ 	n[4] = 0; n[5] = 0;             /* interface 0 */
+@@ -409,7 +529,7 @@ ud_configure(void)
+ 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
+ 	ud.configured = true;
+ 	ud_rx_arm();
+-	printf("SWEET USB: ECM endpoints configured\n");
++	printf("SWEET USB: NCM endpoints configured\n");
+ }
+ 
+ static void
+@@ -426,8 +546,16 @@ ud_setup(void)
+ 
+ 	printf("SWEET USB: setup %02x %02x %04x %04x len %u\n", type, req, value, index, length);
+ 	ud.data_in = (type & 0x80) != 0;
+-	if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
+-		ok = (length == 0);
++	if ((type & 0x60) == 0x20) {    /* class requests of NCM */
++		if (req == 0x80 && ud.data_in) {                /* GET_NTB_PARAMETERS */
++			memcpy(data, ud_ntb_params, sizeof(ud_ntb_params)); n = sizeof(ud_ntb_params);
++		} else if (req == 0x85 && ud.data_in) {         /* GET_NTB_INPUT_SIZE */
++			memcpy(data, ud_ntb_params + 4, 4); n = 4;
++		} else if (req == 0x83 && ud.data_in) {         /* GET_NTB_FORMAT: 16-bit */
++			data[0] = data[1] = 0; n = 2;
++		} else if (req != 0x86) {                       /* SET_NTB_INPUT_SIZE cannot go below our 2048 */
++			ok = (length == 0);                     /* e.g. SET_ETHERNET_PACKET_FILTER */
++		}
+ 	} else if ((type & 0x60) != 0) {
+ 		ok = false;
+ 	} else if (req == 6) {          /* GET_DESCRIPTOR */
+@@ -453,7 +581,8 @@ ud_setup(void)
+ 	} else if (req == 11) {         /* SET_INTERFACE */
+ 		if (index == 1) {
+ 			ud.data_alt = (uint8_t)value;
+-			if (value == 1 && ud.configured) {
++			if (value == 1 && ud.configured && ud.notify != 1) {
++				ud.notify = 1;
+ 				ud_notify_connected();
+ 			}
+ 		}
+@@ -487,7 +616,40 @@ ud_setup(void)
+ static void
+ ud_rx_arm(void)
+ {
+-	ud_start_trb(EP_RX, UD_TRB_RX, UD_RX, UD_FRAME_MAX, TRBCTL_NORMAL);
++	ud_start_trb(EP_RX, UD_TRB_RX, UD_RX, UD_RX_MAX, TRBCTL_NORMAL);
++}
++
++static void
++ud_rx_frame(const uint8_t *p, uint32_t len)
++{
++	if (ud.ifp == NULL || len < ETHER_HDR_LEN || len > ETHER_MAX_LEN) {
++		return;
++	}
++	/*
++	 * One mbuf with a 2 KiB cluster holds any frame. (mbuf_allocpacket
++	 * may return a first mbuf of length 0: stripping the header from
++	 * it panicked "Failed mbuf validity check: len -14".)
++	 */
++	mbuf_t m = NULL;
++	if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 &&
++	    mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 &&
++	    (mbuf_flags(m) & MBUF_EXT) && mbuf_maxlen(m) >= len) {
++		struct ifnet_stat_increment_param stats = {};
++		memcpy(mbuf_data(m), p, len);
++		mbuf_setlen(m, len);
++		mbuf_pkthdr_setlen(m, len);
++		void *frame_header = mbuf_data(m);
++		mbuf_pkthdr_setrcvif(m, ud.ifp);
++		mbuf_pkthdr_setheader(m, frame_header);
++		mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
++		(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN, mbuf_len(m) - ETHER_HDR_LEN);
++		stats.packets_in = 1;
++		stats.bytes_in = len;
++		ud.rx_frames++;
++		ifnet_input(ud.ifp, m, &stats);
++	} else if (m != NULL) {
++		mbuf_freem(m);
++	}
+ }
+ 
+ static void
+@@ -495,35 +657,10 @@ ud_rx_done(void)
+ {
+ 	volatile uint32_t *t = (volatile uint32_t *)(ud.dma + UD_TRB_RX);
+ 	ud_sync(UD_TRB_RX, 16);
+-	uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
+-	ud_sync(UD_RX, UD_FRAME_MAX);
+-	if (ud.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
+-		/*
+-		 * One mbuf with a 2 KiB cluster holds any frame. (mbuf_allocpacket
+-		 * may return a first mbuf of length 0: stripping the header from
+-		 * it panicked "Failed mbuf validity check: len -14".)
+-		 */
+-		mbuf_t m = NULL;
+-		if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 &&
+-		    mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 &&
+-		    (mbuf_flags(m) & MBUF_EXT) && mbuf_maxlen(m) >= len) {
+-			struct ifnet_stat_increment_param stats = {};
+-			memcpy(mbuf_data(m), (const void *)(ud.dma + UD_RX), len);
+-			mbuf_setlen(m, len);
+-			mbuf_pkthdr_setlen(m, len);
+-			void *frame_header = mbuf_data(m);
+-			mbuf_pkthdr_setrcvif(m, ud.ifp);
+-			mbuf_pkthdr_setheader(m, frame_header);
+-			mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
+-			(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN, mbuf_len(m) - ETHER_HDR_LEN);
+-			stats.packets_in = 1;
+-			stats.bytes_in = len;
+-			ud.rx_frames++;
+-			ifnet_input(ud.ifp, m, &stats);
+-		} else if (m != NULL) {
+-			mbuf_freem(m);
+-		}
+-	}
++	uint32_t left = t[2] & 0xffffff;
++	uint32_t size = left <= UD_RX_MAX ? UD_RX_MAX - left : 0;
++	ud_sync(UD_RX, UD_RX_MAX);
++	ncm_unwrap((const uint8_t *)(ud.dma + UD_RX), size, ud_rx_frame);
+ 	ud_rx_arm();
+ }
+ 
+@@ -540,13 +677,9 @@ ud_tx_kick_locked(void)
+ 			mbuf_freem(m);
+ 			continue;
+ 		}
+-		mbuf_copydata(m, 0, len, (void *)(ud.dma + UD_TX));
++		mbuf_copydata(m, 0, len, (void *)(ud.dma + UD_TX + NCM_TX_HEAD));
+ 		mbuf_freem(m);
+-		/* A frame of a multiple of 512 bytes would need a zero-length
+-		 * packet to end it; one pad byte does the same (IP ignores it). */
+-		if ((len % 512) == 0) {
+-			((uint8_t *)(ud.dma + UD_TX))[len++] = 0;
+-		}
++		len = ncm_wrap((uint8_t *)(ud.dma + UD_TX), (uint32_t)len, ud.tx_seq++);
+ 		ud.tx_busy = true;
+ 		ud.tx_frames++;
+ 		ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, (uint32_t)len, TRBCTL_NORMAL);
+@@ -593,7 +726,7 @@ ud_if_detach(ifnet_t ifp __unused)
+ {
+ }
+ 
+-/* ue0, 192.168.7.2/24 (the host side is 192.168.7.1). */
++/* ue0, 169.254.7.2/16: link-local, see the top of this file. */
+ static void
+ ud_if_create(void)
+ {
+@@ -607,8 +740,8 @@ ud_if_create(void)
+ 	init.ver = IFNET_INIT_CURRENT_VERSION;
+ 	init.len = sizeof(init);
+ 	init.flags = IFNET_INIT_LEGACY;
+-	init.uniqueid = "sweet-usb-ecm";
+-	init.uniqueid_len = sizeof("sweet-usb-ecm") - 1;
++	init.uniqueid = "sweet-usb-ncm";
++	init.uniqueid_len = sizeof("sweet-usb-ncm") - 1;
+ 	init.name = "ue";
+ 	init.unit = 0;
+ 	init.family = IFNET_FAMILY_ETHERNET;
+@@ -652,20 +785,20 @@ ud_if_create(void)
+ 		struct sockaddr_in *a = (struct sockaddr_in *)&ifra.ifra_addr;
+ 		a->sin_len = sizeof(*a);
+ 		a->sin_family = AF_INET;
+-		a->sin_addr.s_addr = htonl(0xc0a80702);         /* 192.168.7.2 */
++		a->sin_addr.s_addr = htonl(0xa9fe0702);         /* 169.254.7.2 */
+ 		a = (struct sockaddr_in *)&ifra.ifra_mask;
+ 		a->sin_len = sizeof(*a);
+ 		a->sin_family = AF_INET;
+-		a->sin_addr.s_addr = htonl(0xffffff00);
++		a->sin_addr.s_addr = htonl(0xffff0000);
+ 		a = (struct sockaddr_in *)&ifra.ifra_broadaddr;
+ 		a->sin_len = sizeof(*a);
+ 		a->sin_family = AF_INET;
+-		a->sin_addr.s_addr = htonl(0xc0a807ff);
++		a->sin_addr.s_addr = htonl(0xa9feffff);
+ 		err = sock_ioctl(so, SIOCAIFADDR, &ifra);
+ 		sock_close(so);
+ 	}
+ 	ifnet_set_flags(ud.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+-	printf("SWEET USB: ue0 192.168.7.2/24 %s (err %d)\n", err ? "NOT configured" : "up", err);
++	printf("SWEET USB: ue0 169.254.7.2/16 %s (err %d)\n", err ? "NOT configured" : "up", err);
+ }
+ 
+ static void
+@@ -697,6 +830,13 @@ ud_event(uint32_t ev)
+ 		ud_rx_done();
+ 		return;
+ 	}
++	if (ep == EP_INT && type == 1) {
++		if (ud.notify == 1) {
++			ud.notify = 2;
++			ud_notify_connected();
++		}
++		return;
++	}
+ 	if (ep == EP_TX && type == 1) {
+ 		lck_mtx_lock(ud.lock);
+ 		ud.tx_busy = false;
+@@ -765,10 +905,9 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ }
+ 
+ /*
+- * Live console log over USB Ethernet: every 100 ms the new bytes of the
+- * console ring (bsd/dev/sweet_ufs.c) go as UDP datagrams to
+- * 192.168.7.1:5140 (on the PC: nc -ukl 5140). Starts with the last 64 KiB
+- * so the boot is included. Nothing here may print (it would feed itself).
++ * Live console log over USB: any datagram to UDP port 5140 of the phone asks for it, the answers go to its
++ * sender until 10 s after its last datagram. A new sender first gets the last 1 MiB, so the boot is included.
++ * (The PC asks first, so its firewall lets the answers in.) Nothing here may print, it would feed itself.
+  * Boot-arg sweetusblog=0 disables it.
+  */
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+@@ -777,36 +916,66 @@ extern uint64_t sweet_log_position(void);
+ static void
+ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	static char chunk[1400];
++	static char chunk[1400], hello[64];
+ 	socket_t so = NULL;
+-	struct sockaddr_in to;
+-	uint64_t pos = sweet_log_position();
++	struct sockaddr_in me, to;
++	uint64_t pos = 0;
++	uint32_t quiet = 1000;
+ 
+-	pos = pos > 65536 ? pos - 65536 : 0;
+ 	bzero(&to, sizeof(to));
+-	to.sin_len = sizeof(to);
+-	to.sin_family = AF_INET;
+-	to.sin_port = htons(5140);
+-	to.sin_addr.s_addr = htonl(0xc0a80701);         /* 192.168.7.1 */
+ 	for (;;) {
+-		ud_sleep_ms(100);
++		ud_sleep_ms(50);
+ 		if (!ud.configured) {
+ 			continue;
+ 		}
+-		if (so == NULL && sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
+-			so = NULL;
++		if (so == NULL) {
++			bzero(&me, sizeof(me));
++			me.sin_len = sizeof(me);
++			me.sin_family = AF_INET;
++			me.sin_port = htons(5140);
++			if (sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
++				so = NULL;
++				continue;
++			}
++			if (sock_bind(so, (struct sockaddr *)&me) != 0) {
++				sock_close(so);
++				so = NULL;
++				continue;
++			}
++		}
++		for (int i = 0; i < 8; i++) {
++			struct sockaddr_in from;
++			struct iovec iov = { .iov_base = hello, .iov_len = sizeof(hello) };
++			struct msghdr msg = {
++				.msg_name = &from, .msg_namelen = sizeof(from),
++				.msg_iov = &iov, .msg_iovlen = 1,
++			};
++			size_t got = 0;
++			bzero(&from, sizeof(from));
++			if (sock_receive(so, &msg, MSG_DONTWAIT, &got) != 0 || from.sin_family != AF_INET) {
++				break;
++			}
++			if (from.sin_addr.s_addr != to.sin_addr.s_addr || from.sin_port != to.sin_port || quiet > 200) {
++				pos = sweet_log_position();
++				pos = pos > (1u << 20) ? pos - (1u << 20) : 0;
++				to = from;
++			}
++			quiet = 0;
++		}
++		if (quiet > 200) {              /* nobody has asked for 10 s */
+ 			continue;
+ 		}
++		quiet++;
+ 		uint32_t n;
+-		while ((n = sweet_log_copy(&pos, chunk, sizeof(chunk))) > 0) {
++		for (int i = 0; i < 24 && (n = sweet_log_copy(&pos, chunk, sizeof(chunk))) > 0; i++) {
+ 			struct iovec iov = { .iov_base = chunk, .iov_len = n };
+ 			struct msghdr msg = {
+ 				.msg_name = &to, .msg_namelen = sizeof(to),
+ 				.msg_iov = &iov, .msg_iovlen = 1,
+ 			};
+ 			size_t sent = 0;
+-			if (sock_send(so, &msg, 0, &sent) != 0) {
+-				break;          /* no route/ARP yet: retry later */
++			if (sock_send(so, &msg, MSG_DONTWAIT, &sent) != 0) {
++				break;
+ 			}
+ 		}
+ 	}
+@@ -866,7 +1035,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	dwc_wr(DALEPENA, 0x3);
+ 	ud_start_setup();
+ 
+-	vm_offset_t qs = ml_io_map(QSCRATCH_PA, 0x100);
++	vm_offset_t qs = ml_io_map(sagit_usb ? 0x0a8f8800 : QSCRATCH_PA, 0x100);
+ 	if (qs != 0) {
+ 		uint32_t hs = usb_rd(qs, QSCRATCH_HS_PHY_CTRL), ss = usb_rd(qs, QSCRATCH_SS_PHY_CTRL);
+ 		printf("SWEET USB: QSCRATCH HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x GENERAL_CFG 0x%08x\n",
