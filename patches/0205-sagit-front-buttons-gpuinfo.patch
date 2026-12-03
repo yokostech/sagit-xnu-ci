@@ -14,10 +14,10 @@ index 9018661..3a85f27 100644
  bsd/dev/sweet_touch.c			standard
 diff --git a/bsd/dev/sagit_gpuinfo.c b/bsd/dev/sagit_gpuinfo.c
 new file mode 100644
-index 0000000..54897dd
+index 0000000..5b8f076
 --- /dev/null
 +++ b/bsd/dev/sagit_gpuinfo.c
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,95 @@
 +/*
 + * SAGIT (Xiaomi Mi 6, MSM8998): how did the bootloader leave the Adreno 540? Boot-arg sagit_gpuinfo=1, otherwise off.
 + *
@@ -30,6 +30,7 @@ index 0000000..54897dd
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
 +#include <sys/systm.h>
++#include <mach/thread_act.h>
 +#include <kern/clock.h>
 +#include <kern/thread.h>
 +#include <kern/sched_prim.h>
