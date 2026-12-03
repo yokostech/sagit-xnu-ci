@@ -1,0 +1,144 @@
+SAGIT: give RAM layer blocks back when HFS frees them (ufsram), limit the FULL message, allow up to 2048 MiB.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 63bde13..c42c0cd 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -130,6 +130,9 @@ static struct {
+ 	uint32_t *ram_key;                      /* partition block + 1, 0: free entry */
+ 	uint32_t *ram_slot;
+ 	uint32_t ram_used, ram_max, ram_mask;
++	uint32_t *ram_free;                     /* slots given back by sagit_ufs_discard */
++	uint32_t ram_nfree, ram_shown;
++	uint64_t ram_dropped;
+ } su;
+ 
+ static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
+@@ -503,11 +506,15 @@ sagit_ram_write(uint64_t off, const uint8_t *from, uint32_t count)
+ 		uint8_t *page = sagit_ram_find(block, &at);
+ 
+ 		if (!page) {
+-			if (su.ram_used == su.ram_max) {
+-				printf("SAGIT UFS RAM: FULL, all %u MiB used, write refused\n", su.ram_max >> 8);
++			if (su.ram_used == su.ram_max && su.ram_nfree == 0) {
++				static uint32_t told;
++				if (told++ % 1000 == 0) {
++					printf("SAGIT UFS RAM: FULL, all %u MiB used, write refused\n", su.ram_max >> 8);
++				}
+ 				return ENOSPC;
+ 			}
+-			page = su.ram + (uint64_t)su.ram_used * UFS_BLOCK;
++			uint32_t slot = su.ram_nfree ? su.ram_free[su.ram_nfree - 1] : su.ram_used;
++			page = su.ram + (uint64_t)slot * UFS_BLOCK;
+ 			if (n != UFS_BLOCK) {           /* keep the rest of the block */
+ 				int error = ufs_read_blocks(su.first_block + block, 1);
+ 				if (error) {
+@@ -515,10 +522,18 @@ sagit_ram_write(uint64_t off, const uint8_t *from, uint32_t count)
+ 				}
+ 				memcpy(page, (const void *)(su.dma + DMA_BOUNCE), UFS_BLOCK);
+ 			}
+-			su.ram_slot[at] = su.ram_used++;
++			if (su.ram_nfree) {
++				su.ram_nfree--;
++			} else {
++				su.ram_used++;
++			}
++			su.ram_slot[at] = slot;
+ 			su.ram_key[at] = (uint32_t)block + 1;
+-			if ((su.ram_used & 8191) == 0) {
+-				printf("SAGIT UFS RAM: %u of %u MiB used\n", su.ram_used >> 8, su.ram_max >> 8);
++			uint32_t live = su.ram_used - su.ram_nfree;
++			if (live >= su.ram_shown + 8192) {
++				su.ram_shown = live;
++				printf("SAGIT UFS RAM: %u of %u MiB used, %llu MiB given back so far\n",
++				    live >> 8, su.ram_max >> 8, su.ram_dropped >> 8);
+ 			}
+ 		}
+ 		memcpy(page + skip, from, n);
+@@ -529,6 +544,46 @@ sagit_ram_write(uint64_t off, const uint8_t *from, uint32_t count)
+ 	return 0;
+ }
+ 
++/*
++ * HFS freed these bytes (hfs_unmap_free_extent): forget their RAM copies, so
++ * files that are written and deleted again do not fill the layer. Reads of
++ * them give the old flash contents until they are written again. This only
++ * touches RAM, nothing is sent to the device.
++ */
++void sagit_ufs_discard(dev_t dev, uint64_t off, uint64_t len);
++
++void
++sagit_ufs_discard(dev_t dev, uint64_t off, uint64_t len)
++{
++	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++
++	if (!su.ready || su.ram == NULL || dev != su.bdev || off > part_bytes || len > part_bytes - off) {
++		return;
++	}
++	uint64_t first = (off + UFS_BLOCK - 1) / UFS_BLOCK, end = (off + len) / UFS_BLOCK;
++
++	lck_mtx_lock(&sweet_ufs_lock);
++	for (uint64_t block = first; block < end && su.ram_used != su.ram_nfree; block++) {
++		uint32_t hole, i;
++		if (sagit_ram_find(block, &hole) == NULL) {
++			continue;
++		}
++		su.ram_free[su.ram_nfree++] = su.ram_slot[hole];
++		su.ram_dropped++;
++		/* Close the gap: move back later entries whose search would pass it. */
++		for (i = (hole + 1) & su.ram_mask; su.ram_key[i] != 0; i = (i + 1) & su.ram_mask) {
++			uint32_t home = (su.ram_key[i] * 2654435761u) & su.ram_mask;
++			if (((i - home) & su.ram_mask) >= ((i - hole) & su.ram_mask)) {
++				su.ram_key[hole] = su.ram_key[i];
++				su.ram_slot[hole] = su.ram_slot[i];
++				hole = i;
++			}
++		}
++		su.ram_key[hole] = 0;
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++}
++
+ static void
+ sagit_ram_init(void)
+ {
+@@ -538,17 +593,18 @@ sagit_ram_init(void)
+ 	if (!PE_parse_boot_argn("ufsram", &mib, sizeof(mib)) || mib == 0 || su.writable) {
+ 		return;
+ 	}
+-	mib = MIN(mib, 1024);
++	mib = MIN(mib, 2048);
+ 	while (entries < mib * 256 * 2) {
+ 		entries *= 2;                   /* at most half full */
+ 	}
+ 	if (kmem_alloc(kernel_map, &data, (vm_size_t)mib << 20, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
+-	    kmem_alloc(kernel_map, &index, round_page(entries * 2 * sizeof(uint32_t)), KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++	    kmem_alloc(kernel_map, &index, round_page((entries * 2 + mib * 256) * sizeof(uint32_t)), KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("SAGIT UFS RAM: no memory for %u MiB, the root stays read-only\n", mib);
+ 		return;
+ 	}
+ 	su.ram_key = (uint32_t *)index;
+ 	su.ram_slot = su.ram_key + entries;
++	su.ram_free = su.ram_slot + entries;
+ 	su.ram_mask = entries - 1;
+ 	su.ram_max = mib * 256;
+ 	su.ram = (uint8_t *)data;
+diff --git a/bsd/sweet_hfs/core/VolumeAllocation.c b/bsd/sweet_hfs/core/VolumeAllocation.c
+index f050c72..7f6cb56 100644
+--- a/bsd/sweet_hfs/core/VolumeAllocation.c
++++ b/bsd/sweet_hfs/core/VolumeAllocation.c
+@@ -500,6 +500,14 @@ static void hfs_unmap_free_extent(struct hfsmount *hfsmp, u_int32_t startingBloc
+ 			}
+ 		}
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	else {
++		/* SAGIT: no journal to wait for. Only the RAM layer (ufsram) listens, sweet_ufs.c. */
++		extern void sagit_ufs_discard(dev_t dev, uint64_t off, uint64_t len);
++		sagit_ufs_discard(hfsmp->hfs_raw_dev, (u_int64_t)startingBlock * hfsmp->blockSize + (u_int64_t)hfsmp->hfsPlusIOPosOffset,
++		    (u_int64_t)numBlocks * hfsmp->blockSize);
++	}
++#endif
+ 
+ 	if (hfs_kdebug_allocation & HFSDBG_UNMAP_ENABLED)
+ 		KERNEL_DEBUG_CONSTANT(HFSDBG_UNMAP_FREE | DBG_FUNC_END, err, 0, 0, 0, 0);

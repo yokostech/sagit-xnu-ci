@@ -1,0 +1,100 @@
+SAGIT: present the iPhone 8 display (750x1334) scaled to the inherited 32 bpp panel when the device tree describes it. sweetfb_native=1 turns it off.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0b74099..ef283b9 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -142,6 +142,7 @@ public:
+ 	bool          fBlanked;         /* display asleep: swaps are kept, not shown */
+ 	/* Pixel 1: fPhys..fRowBytes describe the 750x1334 RAM surface, these the panel */
+ 	bool          fScaled;
++	uint32_t      fPanelBpp;                /* bytes per panel pixel: 3 or 4 */
+ 	uintptr_t     fPanel;
+ 	uint32_t      fPanelW, fPanelH, fPanelStride;
+ 	IOBufferMemoryDescriptor *fShadow;
+@@ -348,6 +349,15 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++/* /arm-io/disp0 canvas-width, which MobileGestalt reads, is the iPhone 8's. */
++static bool
++sagitIsIPhone8(IOService *disp)
++{
++	OSData *w = OSDynamicCast(OSData, disp->getProperty("canvas-width"));
++	return sweet_fbcon_inherited() && w != NULL && w->getLength() == sizeof(uint32_t) &&
++	       *(const uint32_t *)w->getBytesNoCopy() == SWEET_FB_P1_W;
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -361,17 +371,23 @@ AppleCLCD::start(IOService *provider)
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+ 	fRowBytes = (uint32_t)video.v_rowBytes;
+-	if (video.v_depth == 24 && fPhys != 0 && fWidth != 0 && fHeight != 0 &&
+-	    fRowBytes >= fWidth * 3 && !startScaled()) {
+-		IOLog("SWEET FB: 24 bpp setup failed\n");
++	int native = 0;
++	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++	fPanelBpp = (uint32_t)video.v_depth / 8;
++	/*
++	 * SAGIT: the inherited 32 bpp panel takes the same way when the device
++	 * tree describes the iPhone 8 display. The X's 1125x2436 next to an
++	 * iPhone 8 identity, @2x, is a screen that no iPhone has.
++	 */
++	if ((fPanelBpp == 3 || (fPanelBpp == 4 && !native && sagitIsIPhone8(provider))) &&
++	    fPhys != 0 && fWidth != 0 && fHeight != 0 && fRowBytes >= fWidth * fPanelBpp && !startScaled()) {
++		IOLog("SWEET FB: scaled setup failed\n");
+ 		return false;
+ 	}
+ 	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 4) {
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
+-	int native = 0;
+-	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+ 	if (!native && !fScaled && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+@@ -456,7 +472,7 @@ AppleCLCD::start(IOService *provider)
+ 	OSSafeReleaseNULL(bl);
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u%s\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH,
+-	    fScaled ? ", scaled to the 24 bpp panel" : "");
++	    fScaled ? ", scaled to the panel" : "");
+ 	return true;
+ }
+ 
+@@ -475,7 +491,7 @@ AppleCLCD::startScaled(void)
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+ 	    round_page(SWEET_FB_P1_STRIDE * SWEET_FB_P1_H), 0xFFFFFFFFFULL & ~(uint64_t)PAGE_MASK);
+ 	fRow = (uint8_t *)IOMallocData(SWEET_FB_P1_W * 4);
+-	fOut = (uint8_t *)IOMallocData(fPanelW * 3);
++	fOut = (uint8_t *)IOMallocData(fPanelW * fPanelBpp);
+ 	fXmap = (uint32_t *)IOMallocData(fPanelW * sizeof(uint32_t));
+ 	if (fPanel == 0 || fShadow == NULL || fRow == NULL || fOut == NULL || fXmap == NULL) {
+ 		return false;
+@@ -517,9 +533,12 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 		int32_t ly = (int32_t)(y * lh / fPanelH) - dy;
+ 		if (ly != last) {
+ 			memcpy(fRow, (const void *)(src + (uint64_t)(sy + ly) * bpr + (uint64_t)sx * 4), (size_t)w * 4);
+-			/* 4 BGRA pixels -> 3 words of BGR (the byte loop took ~48 ms a frame). */
+ 			uint32_t i = 0;
+ 			uint32_t *o = (uint32_t *)fOut;
++			for (; fPanelBpp == 4 && i < n; i++) {
++				*o++ = *(const uint32_t *)(fRow + fXmap[i]);
++			}
++			/* 4 BGRA pixels -> 3 words of BGR (the byte loop took ~48 ms a frame). */
+ 			for (; i + 4 <= n; i += 4) {
+ 				uint32_t p0 = *(const uint32_t *)(fRow + fXmap[i]);
+ 				uint32_t p1 = *(const uint32_t *)(fRow + fXmap[i + 1]);
+@@ -537,7 +556,7 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 			}
+ 			last = ly;
+ 		}
+-		memcpy((void *)(fPanel + (uint64_t)y * fPanelStride + (uint64_t)x0 * 3), fOut, (size_t)n * 3);
++		memcpy((void *)(fPanel + (uint64_t)y * fPanelStride + (uint64_t)x0 * fPanelBpp), fOut, (size_t)n * fPanelBpp);
+ 	}
+ }
+ 

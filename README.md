@@ -26,6 +26,8 @@ No iOS files, no IPSW, no Xcode, no Kernel Debug Kit, no phone firmware and no b
 
 **Temperatures and input (patches `0199` and `0200`, off by default).** `sagit_tsens=N` prints the chip's temperature sensors, `sagit_throttle=T` lets the scheduler use fewer cores when the chip is hot, and `sagit_input=1` uses the Mi 6 wiring for keys and touch. Clocks, regulators, the PMIC and the charger are never changed.
 
+**RAM layer and display (patches `0201` and `0202`).** `0201` gives blocks of the `ufsram` layer back when HFS frees them, so deleted files no longer fill it. It touches RAM only, the write block of patch `0196` is unchanged. `0202` shows the iPhone 8 display (750x1334) scaled to the whole 32 bpp panel when the device tree describes an iPhone 8. `sweetfb_native=1` turns that off.
+
 ## Result
 
 The run's `sagit-XCODE16-kernel` artifact holds `kernel.development.sweet.XCODE16`, the build log, the list of source hashes, a report and `SHA256SUMS`. If the build fails, the run page lists each different compiler error once.
