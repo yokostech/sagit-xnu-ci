@@ -24,6 +24,8 @@ No iOS files, no IPSW, no Xcode, no Kernel Debug Kit, no phone firmware and no b
 
 **RAM layer (patch `0198`, off by default).** With `ufsram=MiB` the kernel keeps writes to its root disk in RAM, so a read-write system can run without a single write to the phone. They are gone after a reset. The write block stays as it is.
 
+**Temperatures and input (patches `0199` and `0200`, off by default).** `sagit_tsens=N` prints the chip's temperature sensors, `sagit_throttle=T` lets the scheduler use fewer cores when the chip is hot, and `sagit_input=1` uses the Mi 6 wiring for keys and touch. Clocks, regulators, the PMIC and the charger are never changed.
+
 ## Result
 
 The run's `sagit-XCODE16-kernel` artifact holds `kernel.development.sweet.XCODE16`, the build log, the list of source hashes, a report and `SHA256SUMS`. If the build fails, the run page lists each different compiler error once.

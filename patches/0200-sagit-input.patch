@@ -1,0 +1,299 @@
+SAGIT: boot-arg sagit_input uses the Mi 6 wiring for the key and touch drivers. PMIC read-only, the touch supply and all regulators are never changed. Off by default.
+
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 0c548d1..f7c1eeb 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -10,6 +10,14 @@
+  * sweet_pmic_write (the battery's charger setup) writes through the
+  * peripheral's own channel. The volume GPIOs only get their pull-up (as Linux's
+  * tlmm_gpio_key_active pinctrl) if the bootloader left them without one.
++ *
++ * SAGIT: with boot-arg sagit_input=1 the MSM8998 arbiter is used and all three
++ * keys come from the PM8998, read through observer channels only (Linux
++ * msm8998.dtsi, pm8998.dtsi, msm8998-xiaomi-sagit.dts):
++ *   power        PON RT_STS 0x810 bit 0 (KPDPWR)
++ *   volume down  PON RT_STS 0x810 bit 1 (RESIN), reported as Home
++ *   volume up    GPIO6 RT_STS 0xc510 bit 0, active low
++ * No TLMM pin is touched and sweet_pmic_write() always refuses.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -28,11 +36,14 @@ bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+ bool sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val);
+ 
+ /* qcom,spmi@400f000: core, obsrvr, cnfg */
+-#define KEYS_CORE_PA     0x0400f000u
+-#define KEYS_OBS_PA      0x04c00000u
+-#define KEYS_CNFG_PA     0x0400a000u
++static uint32_t keys_core_pa = 0x0400f000u;
++static uint32_t keys_obs_pa = 0x04c00000u;
++static uint32_t keys_cnfg_pa = 0x0400a000u;
+ #define KEYS_CHNLS_PA    0x04400000u     /* write channels, EE 0 */
+-#define KEYS_APIDS       256u            /* core is 0xc00: map 0x800 + 4n */
++static uint32_t keys_apids = 256u;      /* core is 0xc00: map 0x800 + 4n */
++/* SAGIT: spmi@800f000 core, obsrvr, cnfg. Not const: the VM test points them at plain memory. */
++uint32_t sagit_spmi_pa[3] = { 0x0800f000u, 0x09400000u, 0x0800a000u };
++static bool sagit_keys;
+ #define KEYS_PON_RT      0x0810u
+ #define KEYS_NO_APID     0xffffu
+ /* pinctrl@1010000, one 4 KiB tile per GPIO: CFG +0, IN_OUT +4 */
+@@ -61,7 +72,7 @@ static uint16_t
+ keys_find_apid(uint16_t ppid)
+ {
+ 	uint16_t found = KEYS_NO_APID;
+-	for (uint32_t i = 0; i < KEYS_APIDS; ++i) {
++	for (uint32_t i = 0; i < keys_apids; ++i) {
+ 		uint32_t map = keys_rd(keys_core, 0x800u + 4u * i);
+ 		if (map == 0 || ((map >> 8) & 0xfffu) != ppid) {
+ 			continue;
+@@ -126,7 +137,7 @@ sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out)
+ 	}
+ 	if (i == obs_n && i < 32) {
+ 		uint16_t apid = keys_find_apid(ppid);
+-		obs[i] = apid == KEYS_NO_APID ? 0 : ml_io_map(KEYS_OBS_PA + 0x8000u * apid, 0x1000);
++		obs[i] = apid == KEYS_NO_APID ? 0 : ml_io_map(keys_obs_pa + 0x8000u * apid, 0x1000);
+ 		if (obs[i] != 0) {
+ 			obs_ppid[i] = ppid;
+ 			obs_n++;
+@@ -163,7 +174,7 @@ sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val)
+ 	static uint16_t ch_ppid[8];
+ 	static unsigned ch_n;
+ 	bool ok = false;
+-	if (keys_core == 0 || keys_cnfg == 0) {
++	if (sagit_keys || keys_core == 0 || keys_cnfg == 0) {   /* SAGIT: the PMIC is read-only */
+ 		return false;
+ 	}
+ 	lck_mtx_lock(&sweet_pmic_lock);
+@@ -241,9 +252,13 @@ keys_thread(void *arg, wait_result_t result)
+ 		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+ 		int now[3] = {
+ 			!!(pon & 1u),
+-			!(keys_rd(keys_volup, 4) & 1u),
+-			!(keys_rd(keys_voldn, 4) & 1u),
++			sagit_keys ? 0 : !(keys_rd(keys_volup, 4) & 1u),
++			sagit_keys ? !!(pon & 2u) : !(keys_rd(keys_voldn, 4) & 1u),
+ 		};
++		if (sagit_keys) {
++			uint8_t gpio6 = 1;
++			now[1] = sweet_pmic_read(0x0c5, 0x10, &gpio6) ? !(gpio6 & 1u) : state[1];
++		}
+ 		if (!pok && keys_pon_apid != KEYS_NO_APID && (errors++ % 250u) == 0) {
+ 			printf("SWEET KEYS: PON read error arb-status=%#x\n", keys_last_status);
+ 		}
+@@ -272,11 +287,22 @@ sweet_keys_init(void)
+ 		printf("SWEET KEYS: disabled (sweetkeys=0)\n");
+ 		return;
+ 	}
+-	keys_core = ml_io_map(KEYS_CORE_PA, 0x1000);
+-	keys_cnfg = ml_io_map(KEYS_CNFG_PA, 0x1000);
+-	keys_volup = keys_gpio_map(KEYS_GPIO_VOLUP);
+-	keys_voldn = keys_gpio_map(KEYS_GPIO_VOLDN);
+-	if (!keys_core || !keys_cnfg || !keys_volup || !keys_voldn) {
++	int sagit = 0;
++	(void)PE_parse_boot_argn("sagit_input", &sagit, sizeof(sagit));
++	sagit_keys = sagit != 0;
++	if (sagit_keys) {
++		keys_core_pa = sagit_spmi_pa[0];
++		keys_obs_pa = sagit_spmi_pa[1];
++		keys_cnfg_pa = sagit_spmi_pa[2];
++		keys_apids = 512u;              /* 0x800 + 4n and 0x700 + 4n both stay inside 4 KiB */
++	}
++	keys_core = ml_io_map(keys_core_pa, 0x1000);
++	keys_cnfg = ml_io_map(keys_cnfg_pa, 0x1000);
++	if (!sagit_keys) {
++		keys_volup = keys_gpio_map(KEYS_GPIO_VOLUP);
++		keys_voldn = keys_gpio_map(KEYS_GPIO_VOLDN);
++	}
++	if (!keys_core || !keys_cnfg || (!sagit_keys && (!keys_volup || !keys_voldn))) {
+ 		printf("SWEET KEYS: MMIO mapping failed\n");
+ 		return;
+ 	}
+@@ -287,7 +313,7 @@ sweet_keys_init(void)
+ 	/* v2 observer channel: obs + EE(0)*0x1000 + APID*0x8000. Map only that
+ 	 * page: the whole 8 MB window does not fit the io map (kmem_alloc panic). */
+ 	if (keys_pon_apid != KEYS_NO_APID) {
+-		keys_obs = ml_io_map(KEYS_OBS_PA + 0x8000u * keys_pon_apid, 0x1000);
++		keys_obs = ml_io_map(keys_obs_pa + 0x8000u * keys_pon_apid, 0x1000);
+ 		if (!keys_obs) {
+ 			keys_pon_apid = KEYS_NO_APID;
+ 		}
+@@ -298,6 +324,9 @@ sweet_keys_init(void)
+ 	    keys_version, keys_pon_apid, pon, pok);
+ 	if (!pok) {
+ 		printf("SWEET KEYS: power key unreadable; volume keys only\n");
++		if (sagit_keys) {
++			printf("SAGIT KEYS: volume down is unreadable too, it is in the same register\n");
++		}
+ 		keys_pon_apid = KEYS_NO_APID;
+ 	}
+ 	kern_return_t kr = kernel_thread_start(keys_thread, NULL, &thread);
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 3f2c89d..3af4b4b 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -18,6 +18,13 @@
+  *            synaptics_dsx_core.c synaptics_rmi4_f12_init
+  * Coordinates are panel pixels (F12 max 1079 x 1919). Writes to the IC: the
+  * page select, the F01 interrupt enable.
++ *
++ * SAGIT: with boot-arg sagit_input=1 the Mi 6 wiring is used instead (Linux
++ * msm8998.dtsi, msm8998-xiaomi-sagit.dts, gcc-msm8998.c, pinctrl-msm8998.c):
++ * QUP5 (0xc179000), SDA/SCL GPIO 87/88 function 3, reset 89, attention 125,
++ * polled. The touch supply (GPIO 50 switch) and all regulators are never
++ * changed: if the bootloader left GPIO 50 off, the probe reports that and
++ * stops before it drives any pin. sagit_input=2 also prints moves.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -37,6 +44,10 @@ extern bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+ extern bool sweet_rpm_ldoa(unsigned ldo, uint32_t uv);
+ void sweet_touch_init(void);
+ 
++/* Not const: the VM test points them at plain memory. GCC vote page, GCC QUP page, QUP, SDA, SCL, reset, attention, supply switch */
++uint32_t sagit_touch_pa[8] = { 0x00152000u, 0x00121000u, 0x0c179000u, 0x03d57000u, 0x03d58000u, 0x03d59000u, 0x03d7d000u, 0x03932000u };
++static int sagit_touch;
++
+ #define TOUCH_GCC_VOTE_PA 0x00352000u   /* +4: APCS_CLOCK_BRANCH_ENA_VOTE */
+ #define TOUCH_GCC_QUP_PA  0x0031d000u   /* +8: QUP3 I2C CBCR, +0x20: RCGR */
+ #define TOUCH_QUP_PA      0x07577000u
+@@ -420,8 +431,10 @@ rmi_init(void)
+ 	/* Enable the F12 interrupt (F01 ctrl 1) so the attention line follows reports. */
+ 	uint8_t en = 0;
+ 	(void)rmi_read(st.f01_ctrl + 1, &en, 1);
+-	en |= (uint8_t)(1u << st.f12_bit);
+-	(void)rmi_write(st.f01_ctrl + 1, &en, 1);
++	if (!(en & (1u << st.f12_bit))) {
++		en |= (uint8_t)(1u << st.f12_bit);
++		(void)rmi_write(st.f01_ctrl + 1, &en, 1);
++	}
+ 	return true;
+ }
+ 
+@@ -456,10 +469,19 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ 					printf("SWEET TOUCH: down %u at %d,%d\n", id, x[id], y[id]);
+ 				}
+ 			}
++			static uint64_t sagit_shown, sagit_gap;
++			if (sagit_touch >= 2 && !down && now - sagit_shown >= sagit_gap) {
++				nanoseconds_to_absolutetime(NSEC_PER_SEC / 5, &sagit_gap);
++				sagit_shown = now;
++				printf("SAGIT TOUCH: finger %u at %d,%d\n", id, x[id], y[id]);
++			}
+ 			st.x[id] = x[id];
+ 			st.y[id] = y[id];
+ 		} else if (st.active & bit) {
+ 			sweet_hid_touch((int)id, 0, st.x[id], st.y[id]);
++			if (sagit_touch >= 2) {
++				printf("SAGIT TOUCH: finger %u up at %d,%d\n", id, st.x[id], st.y[id]);
++			}
+ 		}
+ 	}
+ 	st.active = mask;
+@@ -511,11 +533,11 @@ touch_thread(void *arg, wait_result_t result)
+ 	printf("SWEET TOUCH: starting in %u s\n", delay_s);
+ 	touch_wait(delay_s * 1000u);
+ 	static const unsigned pins[5] = {TOUCH_SDA, TOUCH_SCL, TOUCH_RESET, TOUCH_ATTN, TOUCH_SWITCH};
+-	st.vote = ml_io_map(TOUCH_GCC_VOTE_PA, 0x1000);
+-	st.gccqup = ml_io_map(TOUCH_GCC_QUP_PA, 0x1000);
+-	st.qup = ml_io_map(TOUCH_QUP_PA, 0x1000);
++	st.vote = ml_io_map(sagit_touch ? sagit_touch_pa[0] : TOUCH_GCC_VOTE_PA, 0x1000);
++	st.gccqup = ml_io_map(sagit_touch ? sagit_touch_pa[1] : TOUCH_GCC_QUP_PA, 0x1000);
++	st.qup = ml_io_map(sagit_touch ? sagit_touch_pa[2] : TOUCH_QUP_PA, 0x1000);
+ 	for (unsigned i = 0; i < 5; i++) {
+-		st.gpio[i] = ml_io_map(TOUCH_TLMM_PA + 0x1000u * pins[i], 0x1000);
++		st.gpio[i] = ml_io_map(sagit_touch ? sagit_touch_pa[3 + i] : TOUCH_TLMM_PA + 0x1000u * pins[i], 0x1000);
+ 	}
+ 	if (!st.vote || !st.gccqup || !st.qup || !st.gpio[0] || !st.gpio[1] || !st.gpio[2] || !st.gpio[3] || !st.gpio[4]) {
+ 		printf("SWEET TOUCH: MMIO mapping failed\n");
+@@ -526,9 +548,18 @@ touch_thread(void *arg, wait_result_t result)
+ 	    touch_rd(st.gpio[1], 4) & 1u, touch_rd(st.gpio[2], 0), touch_rd(st.gpio[2], 4) & 1u,
+ 	    touch_rd(st.gpio[3], 0), touch_rd(st.gpio[3], 4) & 1u, touch_rd(st.gpio[4], 0),
+ 	    touch_rd(st.gpio[4], 4) & 1u);
+-	int rails = 1;
++	if (sagit_touch) {
++		/* gpio[4] is the supply switch: only looked at. CFG bit 9 output enable, IN_OUT bit 0 pin level */
++		uint32_t cfg = touch_rd(st.gpio[4], 0), io = touch_rd(st.gpio[4], 4);
++		if (!(cfg & 0x200u) || !(io & 1u)) {
++			printf("SAGIT TOUCH: RESULT: the touch supply (GPIO 50) is OFF (cfg=%#x io=%#x). Not switched on, no pin was changed.\n", cfg, io);
++			goto out;
++		}
++		printf("SAGIT TOUCH: the touch supply (GPIO 50) is on\n");
++	}
++	int rails = sagit_touch ? 0 : 1;
+ 	(void)PE_parse_boot_argn("sweetrpm", &rails, sizeof(rails));
+-	if (rails) {
++	if (rails && !sagit_touch) {
+ 		static const struct { unsigned ldo; uint32_t uv; } on[] = {
+ 			{6, 1800000}, {17, 3300000}, {18, 1800000}, {19, 2850000}, {23, 1800000},
+ 		};
+@@ -542,7 +573,7 @@ touch_thread(void *arg, wait_result_t result)
+ 	 * LDOn at 0x4000 + 0x100 * (n - 1); +0x46 bit 7 enable, +0x40/+0x41 range/vset.
+ 	 */
+ 	static const unsigned ldos[] = {6, 17, 18, 19, 22, 23};
+-	for (unsigned i = 0; i < sizeof(ldos) / sizeof(ldos[0]); i++) {
++	for (unsigned i = 0; !sagit_touch && i < sizeof(ldos) / sizeof(ldos[0]); i++) {
+ 		uint16_t ppid = (uint16_t)(0x100u | (0x40u + ldos[i] - 1u));
+ 		uint8_t en = 0, rng = 0, vset = 0;
+ 		bool ok = sweet_pmic_read(ppid, 0x46, &en) && sweet_pmic_read(ppid, 0x40, &rng) &&
+@@ -553,7 +584,9 @@ touch_thread(void *arg, wait_result_t result)
+ 	if (!touch_clocks()) {
+ 		goto out;
+ 	}
+-	touch_gpio(4, 0, 0, 2, true, false);    /* I2C mux to the AP */
++	if (!sagit_touch) {
++		touch_gpio(4, 0, 0, 2, true, false);    /* I2C mux to the AP */
++	}
+ 	touch_gpio(0, 3, 0, 8, false, false);   /* blsp_i2c3, no pull (board pull-ups) */
+ 	touch_gpio(1, 3, 0, 8, false, false);
+ 	touch_gpio(3, 0, 3, 16, false, false);  /* attention: input, pull-up */
+@@ -566,16 +599,22 @@ touch_thread(void *arg, wait_result_t result)
+ 	    touch_rd(st.gpio[0], 4) & 1u, touch_rd(st.gpio[1], 4) & 1u, touch_rd(st.gpio[3], 4) & 1u,
+ 	    touch_rd(st.gpio[4], 0), touch_rd(st.gpio[4], 4) & 1u);
+ 	if (!qup_init() || !rmi_init()) {
++		if (sagit_touch) {
++			printf("SAGIT TOUCH: RESULT: no touch chip answered at I2C address 0x20\n");
++		}
+ 		goto out;
+ 	}
++	if (sagit_touch) {
++		printf("SAGIT TOUCH: RESULT: TOUCH CHIP FOUND. Touch the screen.\n");
++	}
+ 	uint32_t hz = 60;
+ 	(void)PE_parse_boot_argn("sweettouchhz", &hz, sizeof(hz));
+ 	if (hz) {
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &touch_move_gap);
+ 	}
+-	int irq = 1;
++	int irq = sagit_touch ? 0 : 1;
+ 	(void)PE_parse_boot_argn("sweettouchirq", &irq, sizeof(irq));
+-	if (irq) {
++	if (irq && !sagit_touch) {
+ 		touch_wr(st.gpio[3], TLMM_INTR_CFG, TLMM_INTR_CFG_ON);
+ 		touch_wr(st.gpio[3], TLMM_INTR_STATUS, 0);
+ 		touch_irq_on = sweet_spi_attach(TOUCH_IRQ_INTID, false, touch_irq, NULL);
+@@ -632,6 +671,7 @@ sweet_touch_init(void)
+ 		printf("SWEET TOUCH: disabled (sweettouch=0)\n");
+ 		return;
+ 	}
++	(void)PE_parse_boot_argn("sagit_input", &sagit_touch, sizeof(sagit_touch));
+ 	kern_return_t kr = kernel_thread_start(touch_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 3a7b4ac..21ea99c 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -770,6 +770,12 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	{
+ 		extern void sagit_thermal_init(void);   // off without its boot-args (bsd/dev/sagit_thermal.c)
+ 		sagit_thermal_init();
++		extern void sweet_keys_init(void), sweet_touch_init(void);
++		uint32_t sagit_input = 0;
++		if (PE_parse_boot_argn("sagit_input", &sagit_input, sizeof(sagit_input)) && sagit_input) {
++			sweet_keys_init();              // with any root: both start only once
++			sweet_touch_init();
++		}
+ 	}
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
