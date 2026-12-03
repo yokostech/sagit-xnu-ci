@@ -1,0 +1,401 @@
+SAGIT: sagit_usb=3 gives iOS the USB network as an Ethernet interface (DHCP from the PC). Data endpoints are set up again after a bus reset.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 103e360..5f30887 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -10,7 +10,8 @@
+  * DWC3 / PHY register blocks only when the GCC status registers say their
+  * power domain and clocks are on (an access to a gated block would hang).
+  *
+- * SAGIT (Mi 6, MSM8998): boot-arg sagit_usb, 1 = report only (reads), 2 = also start the USB network device.
++ * SAGIT (Mi 6, MSM8998): boot-arg sagit_usb, 1 = report only (reads), 2 = also start the USB network device,
++ * 3 = the same, but iOS configures the interface (SagitUSBNet.cpp).
+  * Same controller type at 0x0a800000 (msm8998.dtsi), clock registers from gcc-msm8998.c. No regulator, clock,
+  * reset or PHY register is written: if the bootloader did not leave USB running, the driver stops.
+  * The device is CDC-NCM, which Windows 11, macOS and Linux know. The phone is 169.254.7.2/16, so a PC that
+@@ -217,6 +218,8 @@ sweet_usb_probe(void)
+ #define DEPCMD_SETTRANSFRESOURCE 2
+ #define DEPCMD_SETSTALL         4
+ #define DEPCMD_STARTTRANSFER    6
++#define DEPCMD_ENDTRANSFER      8
++#define DEPCMD_HIPRI_FORCERM    (1u << 11)
+ #define DEPCMD_DEPSTARTCFG      9
+ #define DEPCMD_CMDACT           (1u << 10)
+ 
+@@ -267,6 +270,8 @@ static struct {
+ 	uint8_t     data_alt;       /* data interface alternate setting */
+ 	uint8_t     notify;         /* 1: speed notification running, 2: connection notification running */
+ 	uint16_t    tx_seq;
++	uint8_t     resource[8];    /* transfer resource of the running transfer, needed to end it */
++	bool        active[8];
+ 	/* network */
+ 	ifnet_t     ifp;
+ 	lck_mtx_t  *lock;           /* TX ring and TX endpoint */
+@@ -343,7 +348,12 @@ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
+ 		ud_sync(buf, len);
+ 	}
+ 	uint64_t tpa = ud.dma_pa + trb;
+-	ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
++	if (ep < 8) {
++		ud.active[ep] = true;           /* before the command, its completion can come at once */
++	}
++	if (ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0) == 0 && ep < 8) {
++		ud.resource[ep] = (dwc_rd(DEPCMD(ep)) >> 16) & 0x7f;
++	}
+ }
+ 
+ static void
+@@ -492,6 +502,11 @@ ud_string(unsigned idx, uint8_t *out)
+ 	return n;
+ }
+ 
++/* sagit_usb=3, iokit/Kernel/arm/SagitUSBNet.cpp */
++extern void sagit_usbnet_input(mbuf_t m);
++extern void sagit_usbnet_link(bool up);
++void sagit_usb_output(mbuf_t m);
++
+ static void ud_rx_arm(void);
+ static void ud_tx_kick_locked(void);
+ 
+@@ -515,6 +530,41 @@ ud_notify_connected(void)
+ 	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 8, TRBCTL_NORMAL);
+ }
+ 
++/*
++ * Bus reset (or cable pulled) while the data endpoints were in use: end their transfers and forget the
++ * configuration, the host sets it again (Linux dwc3_gadget_reset_interrupt, dwc3_stop_active_transfer).
++ */
++static void
++ud_unconfigure(void)
++{
++	static const uint8_t eps[3] = { EP_RX, EP_TX, EP_INT };
++	if (!ud.configured) {
++		return;
++	}
++	lck_mtx_lock(ud.lock);
++	ud.configured = false;
++	for (int i = 0; i < 3; i++) {
++		if (ud.active[eps[i]]) {
++			ud_epcmd(eps[i], DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | ((uint32_t)ud.resource[eps[i]] << 16), 0, 0, 0);
++			delay(100);
++			ud.active[eps[i]] = false;
++		}
++	}
++	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
++	ud.tx_busy = false;
++	ud.notify = 0;
++	ud.data_alt = 0;
++	while (ud.txq_count > 0) {
++		mbuf_freem(ud.txq[ud.txq_head]);
++		ud.txq_head = (ud.txq_head + 1) % UD_TXQ;
++		ud.txq_count--;
++	}
++	lck_mtx_unlock(ud.lock);
++	if (sagit_usb == 3) {
++		sagit_usbnet_link(false);
++	}
++}
++
+ /* SET_CONFIGURATION(1): bulk IN/OUT and the interrupt endpoint. */
+ static void
+ ud_configure(void)
+@@ -588,6 +638,9 @@ ud_setup(void)
+ 	} else if (req == 11) {         /* SET_INTERFACE */
+ 		if (index == 1) {
+ 			ud.data_alt = (uint8_t)value;
++			if (value == 1 && ud.configured && sagit_usb == 3) {
++				sagit_usbnet_link(true);
++			}
+ 			if (value == 1 && ud.configured && ud.notify != 1) {
+ 				ud.notify = 1;
+ 				ud_notify_connected();
+@@ -629,7 +682,7 @@ ud_rx_arm(void)
+ static void
+ ud_rx_frame(const uint8_t *p, uint32_t len)
+ {
+-	if (ud.ifp == NULL || len < ETHER_HDR_LEN || len > ETHER_MAX_LEN) {
++	if ((ud.ifp == NULL && sagit_usb != 3) || len < ETHER_HDR_LEN || len > ETHER_MAX_LEN) {
+ 		return;
+ 	}
+ 	/*
+@@ -645,6 +698,11 @@ ud_rx_frame(const uint8_t *p, uint32_t len)
+ 		memcpy(mbuf_data(m), p, len);
+ 		mbuf_setlen(m, len);
+ 		mbuf_pkthdr_setlen(m, len);
++		if (sagit_usb == 3) {
++			ud.rx_frames++;
++			sagit_usbnet_input(m);
++			return;
++		}
+ 		void *frame_header = mbuf_data(m);
+ 		mbuf_pkthdr_setrcvif(m, ud.ifp);
+ 		mbuf_pkthdr_setheader(m, frame_header);
+@@ -711,6 +769,26 @@ ud_if_output(ifnet_t ifp, mbuf_t m)
+ 	return 0;
+ }
+ 
++/* sagit_usb=3: a frame from IOEthernetInterface. */
++void
++sagit_usb_output(mbuf_t m)
++{
++	if (ud.lock == NULL) {
++		mbuf_freem(m);
++		return;
++	}
++	lck_mtx_lock(ud.lock);
++	if (ud.txq_count == UD_TXQ || !ud.configured) {
++		lck_mtx_unlock(ud.lock);
++		mbuf_freem(m);
++		return;
++	}
++	ud.txq[(ud.txq_head + ud.txq_count) % UD_TXQ] = m;
++	ud.txq_count++;
++	ud_tx_kick_locked();
++	lck_mtx_unlock(ud.lock);
++}
++
+ static errno_t
+ ud_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data __unused)
+ {
+@@ -742,6 +820,9 @@ ud_if_create(void)
+ 
+ 	grp = lck_grp_alloc_init("sweet_usb", LCK_GRP_ATTR_NULL);
+ 	ud.lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++	if (sagit_usb == 3) {
++		return;                 /* SagitUSBNet.cpp makes the interface, iOS configures it */
++	}
+ 
+ 	bzero(&init, sizeof(init));
+ 	init.ver = IFNET_INIT_CURRENT_VERSION;
+@@ -814,6 +895,7 @@ ud_event(uint32_t ev)
+ 	if (ev & 1) {                   /* device event */
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
++			ud_unconfigure();
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
+ 			printf("SWEET USB: bus reset\n");
+ 		} else if (type == 2) { /* connect done */
+@@ -825,6 +907,7 @@ ud_event(uint32_t ev)
+ 			    (1u << 8) | (1u << 10) | (1u << 25), 0);
+ 			printf("SWEET USB: connected, speed %u\n", speed);
+ 		} else if (type == 0) {
++			ud_unconfigure();
+ 			printf("SWEET USB: disconnect\n");
+ 		}
+ 		return;
+@@ -832,6 +915,12 @@ ud_event(uint32_t ev)
+ 	unsigned ep = (ev >> 1) & 0x1f;
+ 	unsigned type = (ev >> 6) & 0xf;
+ 	unsigned status = (ev >> 12) & 0xf;
++	if (type == 1 && ep < 8) {
++		ud.active[ep] = false;
++	}
++	if (ep > 1 && !ud.configured) {
++		return;                         /* an event from before the reset */
++	}
+ 
+ 	if (ep == EP_RX && type == 1) {
+ 		ud_rx_done();
+@@ -1064,7 +1153,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	}
+ 	int livelog = 1;
+ 	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
+-	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
++	if (livelog && (ud.ifp != NULL || sagit_usb == 3) && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/SagitUSBNet.cpp b/iokit/Kernel/arm/SagitUSBNet.cpp
+new file mode 100644
+index 0000000..b7e04e2
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitUSBNet.cpp
+@@ -0,0 +1,161 @@
++/*
++ * SAGIT, boot-arg sagit_usb=3: the USB network device (bsd/dev/sweet_usb.c) as an IOEthernetController, so that
++ * iOS's configd names it (en0) and gets an address for it with DHCP from the PC. Same idea as SailfishWLAN.cpp,
++ * without anything about Wi-Fi. With sagit_usb=2 this class does not start, the kernel configures ue0 itself.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/network/IOEthernetController.h>
++#include <IOKit/network/IOEthernetInterface.h>
++#include <IOKit/network/IONetworkMedium.h>
++#include <IOKit/network/IOOutputQueue.h>
++#include <pexpert/pexpert.h>
++
++extern "C" void sagit_usb_output(mbuf_t m);     /* bsd/dev/sweet_usb.c, takes the mbuf */
++
++class SagitUSBNet : public IOEthernetController {
++	OSDeclareDefaultStructors(SagitUSBNet);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	bool createWorkLoop(void) APPLE_KEXT_OVERRIDE;
++	IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE;
++	IOReturn enable(IONetworkInterface *netif) APPLE_KEXT_OVERRIDE;
++	IOReturn disable(IONetworkInterface *netif) APPLE_KEXT_OVERRIDE;
++	IOReturn getHardwareAddress(IOEthernetAddress *addr) APPLE_KEXT_OVERRIDE;
++	UInt32 outputPacket(mbuf_t m, void *param) APPLE_KEXT_OVERRIDE;
++	IOReturn setMulticastMode(bool active) APPLE_KEXT_OVERRIDE;
++	IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) APPLE_KEXT_OVERRIDE;
++	IOReturn setPromiscuousMode(bool active) APPLE_KEXT_OVERRIDE;
++	void link(bool up);
++	void input(mbuf_t m);
++private:
++	IOWorkLoop *fLoop;
++	IOEthernetInterface *fNetif;
++	IONetworkMedium *fMedium;
++};
++OSDefineMetaClassAndStructors(SagitUSBNet, IOEthernetController);
++#define super IOEthernetController
++
++static SagitUSBNet *gUSBNet;
++static bool gUSBLink;
++
++bool
++SagitUSBNet::start(IOService *provider)
++{
++	uint32_t mode = 0;
++	if (!PE_parse_boot_argn("sagit_usb", &mode, sizeof(mode)) || mode != 3 || !super::start(provider)) {
++		return false;
++	}
++	OSDictionary *media = OSDictionary::withCapacity(1);
++	fMedium = IONetworkMedium::medium(kIOMediumEthernetAuto, 480000000ULL);
++	if (!media || !fMedium || !IONetworkMedium::addMedium(media, fMedium) || !publishMediumDictionary(media)) {
++		IOLog("SAGIT USB: medium dictionary FAILED\n");
++		OSSafeReleaseNULL(media);
++		return false;
++	}
++	media->release();
++	setSelectedMedium(fMedium);
++	setLinkStatus(kIONetworkLinkValid, fMedium);
++	bool ok = attachInterface((IONetworkInterface **)&fNetif, true);
++	IOLog("SAGIT USB: Ethernet interface for iOS %s\n", ok ? "attached" : "FAILED");
++	if (ok) {
++		gUSBNet = this;
++		link(gUSBLink);
++	}
++	return ok;
++}
++
++bool
++SagitUSBNet::createWorkLoop(void)
++{
++	fLoop = IOWorkLoop::workLoop();
++	return fLoop != NULL;
++}
++
++IOWorkLoop *
++SagitUSBNet::getWorkLoop(void) const
++{
++	return fLoop;
++}
++
++IOReturn
++SagitUSBNet::enable(IONetworkInterface *netif __unused)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SagitUSBNet::disable(IONetworkInterface *netif __unused)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SagitUSBNet::getHardwareAddress(IOEthernetAddress *addr)
++{
++	static const uint8_t mac[6] = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x02 };
++	memcpy(addr->bytes, mac, sizeof(mac));
++	return kIOReturnSuccess;
++}
++
++UInt32
++SagitUSBNet::outputPacket(mbuf_t m, void *param __unused)
++{
++	sagit_usb_output(m);
++	return kIOReturnOutputSuccess;
++}
++
++/* The PC's frames all arrive. */
++IOReturn
++SagitUSBNet::setMulticastMode(bool active __unused)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SagitUSBNet::setMulticastList(IOEthernetAddress *addrs __unused, UInt32 count __unused)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SagitUSBNet::setPromiscuousMode(bool active __unused)
++{
++	return kIOReturnSuccess;
++}
++
++void
++SagitUSBNet::link(bool up)
++{
++	setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid, fMedium, up ? 480000000ULL : 0);
++	IOLog("SAGIT USB: link %s\n", up ? "up" : "down");
++}
++
++void
++SagitUSBNet::input(mbuf_t m)
++{
++	fNetif->inputPacket(m);
++}
++
++extern "C" void
++sagit_usbnet_link(bool up)
++{
++	if (up != gUSBLink) {
++		gUSBLink = up;
++		if (gUSBNet) {
++			gUSBNet->link(up);
++		}
++	}
++}
++
++extern "C" void
++sagit_usbnet_input(mbuf_t m)
++{
++	if (gUSBNet) {
++		gUSBNet->input(m);
++	} else {
++		mbuf_freem(m);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 5b04f5c..bf9dd1b 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -99,6 +99,12 @@ const char * gIOKernelConfigTables =
+     "     'IOResourceMatch' = IOBSD;"
+     "     'IOMatchCategory' = SailfishWLAN;"
+     "   },"
++    "   {"
++    "     'IOClass'         = SagitUSBNet;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOMatchCategory' = SagitUSBNet;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 5518e6b..193157f 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -36,3 +36,4 @@ iokit/IOKit/network/IONetworkUserClient.cpp                      optional iokitc
+ iokit/IOKit/network/IOOutputQueue.cpp                            optional iokitcpp
+ iokit/IOKit/network/IOPacketQueue.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SailfishWLAN.cpp                                optional iokitcpp
++iokit/Kernel/arm/SagitUSBNet.cpp                                 optional iokitcpp
