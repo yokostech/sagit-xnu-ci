@@ -1,0 +1,34 @@
+Boot-arg sagit_xpcid=1: services started through xpcproxy keep its identity version, so that RunningBoard recognizes them (from HakiOS)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index ece474b..bdfc887 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -334,6 +334,16 @@ extern vm_map_t bsd_pageable_map;
+ extern const struct fileops vnops;
+ extern int nextpidversion;
+ 
++/*
++ * Boot-arg sagit_xpcid=1: when xpcproxy becomes the service it was spawned
++ * for, the process keeps its identity version, as if launchd had spawned the
++ * service itself. RunningBoard keeps the audit token from before the exec, so
++ * its entitlement checks fail for every service otherwise, and Safari's web
++ * processes get no assertions. Found and solved this way by HakiOS
++ * (xnu/hakios.patch, APSL 2.0), there it is on by default.
++ */
++static TUNABLE(uint32_t, sagit_xpcid, "sagit_xpcid", 0);
++
+ 
+ #define USER_ADDR_ALIGN(addr, val) \
+ 	( ( (user_addr_t)(addr) + (val) - 1) \
+@@ -6744,7 +6754,9 @@ handle_mac_transition:
+ 	}
+ 
+ 	/* Update the process' identity version and set the security token */
+-	proc_setpidversion(p, OSIncrementAtomic(&nextpidversion));
++	if (!sagit_xpcid || strncmp(p->p_comm, "xpcproxy", sizeof(p->p_comm)) != 0) {
++		proc_setpidversion(p, OSIncrementAtomic(&nextpidversion));
++	}
+ 	task_set_uniqueid(task);
+ 	set_security_token_task_internal(p, task);
+ 
