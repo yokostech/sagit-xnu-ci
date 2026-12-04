@@ -221,3 +221,4 @@ c36875fcae575fbe412cbc32f17571ea91c543bdb56d1ad21db46d1702f5a977  0216-sagit-xpc
 77a90131abcc052f2c6a15a10d5825208a7262eb142418f85079d7af62606650  0218-sagit-power-low-battery.patch
 c57705d004f83a998cb9fd4a0fb1cadc12a6dd70ab3a4756be8e4912bf5a90a5  0219-sagit-power-charger-start.patch
 f6326bdbb4fecadd914761853c75bc8b44f470077207c23ced377be540595b9c  0220-sagit-cpu-report.patch
+5a4b3318cd231f6d786662d705ec21a3cbae4795e9e2d074f69bad6bf5b1aeef  0221-sagit-backlight-sync.patch
