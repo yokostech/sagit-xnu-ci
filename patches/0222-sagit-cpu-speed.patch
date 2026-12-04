@@ -1,0 +1,637 @@
+SAGIT: sagit_cpuclk=MHZ raises the clock of the Gold cores at the bootloader's voltage, after checks, with a heat limit. Off by default.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 93a8c1b..c867105 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,6 +110,7 @@ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sagit_thermal.c			standard
+ bsd/dev/sagit_gpuinfo.c			standard
+ bsd/dev/sagit_cpuinfo.c			standard
++bsd/dev/sagit_cpuclk.c			standard
+ bsd/dev/sagit_battery.c			standard
+ bsd/dev/sagit_wled.c			standard
+ bsd/dev/sagit_info.c			standard
+diff --git a/bsd/dev/sagit_cpuclk.c b/bsd/dev/sagit_cpuclk.c
+new file mode 100644
+index 0000000..9f88a89
+--- /dev/null
++++ b/bsd/dev/sagit_cpuclk.c
+@@ -0,0 +1,580 @@
++/*
++ * SAGIT (Xiaomi Mi 6, MSM8998 v2): a higher clock for the four Gold cores at the voltage that the bootloader left. Off without sagit_cpuclk.
++ *
++ *   sagit_cpuclk=MHZ     highest speed: 600, 1132, 1497, 1728 or 1958
++ *   sagit_cputab=HASH    checksum of the voltage table that was calculated for this chip on a PC. Another result here: nothing is changed
++ *   sagit_cputemp=C      from this temperature one speed lower, 12 degrees above it 300 MHz (default and highest: 70, "qcom,core-limit-temp" of the phone)
++ *   sagit_cputest=S      text screen test: S seconds at each speed, 60 s at the highest, then back to 300 MHz. Without it the speed stays up
++ *
++ * Registers that are written, all of the Gold cluster and nothing else:
++ *   0x17811054 / 0x17811050   clock selector and divider / its update bit. 0x403: 600 MHz GPLL0 output divided by 2, as the bootloader leaves it. 0x301: own PLL
++ *   0x17816000 / 0x17816004   own PLL: mode / L, speed = L * 19.2 MHz. Only written while the cores don't run from it
++ * No PMIC, SAW, CPRh, OSM or fuse register is written. The supply (PM8998 S13) is read, and a speed is only used if its set voltage is enough for this chip.
++ *
++ * What a speed needs is calculated here from this chip's fuses: "open-loop voltage" of Qualcomm's CPRh, with the corrections of the phone's device tree.
++ * Only speed grade 2 is known here. It must match the PC's checksum.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <mach/thread_act.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/kalloc.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <libkern/crypto/sha2.h>
++#include "sagit_battery.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern processor_t cpu_to_processor(int cpu);
++extern processor_t thread_bind(processor_t processor);
++bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++int sagit_temp_now(void);               /* sagit_thermal.c: hottest sensor, tenths of a degree, 0 = unknown */
++void sagit_cpuclk_init(void);
++
++/* 4 KiB pages. Not const and not static: the VM test points them at plain memory. */
++enum { FUSE, GCC48, RCG, PLL, OSM, SPLL, PAGES };
++uint32_t sagit_cpuclk_pa[PAGES] = { 0x00784000u, 0x00148000u, 0x17811000u, 0x17816000u, 0x179c3000u, 0x17916000u };
++uint32_t sagit_cpuclk_fake_pa;          /* VM only: word 0 the speed in MHz that the fake clock has, word 1 spoils the calculation test */
++
++#define CFG_300         0x403u
++#define CFG_600         0x401u
++#define CFG_150         0x407u
++#define CFG_PLL         0x301u
++#define CFG_FIELDS      0x371fu         /* source, divider, mode */
++
++static const struct speed { uint16_t mhz, l; uint32_t khz, cfg; } speeds[] = {
++	{ 300, 0, 300000, CFG_300 }, { 600, 0, 652800, CFG_600 },       /* 600: the voltage of the next higher entry of the table */
++	{ 1132, 59, 1132800, CFG_PLL }, { 1497, 78, 1497600, CFG_PLL }, { 1728, 90, 1728000, CFG_PLL }, { 1958, 102, 1958400, CFG_PLL }
++};
++#define SPEEDS          (int)(sizeof(speeds) / sizeof(speeds[0]))
++
++/* Gold, speed grade 2: kHz, floor and ceiling in mV, correction in mV. Numbers of the phone's device tree */
++static const struct corner { uint32_t khz; uint16_t lo, hi; int16_t adj; } corners[30] = {
++	{ 300000, 568, 828, 0 }, { 345600, 568, 828, 0 }, { 422400, 568, 828, 0 }, { 499200, 568, 828, 0 }, { 576000, 568, 828, 0 }, { 652800, 568, 828, 0 },
++	{ 729600, 568, 828, 0 }, { 806400, 568, 828, 0 }, { 902400, 568, 828, 0 }, { 979200, 568, 828, 0 }, { 1056000, 568, 828, 0 }, { 1132800, 568, 828, -8 },
++	{ 1190400, 632, 900, -12 }, { 1267200, 632, 900, -12 }, { 1344000, 632, 900, -12 }, { 1420800, 632, 900, -12 }, { 1497600, 632, 900, -12 },
++	{ 1574400, 632, 900, -12 }, { 1651200, 632, 900, -16 }, { 1728000, 632, 900, -16 }, { 1804800, 712, 952, -20 }, { 1881600, 712, 952, -16 },
++	{ 1958400, 712, 952, -16 }, { 2035200, 772, 1136, -16 }, { 2112000, 772, 1136, -12 }, { 2208000, 772, 1136, -28 }, { 2265600, 772, 1136, -28 },
++	{ 2323200, 772, 1136, -28 }, { 2342400, 772, 1136, -28 }, { 2361600, 772, 1136, -28 }
++};
++static uint32_t need_uv[30];
++
++static vm_offset_t map[PAGES], fake;
++static int now_at;                      /* index into speeds[] */
++static int cpuclk_chan;
++static volatile bool testing;
++static volatile uint32_t jobs_done[4], jobs_bad;
++static uint8_t reference[32];
++static uint8_t *job_mem[4];
++#define JOB_BYTES       (1u << 20)
++
++static void
++cpuclk_wait(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&cpuclk_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint32_t
++rd(int page, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(map[page] + off);
++	__asm__ volatile("dsb sy" ::: "memory");
++	return v;
++}
++
++/* The only write in this file. Four registers */
++static void
++wr(int page, uint32_t off, uint32_t v)
++{
++	if (!((page == RCG && (off == 0x050 || off == 0x054)) || (page == PLL && (off == 0 || off == 4)))) {
++		panic("SAGIT SPEED: write to %d %#x", page, off);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(map[page] + off) = v;
++	__asm__ volatile("dsb sy; isb" ::: "memory");
++}
++
++/* ---------- clock ---------- */
++
++/* Selector of the cores' clock. The hardware changes over without a gap once the update bit is set, and clears the bit when it is done. */
++static bool
++select_clock(uint32_t cfg)
++{
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	uint32_t cmd = rd(RCG, 0x050), t = 0;
++	wr(RCG, 0x054, (rd(RCG, 0x054) & ~CFG_FIELDS) | cfg);
++	wr(RCG, 0x050, cmd | 1u);
++	while ((rd(RCG, 0x050) & 1u) && t++ < 1000) {
++		delay(1);
++	}
++	bool ok = !(rd(RCG, 0x050) & 1u) && (rd(RCG, 0x054) & CFG_FIELDS) == cfg;
++	(void)ml_set_interrupts_enabled(intr);
++	return ok;
++}
++
++/* The same steps as the phone's own driver: off, L, on in three stages. Only called while the cores run from GPLL0. */
++static bool
++pll_set(uint32_t l)
++{
++	if ((rd(RCG, 0x054) & 0x700u) != 0x400u || (rd(RCG, 0x050) & 1u)) {
++		return false;
++	}
++	wr(PLL, 0, 0);
++	delay(20);
++	wr(PLL, 4, l);
++	delay(20);
++	wr(PLL, 0, 2);
++	delay(20);
++	wr(PLL, 0, 6);
++	delay(100);
++	for (int t = 0; t < 1000 && !(rd(PLL, 0x2c) & 0x10000u); t++) {
++		delay(1);
++	}
++	wr(PLL, 0, 7);
++	delay(20);
++	return (rd(PLL, 0x2c) & 0x10000u) && rd(PLL, 4) == l && (rd(PLL, 0) & 7u) == 7u;
++}
++
++static bool
++set_speed(int i)
++{
++	bool ok = true;
++	if (i == now_at) {
++		return true;
++	}
++	if (speeds[i].cfg == CFG_PLL || speeds[now_at].cfg == CFG_PLL) {
++		ok = select_clock(CFG_600);             /* away from the PLL, and half way up or down */
++	}
++	if (ok && speeds[i].cfg == CFG_PLL) {
++		ok = pll_set(speeds[i].l);
++	}
++	ok = ok && select_clock(speeds[i].cfg);
++	if (ok) {
++		now_at = i;
++	} else if (select_clock(CFG_300)) {
++		now_at = 0;
++	}
++	return ok;
++}
++
++/* MHz of the core this runs on: each addition needs the one before, so it takes one cycle. Best of 5. */
++static uint32_t
++core_mhz(void)
++{
++	uint64_t best = ~0ull;
++	if (fake) {
++		return *(volatile uint32_t *)fake;
++	}
++	for (int run = 0; run < 5; run++) {
++		uint64_t n = 10000, x = 0, t0 = mach_absolute_time(), ns;
++		__asm__ volatile (
++		    "1:\n"
++		    ".rept 64\n"
++		    "add %1, %1, #1\n"
++		    ".endr\n"
++		    "subs %0, %0, #1\n"
++		    "b.ne 1b\n" : "+r" (n), "+r" (x) : : "cc");
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		best = MIN(best, ns);
++	}
++	return best ? (uint32_t)(10000ull * 64 * 1000 / best) : 0;
++}
++
++/* All four cores within 4 % of what is wanted? */
++static bool
++measure(const char *what, uint32_t want)
++{
++	uint32_t mhz[4] = {0};
++	bool ok = true;
++	for (int c = 0; c < 4; c++) {
++		processor_t p = cpu_to_processor(c);
++		if (p == PROCESSOR_NULL) {
++			return false;
++		}
++		(void)thread_bind(p);
++		thread_block(THREAD_CONTINUE_NULL);
++		mhz[c] = core_mhz();
++		ok = ok && mhz[c] >= want - want / 25 && mhz[c] <= want + want / 25;
++	}
++	(void)thread_bind(PROCESSOR_NULL);
++	thread_block(THREAD_CONTINUE_NULL);
++	printf("SAGIT SPEED: %s: measured %u %u %u %u MHz, %s\n", what, mhz[0], mhz[1], mhz[2], mhz[3], ok ? "ok" : "NOT as expected");
++	return ok;
++}
++
++/* ---------- calculation test ---------- */
++
++/* The same input and the same result every time: multiplications, the vector unit (SHA-256), and 1 MiB of memory written, copied and read back. */
++static void
++job(uint8_t *mem, uint8_t out[32])
++{
++	SHA256_CTX ctx;
++	uint64_t x = 0x9e3779b97f4a7c15ull, *w = (uint64_t *)(void *)mem;
++	const uint32_t half = JOB_BYTES / 2;
++	for (uint32_t i = 0; i < half / 8; i++) {
++		x ^= x >> 29;
++		x = x * 0xbf58476d1ce4e5b9ull + i;
++		w[i] = x;
++	}
++	memcpy(mem + half, mem, half);
++	for (uint32_t i = 0; i < 200000; i++) {
++		x = (x ^ (x >> 31)) * 0x94d049bb133111ebull + x / (i + 3);
++	}
++	SHA256_Init(&ctx);
++	SHA256_Update(&ctx, mem + half, half);
++	SHA256_Update(&ctx, &x, sizeof(x));
++	SHA256_Final(out, &ctx);
++	if (memcmp(mem, mem + half, half) != 0) {
++		out[0] ^= 1;
++	}
++	if (fake && ((volatile uint32_t *)fake)[1]) {
++		out[1] ^= 1;
++	}
++}
++
++static void
++job_thread(void *arg, __unused wait_result_t wr)
++{
++	int c = (int)(uintptr_t)arg;
++	uint8_t out[32];
++	(void)thread_bind(cpu_to_processor(c));
++	thread_block(THREAD_CONTINUE_NULL);
++	while (testing) {
++		job(job_mem[c], out);
++		if (memcmp(out, reference, 32) != 0) {
++			(void)__sync_fetch_and_add(&jobs_bad, 1u);
++		}
++		jobs_done[c]++;
++	}
++	jobs_done[c] |= 0x80000000u;            /* ended */
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint32_t
++supply_mv(void)
++{
++	uint8_t lo = 0, hi = 0, en = 0;
++	if (!sweet_pmic_read(0x138, 0x40, &lo) || !sweet_pmic_read(0x138, 0x41, &hi) || !sweet_pmic_read(0x138, 0x46, &en) || !(en & 0x80u)) {
++		return 0;
++	}
++	return (uint32_t)hi << 8 | lo;
++}
++
++/*
++ * Is the voltage that is set now enough for this speed, with 60 mV to spare? It is never changed here. The bootloader's 896 mV is above the ceiling
++ * of the speeds up to 1132.8 MHz (828 mV), as it already is at 300 MHz, and below the one of the speeds from 1190.4 MHz on.
++ */
++static bool
++voltage_ok(int i, uint32_t mv, bool say)
++{
++	for (unsigned c = 0; c < 30; c++) {
++		if (corners[c].khz == speeds[i].khz) {
++			uint32_t need = need_uv[c] / 1000, top = MAX(corners[c].hi, 900u);
++			bool ok = mv >= need + 60 && mv <= top;
++			if (say) {
++				printf("SAGIT SPEED: %u MHz needs %u mV on this chip, set are %u mV, %s\n", speeds[i].mhz, need, mv, ok ? "ok" : "NOT used");
++			}
++			return ok;
++		}
++	}
++	return false;
++}
++
++static uint32_t limit_c = 70;
++
++/* One look at the temperature: the speed for it, at most `top`. -1: no temperature */
++static int
++throttle(int at, int top, int limit10, uint32_t *calm_ms, uint32_t step_ms)
++{
++	int hot = sagit_temp_now();
++	if (hot == 0) {
++		return -1;
++	}
++	if (hot >= limit10 + 120) {
++		*calm_ms = 0;
++		return 0;
++	}
++	if (hot >= limit10) {
++		*calm_ms = 0;
++		return MAX(at - 1, 0);
++	}
++	*calm_ms = hot < limit10 - 70 ? *calm_ms + step_ms : 0;
++	if (*calm_ms >= 3000 && at < top) {
++		*calm_ms = 0;
++		return at + 1;
++	}
++	return MIN(at, top);
++}
++
++/* All four cores calculate for `seconds`. The temperature may lower the speed meanwhile. false: a wrong result, no temperature or another voltage */
++static bool
++stress(int top, uint32_t seconds, uint32_t mv)
++{
++	uint32_t done[4] = {0}, calm = 0, lowered = 0;
++	bool ok = true;
++	int hottest = 0;
++	testing = true;
++	jobs_bad = 0;
++	for (int c = 0; c < 4; c++) {
++		thread_t t;
++		jobs_done[c] = 0;
++		if (kernel_thread_start(job_thread, (void *)(uintptr_t)c, &t) == KERN_SUCCESS) {
++			thread_deallocate(t);
++		} else {
++			jobs_done[c] = 0x80000000u;
++			ok = false;
++		}
++	}
++	for (uint32_t ms = 0; ms < seconds * 1000 && ok; ms += 100) {
++		cpuclk_wait(100);
++		hottest = MAX(hottest, sagit_temp_now());
++		int want = throttle(now_at, top, (int)limit_c * 10, &calm, 100);
++		if (want < 0 || jobs_bad || (ms % 1000 == 0 && supply_mv() != mv)) {
++			ok = false;
++		} else if (want != now_at) {
++			lowered += want < now_at;
++			ok = set_speed(want);
++		}
++	}
++	if (!ok) {
++		(void)set_speed(0);
++	}
++	testing = false;
++	for (int c = 0; c < 4; c++) {
++		for (int t = 0; t < 500 && !(jobs_done[c] & 0x80000000u); t++) {
++			cpuclk_wait(10);
++		}
++		done[c] = jobs_done[c] & 0x7fffffffu;
++	}
++	ok = ok && done[0] && done[1] && done[2] && done[3];
++	struct sagit_battery b = {0};
++	int be = sagit_battery_sample(&b);
++	printf("SAGIT SPEED: calculation test %u s at up to %u MHz: %u %u %u %u done, %u WRONG, hottest %d C, lowered %u times, battery %d mA: %s\n",
++	    seconds, speeds[top].mhz, done[0], done[1], done[2], done[3], jobs_bad, hottest / 10, lowered, be ? 0 : b.ma, ok ? "PASS" : "FAIL");
++	return ok;
++}
++
++static uint32_t
++copy_speed(void)
++{
++	uint64_t ns, t0 = mach_absolute_time();
++	for (int i = 0; i < 16; i++) {          /* from and to different megabytes: more than the caches hold */
++		memcpy(job_mem[i & 3], job_mem[(i + 1) & 3], JOB_BYTES);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return ns ? (uint32_t)(16ull * JOB_BYTES * 1000 / ns) : 0;      /* MB/s */
++}
++
++/* ---------- start ---------- */
++
++static const char *
++calculate(uint32_t want_hash)
++{
++	static const int ref[4] = { 756, 756, 828, 1056 }, fuse_adj[4] = { 8, 0, 12, 52 }, top[4] = { 7, 11, 19, 29 };
++	static const uint8_t row[4] = { 38, 39, 69, 100 }, bit[4] = { 48, 42, 36, 30 };
++	uint64_t f[4];
++	int64_t fuse[4], last = 0;
++	for (int i = 0; i < 4; i++) {
++		f[i] = rd(FUSE, row[i] * 8u) | (uint64_t)rd(FUSE, row[i] * 8u + 4) << 32;
++	}
++	for (int i = 0; i < 4; i++) {
++		if (f[i] != (rd(FUSE, row[i] * 8u) | (uint64_t)rd(FUSE, row[i] * 8u + 4) << 32)) {
++			return "the fuses read differently the second time";
++		}
++	}
++	uint32_t grade = (uint32_t)(f[0] >> 29) & 7u, rev = (uint32_t)(f[1] >> 51) & 7u, hash = 2166136261u;
++	if (grade != 2 || ((f[3] >> 45) & 1u)) {
++		return "this speed grade is not known here";
++	}
++	for (int i = 0; i < 4; i++) {
++		uint32_t v = (uint32_t)(f[2] >> bit[i]) & 63u;
++		fuse[i] = 1000ll * (ref[i] + ((v & 32u) ? -10 : 10) * (int)(v & 31u) + fuse_adj[i]);
++		fuse[i] = i ? MAX(fuse[i], fuse[i - 1]) : fuse[i];
++	}
++	hash = (hash ^ grade) * 16777619u;
++	hash = (hash ^ rev) * 16777619u;
++	for (int c = 0, k = 0; c < 30; c++) {
++		k += c > top[k];
++		int64_t v = fuse[k];
++		if (k) {
++			int64_t lo = corners[top[k - 1]].khz, hi = corners[top[k]].khz;
++			v = fuse[k - 1] + (fuse[k] - fuse[k - 1]) * ((int64_t)corners[c].khz - lo) / (hi - lo);
++		}
++		v += 1000 * corners[c].adj;
++		v = MAX(v, last);
++		last = v;
++		v = (v + 3999) / 4000 * 4000;
++		need_uv[c] = (uint32_t)MIN(MAX(v, 1000ll * corners[c].lo), 1000ll * corners[c].hi);
++		hash = (hash ^ corners[c].khz) * 16777619u;
++		hash = (hash ^ need_uv[c]) * 16777619u;
++	}
++	printf("SAGIT SPEED: speed grade %u, revision %u, table checksum %08x, the PC has %08x\n", grade, rev, hash, want_hash);
++	return hash == want_hash ? NULL : "the table differs from the PC's";
++}
++
++static void
++end(const char *why)
++{
++	if (why) {
++		printf("SAGIT SPEED: RESULT: stopped, %s. The cores are at %u MHz\n", why, speeds[now_at].mhz);
++	}
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++cpuclk_thread(void *arg, __unused wait_result_t wr)
++{
++	uint32_t max = (uint32_t)(uintptr_t)arg, hash = 0, test = 0, mv, calm = 0, again = 0, said = 0;
++	uint8_t out[32];
++	int top = 0, want;
++	const char *why;
++
++	(void)PE_parse_boot_argn("sagit_cputab", &hash, sizeof(hash));
++	(void)PE_parse_boot_argn("sagit_cputest", &test, sizeof(test));
++	(void)PE_parse_boot_argn("sagit_cputemp", &limit_c, sizeof(limit_c));
++	limit_c = MIN(MAX(limit_c, 40u), 70u);
++	cpuclk_wait(test ? 10000 : 500);
++	for (int i = 0; i < PAGES; i++) {
++		map[i] = ml_io_map(sagit_cpuclk_pa[i], 0x1000);
++		if (!map[i]) {
++			end("a register page could not be mapped");
++		}
++	}
++	if (sagit_cpuclk_fake_pa) {
++		fake = ml_io_map(sagit_cpuclk_fake_pa, 0x1000);
++	}
++
++	/* 1. the table, the voltage and the state that i6 reported. Anything else: hands off */
++	if ((why = calculate(hash)) != NULL) {
++		end(why);
++	}
++	mv = supply_mv();
++	for (int i = 0; i < 100 && mv == 0; i++) {              /* the PMIC reader starts a moment later */
++		cpuclk_wait(100);
++		mv = supply_mv();
++	}
++	printf("SAGIT SPEED: supply %u mV | selector %#x/%#x source %#x | PLL %#x L %u %#x user %#x config %#x %#x %#x | Silver PLL %#x L %u user %#x config %#x %#x %#x\n",
++	    mv, rd(RCG, 0x050), rd(RCG, 0x054), rd(GCC48, 0x060), rd(PLL, 0), rd(PLL, 4), rd(PLL, 8), rd(PLL, 0x0c), rd(PLL, 0x10), rd(PLL, 0x14), rd(PLL, 0x18),
++	    rd(SPLL, 0), rd(SPLL, 4), rd(SPLL, 0x0c), rd(SPLL, 0x10), rd(SPLL, 0x14), rd(SPLL, 0x18));
++	if (mv < 880 || mv > 900) {
++		end("the supply is not at the voltage the bootloader is known to set");
++	}
++	if ((rd(RCG, 0x054) & CFG_FIELDS) != CFG_300 || (rd(RCG, 0x050) & 0x800000f1u) || ((rd(GCC48, 0x060) & 0x71fu) != 0x100u) ||
++	    (rd(PLL, 8) & 0xffffu) || (rd(PLL, 0x0c) & 0x301u) != 1u || (rd(OSM, 4) & 1u)) {
++		end("the clock registers are not as the bootloader is known to leave them");
++	}
++	if (sagit_temp_now() == 0) {
++		end("no temperature (sagit_throttle=N is needed)");
++	}
++	/* the PLL's configuration is left as it is: it must be the one that the Silver cores run from, or the one of the phone's own driver */
++	bool pll_known = rd(PLL, 0x10) == rd(SPLL, 0x10) || rd(PLL, 0x10) == 0x20004aa8u;
++	if (!pll_known) {
++		printf("SAGIT SPEED: the PLL's configuration is not known, so nothing above 600 MHz\n");
++	}
++	for (int i = 1; i < SPEEDS && speeds[i].mhz <= max && (pll_known || speeds[i].l == 0); i++) {
++		if (!voltage_ok(i, mv, true)) {
++			break;
++		}
++		top = i;
++	}
++	for (int c = 0; c < 4; c++) {
++		job_mem[c] = kalloc_data(JOB_BYTES, Z_WAITOK);
++		if (!job_mem[c]) {
++			end("no memory");
++		}
++	}
++	job(job_mem[0], reference);             /* at 300 MHz, twice */
++	job(job_mem[1], out);
++	if (memcmp(out, reference, 32) != 0) {
++		end("the calculation test is not even right at 300 MHz");
++	}
++
++	/* 2. lower first: proves that the selector obeys, and that the speed can be lowered at any time */
++	if (!measure("as found", 300)) {
++		end("the cores don't run at 300 MHz");
++	}
++	bool ok = select_clock(CFG_150) && measure("LOWER, half the speed", 150);
++	if (!select_clock(CFG_300) || !ok || !measure("back", 300)) {
++		end("lowering the speed doesn't work");
++	}
++
++	/* 3. up, one speed after the other, each one measured and tested before the next */
++	for (int i = 1; i <= top; i++) {
++		char name[24];
++		uint32_t c0 = test ? copy_speed() : 0;
++		snprintf(name, sizeof(name), "%u MHz", speeds[i].mhz);
++		if (!set_speed(i) || !measure(name, speeds[i].l ? speeds[i].khz / 1000 : 600)) {
++			(void)set_speed(0);
++			end("a higher speed could not be set");
++		}
++		if (test) {
++			printf("SAGIT SPEED: copying memory: %u MB/s before, %u MB/s now\n", c0, copy_speed());
++		}
++		if (!stress(i, test ? test : 1, mv)) {
++			end("the calculation test failed");
++		}
++		if (i == 1) {                   /* the heat limit itself must lower the speed: pretend that it is 2 degrees below the temperature now */
++			uint32_t none = 0;
++			want = throttle(now_at, top, sagit_temp_now() - 20, &none, 0);
++			if (now_at != 1 || want != 0 || !set_speed(want) || !measure("heat limit test, must be lower", 300) || !set_speed(1)) {
++				(void)set_speed(0);
++				end("the heat limit doesn't lower the speed");
++			}
++		}
++	}
++	if (test) {
++		ok = stress(top, 60, mv);
++		(void)set_speed(0);
++		(void)measure("back", 300);
++		printf("SAGIT SPEED: RESULT: %s up to %u MHz. Photograph all lines with SAGIT SPEED\n", ok ? "everything PASSED" : "the long test FAILED", speeds[top].mhz);
++		end(NULL);
++	}
++	printf("SAGIT SPEED: RESULT: the Gold cores stay at %u MHz, lower from %u C\n", speeds[now_at].mhz, limit_c);
++
++	/* 4. stay: temperature four times a second, voltage every second, a calculation on another core every 10 seconds */
++	for (uint32_t n = 1;; n++) {
++		cpuclk_wait(250);
++		want = throttle(now_at, top, (int)limit_c * 10, &calm, 250);
++		why = want < 0 ? "no temperature" : n % 4 == 0 && supply_mv() != mv ? "the supply voltage changed" : NULL;
++		if (!why && n % 40 == 0) {
++			(void)thread_bind(cpu_to_processor((int)(again++ & 3)));
++			thread_block(THREAD_CONTINUE_NULL);
++			job(job_mem[0], out);
++			(void)thread_bind(PROCESSOR_NULL);
++			thread_block(THREAD_CONTINUE_NULL);
++			why = memcmp(out, reference, 32) != 0 ? "a WRONG RESULT" : NULL;
++		}
++		if (!why && want != now_at) {
++			int from = now_at;
++			why = set_speed(want) ? NULL : "the speed could not be set";
++			if (said++ < 200) {
++				printf("SAGIT SPEED: %u -> %u MHz at %d C\n", speeds[from].mhz, speeds[now_at].mhz, sagit_temp_now() / 10);
++			}
++		}
++		if (why) {
++			(void)set_speed(0);
++			end(why);
++		}
++	}
++}
++
++void
++sagit_cpuclk_init(void)
++{
++	uint32_t max = 0;
++	thread_t thread;
++
++	if (PE_parse_boot_argn("sagit_cpuclk", &max, sizeof(max)) && max >= 600 &&
++	    kernel_thread_start(cpuclk_thread, (void *)(uintptr_t)max, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sagit_thermal.c b/bsd/dev/sagit_thermal.c
+index 4ab4658..8e656c2 100644
+--- a/bsd/dev/sagit_thermal.c
++++ b/bsd/dev/sagit_thermal.c
+@@ -62,6 +62,19 @@ tsens_max(unsigned b, unsigned first, unsigned last)
+ 	return max;
+ }
+ 
++int sagit_temp_now(void);
++
++/* For sagit_cpuclk.c: the hottest sensor now, tenths of a degree. 0: not read, or no sensor answers */
++int
++sagit_temp_now(void)
++{
++	if (!tm[0] || !tm[1]) {
++		return 0;
++	}
++	int hot = MAX(tsens_max(0, 1, 13), tsens_max(1, 1, 7));
++	return hot == NO_TEMP ? 0 : MAX(hot, 1);
++}
++
+ static void
+ burn_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 1dcb5be..044a671 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -774,6 +774,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		sagit_gpuinfo_init();
+ 		extern void sagit_cpuinfo_init(void);   // off without its boot-arg, only reads (bsd/dev/sagit_cpuinfo.c)
+ 		sagit_cpuinfo_init();
++		extern void sagit_cpuclk_init(void);    // off without its boot-arg (bsd/dev/sagit_cpuclk.c)
++		sagit_cpuclk_init();
+ 		extern void sweet_keys_init(void), sweet_touch_init(void);
+ 		uint32_t sagit_input = 0;
+ 		if (PE_parse_boot_argn("sagit_input", &sagit_input, sizeof(sagit_input)) && sagit_input) {
