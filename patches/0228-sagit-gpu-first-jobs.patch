@@ -1,0 +1,822 @@
+SAGIT: first jobs of the Adreno 540: SMMU, command processor, signed shader, blits and compute at 19.2 MHz (sagit_gpu=2). Build/feature patch, off without the boot argument.
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 5c3b379..3757f75 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -2,6 +2,8 @@
+  * SAGIT (Xiaomi Mi 6, MSM8998): power and clocks of the Adreno 540. Boot-arg sagit_gpu=1, otherwise off and nothing is touched.
+  *
+  *   sagit_gpu=1  on, read the GPU's own registers at 19.2 MHz, off again. No firmware, no memory access by the GPU.
++ *   sagit_gpu=2  the same, and before it goes off: its memory access, firmware, the signed shader and five small jobs, still at
++ *                19.2 MHz (sagit_gpu_jobs() in sweet_gpu.c).
+  *
+  * The supply is PM8005 S1. The only voltage this port can set there is 772 mV, see sagit_gfx_supply() in sweet_keys.c: the highest value the phone's own
+  * table allows for 342 MHz. The GPU's clock stays at the 19.2 MHz crystal here. CX and MX are left as they are and only read.
+@@ -21,12 +23,14 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);
+ bool sagit_gfx_supply(bool on);                 /* sweet_keys.c */
++bool sagit_gpu_jobs(void);                      /* sweet_gpu.c */
+ int sagit_temp_now(void);                       /* sagit_thermal.c: tenths of a degree, 0 = unknown */
+ void sagit_gpu_init(void);
+ 
+-/* GCC 0x71000, GPUCC 0, GPUCC 0x1000, GPU 0, GPU 0xc000. Not const and not static: the VM test points them at plain memory. */
+-uint32_t sagit_gpupwr_pa[5] = { 0x00171000u, 0x05065000u, 0x05066000u, 0x05000000u, 0x0500c000u };
+-static vm_offset_t gcc, cc0, cc1, gpu0, gpu3;
++/* GCC 0x71000, GPUCC 0, GPUCC 0x1000, GPU 0, GPU 0xc000, GCC 0x46000, GPU memory timing. Not const and not static: the VM test points them at plain memory. */
++uint32_t sagit_gpupwr_pa[7] = { 0x00171000u, 0x05065000u, 0x05066000u, 0x05000000u, 0x0500c000u, 0x00146000u, 0x01fcf000u };
++static vm_offset_t gcc, cc0, cc1, gpu0, gpu3, gcc46;
++static uint32_t level;
+ static int gpu_chan;
+ 
+ static uint32_t
+@@ -190,7 +194,8 @@ gpu_thread(void *arg, wait_result_t result)
+ 	cc1 = ml_io_map(sagit_gpupwr_pa[2], 0x1000);
+ 	gpu0 = ml_io_map(sagit_gpupwr_pa[3], 0x2000);
+ 	gpu3 = ml_io_map(sagit_gpupwr_pa[4], 0x1000);
+-	if (!gcc || !cc0 || !cc1 || !gpu0 || !gpu3) {
++	gcc46 = ml_io_map(sagit_gpupwr_pa[5], 0x1000);
++	if (!gcc || !cc0 || !cc1 || !gpu0 || !gpu3 || !gcc46) {
+ 		printf("SAGIT GPU: RESULT: not started, mapping failed\n");
+ 		goto out;
+ 	}
+@@ -216,8 +221,36 @@ gpu_thread(void *arg, wait_result_t result)
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 	uint32_t khz = (uint32_t)((uint64_t)(b - a) * 1000000ull / ns);
+ 	printf("SAGIT GPU: status %#x, bus interface version %#x, its own counter %u -> %u: %u kHz\n", status, vbif, a, b, khz);
+-	gpu_off();
+ 	bool ok = vbif != 0 && vbif != 0xffffffffu && khz > 19000 && khz < 19400;
++	if (level == 2) {
++		bool jobs = false;
++		if (ok) {
++			uint32_t m0 = rd(gcc, 0x010), m1 = rd(gcc46, 0x040);
++			bits(gcc, 0x010, 1u, 1u);               /* the GPU's two clocks for the memory. Linux has no halt check for them either */
++			bits(gcc46, 0x040, 1u, 1u);
++			delay(50);
++			printf("SAGIT GPU: memory clocks %#x %#x -> %#x %#x\n", m0, m1, rd(gcc, 0x010), rd(gcc46, 0x040));
++			jobs = sagit_gpu_jobs();
++			printf("SAGIT GPU: jobs %s, now switching off\n", jobs ? "PASSED" : "FAILED");
++			gpu_ms(1000);
++			gpu_off();
++			bits(gcc46, 0x040, 1u, m1 & 1u);
++			bits(gcc, 0x010, 1u, m0 & 1u);
++		} else {
++			gpu_off();
++		}
++		t = sagit_temp_now();
++		printf("SAGIT GPU: RESULT: %s. It is off again, hottest sensor %d C\n", jobs ? "THE GPU RUNS JOBS, all exact" :
++		    ok ? "NOT all jobs worked, see the lines above" : "the GPU did not answer as expected", t / 10);
++		/* last, because nothing depends on it: the memory timing that Xiaomi's table sets to 1 up to 342 MHz. Only read */
++		gpu_ms(3000);
++		printf("SAGIT GPU: now reading the GPU's memory timing setting\n");
++		gpu_ms(1000);
++		vm_offset_t acc = ml_io_map(sagit_gpupwr_pa[6], 0x1000);
++		printf("SAGIT GPU: memory timing setting %#x (only read). ALL DONE\n", acc ? rd(acc, 4) : 0xffffffffu);
++		goto out;
++	}
++	gpu_off();
+ 	printf("SAGIT GPU: RESULT: %s\n", ok ? "THE GPU ANSWERS. It was on at 772 mV and is off again" : "the GPU did not answer as expected. It is off again");
+ out:
+ 	(void)thread_terminate(current_thread());
+@@ -230,7 +263,7 @@ sagit_gpu_init(void)
+ 	uint32_t on = 0;
+ 	thread_t thread;
+ 
+-	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && on == 1 &&
++	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && (on == 1 || on == 2) && (level = on) &&
+ 	    kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 2c83ce3..5c4a381 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -72,6 +72,12 @@
+  * (sweet_gpu_quad: one bounds-checked, cache-maintained, synchronous
+  * textured quad between GPU-VA-mapped images) for the SweetGPU user client,
+  * checked once through that API.
++ *
++ * SAGIT (Xiaomi Mi 6, MSM8998, Adreno 540): sagit_gpu.c does the power and the
++ * clocks and then calls sagit_gpu_jobs() at the end of this file. sweetgpu
++ * stays 0 there. What differs from the 530: addresses, the SMMU setup
++ * (smmu_a540), where the blobs come from (fw_pack), the memory for the zap
++ * shader, and the registers marked a540.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -86,6 +92,7 @@
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
++#include <libkern/crypto/sha2.h>
+ 
+ /* A compute kernel as tools/ir3asm describes it (sweet_gpu_shaders.h). */
+ struct sweet_kernel {
+@@ -117,6 +124,8 @@ void sweet_gpu_init(void);
+ #define ZAP_SIZE        0x00100000u
+ #define GPU_PAS_ID      13
+ #define SMMU_PA         0x00b40000u
++#define R_VBIF_XIN_HALT_CTRL0   0x3080
++#define R_VBIF_XIN_HALT_CTRL1   0x3081
+ 
+ /* a5xx.xml dword offsets */
+ #define R_CP_RB_BASE            0x0800
+@@ -219,6 +228,12 @@ void sweet_gpu_init(void);
+ #define CACHE_FLUSH_TS          0x04
+ #define PC_CCU_FLUSH_COLOR_TS   0x1d
+ 
++static bool a540;       /* MSM8998, set by sagit_gpu_jobs() */
++/* GPU, its SMMU, zap shader (mainline msm8998-xiaomi-sagit.dts), free memory for its signature. Not const and not static: the VM test changes them. */
++uint32_t sagit_gpujob_pa[4] = { 0x05000000u, 0x05040000u, 0xf7900000u, 0xf7a00000u };
++uint32_t sagit_gpuscm_fake_pa;  /* VM only: a page where a simulator answers instead of TrustZone */
++bool sagit_gpu_jobs(void);
++
+ static int gpu_chan;
+ static vm_offset_t mmcc;        /* MMSS clock controller, for the gfx3d clock */
+ 
+@@ -250,7 +265,8 @@ static uint32_t
+ rd(vm_offset_t base, uint32_t off)
+ {
+ 	uint32_t v = *(volatile uint32_t *)(base + off);
+-	__asm__ volatile("dmb sy" ::: "memory");
++	/* uxtw: a read that the hypervisor emulates can leave bits in the upper half of the register */
++	__asm__ volatile("uxtw %x0, %w0\n\tdmb sy" : "+r"(v) :: "memory");
+ 	return v;
+ }
+ 
+@@ -374,12 +390,62 @@ gpu_page(vm_offset_t *va)
+ 	return gpu_alloc(va, PAGE_SIZE);
+ }
+ 
++/*
++ * SAGIT: the firmware follows the RAM disk of the boot image, at its end (build-images.py):
++ *   "SAGITGP1" | u32 bytes | u32 files | files x { char name[16], u32 offset, u32 bytes, u8 sha256[32] }
++ * Files start on 4 KB. A wrong checksum counts as missing.
++ */
++struct fw_file {
++	char name[16];
++	uint32_t off, len;
++	uint8_t hash[32];
++};
++
++static bool
++fw_pack(const char *name, uint64_t *pa, uint32_t *len)
++{
++	DTEntry node;
++	uint64_t const *v;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "RAMDisk", (void const **)&v, &size) != kSuccess || size != 16) {
++		return false;
++	}
++	uint64_t at = v[0] + v[1];
++	const uint8_t *p = (const uint8_t *)phystokv(at);
++	const uint32_t *h = (const uint32_t *)(p + 8);
++	const struct fw_file *f = (const struct fw_file *)(p + 16);
++	if (memcmp(p, "SAGITGP1", 8) != 0 || h[0] > (1u << 20) || h[1] > 8) {
++		return false;
++	}
++	for (uint32_t i = 0; i < h[1]; i++) {
++		if (strncmp(f[i].name, name, sizeof(f[i].name)) != 0) {
++			continue;
++		}
++		if ((f[i].off & 4095) || f[i].len == 0 || f[i].off >= h[0] || f[i].len > h[0] - f[i].off) {
++			return false;
++		}
++		uint8_t hash[32];
++		SHA256_CTX ctx;
++		SHA256_Init(&ctx);
++		SHA256_Update(&ctx, p + f[i].off, f[i].len);
++		SHA256_Final(hash, &ctx);
++		*pa = at + f[i].off;
++		*len = f[i].len;
++		return memcmp(hash, f[i].hash, sizeof(hash)) == 0;
++	}
++	return false;
++}
++
+ static bool
+ blob(const char *name, uint64_t *pa, uint32_t *len)
+ {
+ 	DTEntry node;
+ 	uint64_t const *v;
+ 	unsigned int size;
++	if (a540) {
++		return fw_pack(name, pa, len);
++	}
+ 	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) != kSuccess ||
+ 	    SecureDTGetProperty(node, name, (void const **)&v, &size) != kSuccess || size != 16) {
+ 		return false;
+@@ -468,6 +534,110 @@ smmu_identity(vm_offset_t smmu)
+ 	return ok;
+ }
+ 
++/*
++ * The A540's SMMU. Same layout as above (4 KB register pages, context banks from 0x8000), but:
++ *  - the global register sCR0 decides: CLIENTPD off, streams without an entry fault (Linux arm_smmu_device_reset);
++ *  - only the kernel's own 2 GB (0x100000000 up) are mapped. The lower bank holds TrustZone's, the modem's and other protected
++ *    memory, which a lost GPU access must not reach. Such an access is terminated and recorded instead;
++ *  - invalidates go through the context bank, and the whole global state stays the firmware's;
++ *  - HUPCF: one recorded fault doesn't stop the accesses after it. No interrupts.
++ * Stream 0 is the GPU's normal context, stream 2 belongs to TrustZone and isn't touched. Every write is read back.
++ */
++static bool
++sset(vm_offset_t smmu, uint32_t off, uint32_t v)
++{
++	wr(smmu, off, v);
++	uint32_t got = rd(smmu, off);
++	if (got != v) {
++		printf("SAGIT GPU: SMMU register %#x: wrote %#x, reads %#x\n", off, v, got);
++	}
++	return got == v;
++}
++
++static bool
++smmu_tlb_cb0(vm_offset_t smmu)
++{
++	wr(smmu, 0x8618, 0);                            /* CB0 TLBIALL */
++	wr(smmu, 0x87f0, 0xffffffffu);                  /* TLBSYNC */
++	return poll(smmu, 0x87f4, 1u, 0, 100);
++}
++
++static bool
++smmu_a540(vm_offset_t smmu)
++{
++	const uint32_t cb = 0x8000;
++	uint32_t id0 = rd(smmu, 0x20), id1 = rd(smmu, 0x24), id2 = rd(smmu, 0x28);
++	uint32_t groups = id0 & 0xff, slot = ~0u, cr0 = rd(smmu, 0);
++	printf("SAGIT GPU: SMMU sCR0 %#x ID %#x %#x %#x bank 0 %#x %#x\n", cr0, id0, id1, id2, rd(smmu, cb), rd(smmu, cb + 0x58));
++	/* stage 1 and stream matching, 4 KB pages, 8 global pages, 4 KB granule */
++	if (id0 == 0xffffffffu || (id0 & (1u << 30 | 1u << 27)) != (1u << 30 | 1u << 27) || (id1 >> 31) || ((id1 >> 28) & 7) != 2 ||
++	    (id1 & 0xff) == 0 || !(id2 & (1u << 12)) || groups == 0 || groups > 128) {
++		printf("SAGIT GPU: not the SMMU this was written for\n");
++		return false;
++	}
++	for (uint32_t i = 0; i < groups; i++) {
++		uint32_t smr = rd(smmu, 0x800 + 4 * i), mask = (smr >> 16) & 0x7fff;
++		if (!(smr >> 31)) {
++			slot = slot == ~0u ? i : slot;
++			continue;
++		}
++		printf("SAGIT GPU: SMMU entry %u as found: %#x -> %#x\n", i, smr, rd(smmu, 0xc00 + 4 * i));
++		if (((smr & 0xffff) & ~mask) == 0) {            /* matches stream 0 */
++			if (mask != 0) {
++				printf("SAGIT GPU: that entry covers more than stream 0\n");
++				return false;
++			}
++			slot = i;
++			break;
++		}
++	}
++	vm_offset_t pt_va;
++	uint64_t pt = gpu_page(&pt_va);
++	if (slot == ~0u || pt == 0) {
++		printf("SAGIT GPU: no free SMMU entry or no page\n");
++		return false;
++	}
++	g_l1 = (uint64_t *)pt_va;
++	g_l1_pa = pt;
++	for (uint64_t gb = 4; gb < 6; gb++) {
++		g_l1[gb] = (gb << 30) | 1u | (1u << 6) | (2u << 8) | (1u << 10);        /* as in smmu_identity */
++	}
++	flush_dcache64((addr64_t)pt, PAGE_SIZE, TRUE);
++	if (!sset(smmu, 0, (cr0 & ~(1u | 3u << 14 | 1u << 13)) | 0x1c36u) ||
++	    !sset(smmu, 0x800 + 4 * slot, 0) || !sset(smmu, cb, 0) ||
++	    !sset(smmu, 0x1800, 1) || !sset(smmu, 0x1000, 0x1f300u) ||              /* 64 bit; stage 1, stage 2 bypass */
++	    !sset(smmu, cb + 0x10, 7u << 15 | 1u << 4 | 1u) ||                      /* TCR2: 16 bit ASID, 36 bit addresses */
++	    !sset(smmu, cb + 0x30, 1u << 23 | 2u << 12 | 28u) ||                    /* TCR: TTBR0 only, 36 bit, uncached walks */
++	    !sset(smmu, cb + 0x20, (uint32_t)pt) || !sset(smmu, cb + 0x24, (uint32_t)(pt >> 32)) ||
++	    !sset(smmu, cb + 0x28, 0) || !sset(smmu, cb + 0x2c, 0) || !sset(smmu, cb + 0x34, 0) ||
++	    !sset(smmu, cb + 0x38, 0x44) || !sset(smmu, cb + 0x3c, 0)) {
++		return false;
++	}
++	wr(smmu, cb + 0x58, 0xffffffffu);                                           /* FSR: clear */
++	if (!smmu_tlb_cb0(smmu) ||
++	    !sset(smmu, cb, 0x1107u) ||                                             /* ASIDPNE HUPCF AFE TRE M */
++	    !sset(smmu, 0xc00 + 4 * slot, 0) || !sset(smmu, 0x800 + 4 * slot, 1u << 31) || !smmu_tlb_cb0(smmu)) {
++		printf("SAGIT GPU: the SMMU did not take its setup\n");
++		return false;
++	}
++	printf("SAGIT GPU: SMMU on: entry %u, stream 0, only the kernel's memory\n", slot);
++	return true;
++}
++
++/* A context fault of bank 0 or a global fault since the last clear, without the two format bits */
++static bool
++smmu_clean(vm_offset_t smmu, const char *when)
++{
++	uint32_t fsr = rd(smmu, 0x8058), gf = rd(smmu, 0x48);
++	if ((fsr & 0xc00001feu) == 0 && gf == 0) {
++		return true;
++	}
++	printf("SAGIT GPU: %s: the GPU asked for memory it may not use: %#x %#x address %#x%08x\n", when, gf, fsr, rd(smmu, 0x8064), rd(smmu, 0x8060));
++	wr(smmu, 0x8058, 0xffffffffu);
++	wr(smmu, 0x48, 0xffffffffu);
++	return false;
++}
++
+ static void
+ smmu_faults(vm_offset_t smmu, const char *when)
+ {
+@@ -552,6 +722,23 @@ static int64_t
+ scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1)
+ {
+ 	uint64_t fn = (1ull << 30) | (2ull << 24) | ((uint64_t)svc << 8) | cmd;
++	if (sagit_gpuscm_fake_pa) {                     /* VM only */
++		volatile uint32_t *m = (volatile uint32_t *)ml_io_map(sagit_gpuscm_fake_pa, 0x1000);
++		const uint64_t v[5] = { fn, arginfo, a, b, c };
++		for (int i = 0; i < 5; i++) {
++			m[2 + 2 * i] = (uint32_t)v[i];
++			m[3 + 2 * i] = (uint32_t)(v[i] >> 32);
++		}
++		__asm__ volatile("dsb sy" ::: "memory");
++		m[0] = 1;
++		for (int i = 0; i < 20000 && m[0] != 2; i++) {
++			delay(100);
++		}
++		*r1 = m[1];
++		int64_t ret = m[0] == 2 ? (int32_t)m[12] : -1;
++		m[0] = 0;
++		return ret;
++	}
+ 	for (int busy = 0;; busy++) {
+ 		uint64_t a0 = fn, a6 = 0;
+ 		register uint64_t x0 __asm__("x0"), x1 __asm__("x1"), x2 __asm__("x2"), x3 __asm__("x3");
+@@ -580,6 +767,53 @@ struct zap_phdr {
+ 	uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
+ };
+ 
++/*
++ * The Mi 6's signed shader, the same three calls as below. TrustZone takes the pages away from us during (signature) and after
++ * (shader) the calls, so both lie in the lower memory bank, which this kernel doesn't use and never maps cached. Linux also keeps them below 4 GB.
++ */
++static bool
++zap_a540(const uint8_t *mdt, uint32_t mdt_len, uint64_t seg, uint32_t seg_len, uint32_t size)
++{
++	const uint32_t *what[2] = { (const uint32_t *)phystokv(seg), (const uint32_t *)mdt };
++	const uint32_t len[2] = { seg_len, mdt_len }, room[2] = { 0x2000, 0x4000 };
++	vm_offset_t at[2];
++	uint64_t r1 = 0;
++	int64_t r;
++
++	for (int i = 0; i < 2; i++) {
++		at[i] = ml_io_map(sagit_gpujob_pa[2 + i], room[i]);
++		if (at[i] == 0 || len[i] > room[i] || (len[i] & 3)) {
++			printf("SAGIT GPU: no memory for the signed shader\n");
++			return false;
++		}
++		FlushPoC_DcacheRegion(at[i], room[i]);  /* nothing of the bootloader's may fall out of a cache onto it later */
++		for (uint32_t off = 0; off < room[i]; off += 4) {
++			wr(at[i], off, off < len[i] ? what[i][off / 4] : 0);
++		}
++		for (uint32_t off = 0; off < len[i]; off += 4) {
++			if (rd(at[i], off) != what[i][off / 4]) {
++				printf("SAGIT GPU: the memory at %#x doesn't keep what was written\n", sagit_gpujob_pa[2 + i]);
++				return false;
++			}
++		}
++	}
++	printf("SAGIT GPU: asking TrustZone to check the signed shader (%u + %u bytes)\n", mdt_len, seg_len);
++	gpu_sleep(2);
++	r = scm_call(2, 1, 2u | (2u << 6), GPU_PAS_ID, sagit_gpujob_pa[3], 0, &r1);
++	printf("SAGIT GPU: TrustZone, signature: %lld/%llu\n", r, r1);
++	if (r != 0 || r1 != 0) {
++		return false;
++	}
++	r = scm_call(2, 2, 3, GPU_PAS_ID, sagit_gpujob_pa[2], size, &r1);
++	printf("SAGIT GPU: TrustZone, memory: %lld/%llu\n", r, r1);
++	if (r != 0 || r1 != 0) {
++		return false;
++	}
++	r = scm_call(2, 5, 1, GPU_PAS_ID, 0, 0, &r1);
++	printf("SAGIT GPU: TrustZone, start: %lld/%llu\n", r, r1);
++	return r == 0 && r1 == 0;
++}
++
+ /*
+  * mainline qcom_mdt_load + qcom_scm_pas_auth_and_reset for the split
+  * a530_zap: metadata = the .mdt (ELF header + phdrs + hash segment), one
+@@ -617,6 +851,9 @@ zap_load(void)
+ 		filesz = ph->filesz;
+ 		memsz = ph->memsz;
+ 	}
++	if (a540) {
++		return nload == 1 && filesz == seg_len && hi - lo <= 0x2000 && memsz <= 0x2000 && zap_a540(m, mdt_len, seg, seg_len, hi - lo);
++	}
+ 	if (nload != 1 || filesz != seg_len || memsz > ZAP_SIZE) {
+ 		printf("SWEET GPU: zap layout unexpected: %u loadable, filesz %u seg %u memsz %u\n",
+ 		    nload, filesz, seg_len, memsz);
+@@ -650,6 +887,21 @@ zap_load(void)
+ 	return r == 0 && r1 == 0;
+ }
+ 
++/* Wait until the GPU has written seq to the fence (200 ms), then let it settle as before */
++static void
++fence_wait(uint64_t scratch, volatile uint32_t *fv, uint32_t seq)
++{
++	for (int i = 0; a540 && i < 200; i++) {
++		flush_dcache64((addr64_t)scratch, 64, TRUE);
++		if (*fv == seq) {
++			break;
++		}
++		delay(1000);
++	}
++	delay(5000);
++	flush_dcache64((addr64_t)scratch, 64, TRUE);
++}
++
+ /* Source pixel (x, y) of the RGBA8 test pattern, byte c. */
+ static uint8_t
+ pat(uint32_t x, uint32_t y, uint32_t c)
+@@ -657,15 +909,15 @@ pat(uint32_t x, uint32_t y, uint32_t c)
+ 	return (uint8_t)(c == 0 ? x * 4 + 1 : c == 1 ? y * 4 + 2 : c == 2 ? (x + y) * 2 + 3 : 0x80);
+ }
+ 
+-/* Step 3: three 2D blits (see the header). */
+-static void
++/* Step 3: three 2D blits (see the header). Returns a bit per exact result: 1 copy, 2 format, 4 scale. */
++static uint32_t
+ blit_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t scratch)
+ {
+ 	vm_offset_t sva, d1va, d2va, d3va;
+ 	uint64_t src = gpu_page(&sva), d1 = gpu_page(&d1va), d2 = gpu_page(&d2va), d3 = gpu_page(&d3va);
+ 	if (src == 0 || d1 == 0 || d2 == 0 || d3 == 0) {
+ 		printf("SWEET GPU: no blit pages\n");
+-		return;
++		return 0;
+ 	}
+ 	uint8_t *s = (uint8_t *)sva, *o1 = (uint8_t *)d1va, *o2 = (uint8_t *)d2va, *o3 = (uint8_t *)d3va;
+ 	for (uint32_t y = 0; y < 64; y++) {
+@@ -681,7 +933,10 @@ blit_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t sc
+ 	flush_dcache64((addr64_t)d3, PAGE_SIZE, TRUE);
+ 	uint64_t fence = scratch + 16;
+ 	volatile uint32_t *fv = (volatile uint32_t *)(scratch_va + 16);
+-	printf("SWEET GPU: blit pages src %llx dst %llx %llx %llx\n", src, d1, d2, d3);
++	uint32_t good = 0;
++	if (!a540) {
++		printf("SWEET GPU: blit pages src %llx dst %llx %llx %llx\n", src, d1, d2, d3);
++	}
+ 
+ 	static const char *const name[3] = {"copy RGBA8 64x64", "RGBA8 -> RGB888 64x64", "scale RGBA8 32x32 -> RGB888 46x46"};
+ 	for (uint32_t t = 0; t < 3; t++) {
+@@ -698,8 +953,7 @@ blit_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t sc
+ 			    RB5_R8G8B8_UNORM, d3, 192, 46, 46, fence, 0x100 + t);
+ 		}
+ 		bool read = kick(gpu);
+-		delay(5000);
+-		flush_dcache64((addr64_t)scratch, 64, TRUE);
++		fence_wait(scratch, fv, 0x100 + t);
+ 		flush_dcache64((addr64_t)d1, PAGE_SIZE, TRUE);
+ 		flush_dcache64((addr64_t)d2, PAGE_SIZE, TRUE);
+ 		flush_dcache64((addr64_t)d3, PAGE_SIZE, TRUE);
+@@ -731,6 +985,16 @@ blit_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t sc
+ 			}
+ 		}
+ 		uint8_t *o = t == 0 ? o1 : t == 1 ? o2 : o3;
++		good |= read && bad == 0 && *fv == 0x100 + t ? 1u << t : 0;
++		if (a540) {
++			printf("SAGIT GPU: job %u, %s: %s, %u of %u bytes wrong, %02x %02x %02x %02x\n", t + 1, name[t],
++			    !read ? "NOT READ" : *fv != 0x100 + t ? "NOT FINISHED" : "finished", bad, t == 0 ? 16384 : t == 1 ? 12288 : 6348, o[0], o[1], o[2], o[3]);
++			if (!read || *fv != 0x100 + t || !smmu_clean(smmu, "this job")) {
++				cp_state(gpu, "after this job:");
++				return good;
++			}
++			continue;
++		}
+ 		cp_state(gpu, read ? "blit read:" : "blit NOT read (200 ms):");
+ 		smmu_faults(smmu, "after blit:");
+ 		printf("SWEET GPU: blit %s: fence %x (want %x), %u nonzero, %u mismatches (first y %u x %u c %u); "
+@@ -739,9 +1003,10 @@ blit_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t sc
+ 		    o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7],
+ 		    bad == 0 ? "GPU 2D BLIT WORKS" : nonzero ? "partly written" : "nothing written");
+ 		if (!read) {
+-			return;
++			return good;
+ 		}
+ 	}
++	return good;
+ }
+ 
+ /*
+@@ -1055,7 +1320,10 @@ compute_run(vm_offset_t gpu, const struct sweet_kernel *k, uint64_t shader_pa,
+ 	emit(pkt4(R_RB_DBG_ECO_CNTL, 1)); emit(0x00100000);
+ 	emit(pkt4(R_PC_MODE_CNTL, 1)); emit(0x1f);
+ 	emit(pkt4(R_SP_MODE_CNTL, 1)); emit(0x1e);
+-	emit(pkt4(R_SP_DBG_ECO_CNTL, 1)); emit(0x40000800);     /* not A540 */
++	emit(pkt4(R_SP_DBG_ECO_CNTL, 1)); emit(a540 ? 0x800 : 0x40000800);
++	if (a540) {
++		emit(pkt4(0x0e04, 1)); emit(0);         /* HLSQ_DBG_ECO_CNTL */
++	}
+ 	emit(pkt4(R_TPL1_MODE_CNTL, 1)); emit(0x544);
+ 	emit(pkt4(R_HLSQ_TIMEOUT_THRESHOLD_0, 2)); emit(0x80); emit(0);
+ 	emit(pkt4(R_VPC_DBG_ECO_CNTL, 1)); emit(0x400);
+@@ -1857,7 +2125,8 @@ api_selftest(void)
+ }
+ 
+ /* Step 4.1: fill.asm and blend.asm, checked by the CPU. */
+-static void
++/* Returns a bit per exact result: 1 fill, 2 blend. */
++static uint32_t
+ compute_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t scratch)
+ {
+ 	const uint32_t groups = 16, n = 64 * groups, bytes = n * 4;
+@@ -1866,8 +2135,9 @@ compute_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t
+ 	uint64_t kfill = kernel_page(&k_fill), kblend = kernel_page(&k_blend);
+ 	if (a == 0 || b == 0 || w == 0 || kfill == 0 || kblend == 0 || bytes > PAGE_SIZE) {
+ 		printf("SWEET GPU: no compute pages\n");
+-		return;
++		return 0;
+ 	}
++	uint32_t good = 0;
+ 	uint32_t *pa_ = (uint32_t *)ava, *pb = (uint32_t *)bva, *want = (uint32_t *)wva;
+ 	volatile uint32_t *fv = (volatile uint32_t *)(scratch_va + 32);
+ 
+@@ -1890,8 +2160,7 @@ compute_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t
+ 		uint32_t sizes[2] = {bytes, bytes};
+ 		bool read = compute_run(gpu, t == 0 ? &k_fill : &k_blend, t == 0 ? kfill : kblend,
+ 		    bufs, sizes, groups, scratch + 32, 0x400 + t, NULL);
+-		delay(5000);
+-		flush_dcache64((addr64_t)scratch, 64, TRUE);
++		fence_wait(scratch, fv, 0x400 + t);
+ 		flush_dcache64((addr64_t)a, PAGE_SIZE, TRUE);
+ 		flush_dcache64((addr64_t)b, PAGE_SIZE, TRUE);
+ 		const uint32_t *o = t == 0 ? pa_ : pb;
+@@ -1902,6 +2171,17 @@ compute_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t
+ 				first = i;
+ 			}
+ 		}
++		good |= read && bad == 0 && *fv == 0x400 + t ? 1u << t : 0;
++		if (a540) {
++			printf("SAGIT GPU: job %u, shader program, %s: %s, %u of %u wrong, %08x %08x\n", t + 4, t == 0 ? "fill" : "blend pixels",
++			    !read ? "NOT READ" : *fv != 0x400 + t ? "NOT FINISHED" : "finished", bad, n, o[1], o[2]);
++			if (!read || *fv != 0x400 + t || !smmu_clean(smmu, "this job")) {
++				cp_state(gpu, "after this job:");
++				return good;
++			}
++			gpu_sleep(1);
++			continue;
++		}
+ 		cp_state(gpu, read ? "compute read:" : "compute NOT read (200 ms):");
+ 		smmu_faults(smmu, "after compute:");
+ 		printf("SWEET GPU: compute %s, %u pixels: fence %x (want %x), %u wrong (first [%u] = %08x want %08x); "
+@@ -1910,47 +2190,17 @@ compute_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t
+ 		    first < n ? (t == 0 ? first ^ 0x5a5a0000u : want[first]) : 0, o[1], o[2], o[3],
+ 		    bad == 0 ? (t == 0 ? "GPU SHADER WORKS" : "GPU BLEND MATCHES THE CPU") : "wrong");
+ 		if (!read) {
+-			return;
++			return good;
+ 		}
+ 		gpu_wait(1);
+ 	}
++	return good;
+ }
+ 
+-/* Step 2: command processor. */
+-static void
+-cp_test(vm_offset_t gpu, int level)
++/* Power of the GPU's inner blocks and the command processor's registers, up to the start. False if a block has no power. */
++static bool
++cp_setup(vm_offset_t gpu, uint64_t pm4, uint64_t pfp)
+ {
+-	uint64_t pm4, pfp;
+-	uint32_t pm4_len, pfp_len;
+-	if (!blob("GPU-PM4", &pm4, &pm4_len) || !blob("GPU-PFP", &pfp, &pfp_len)) {
+-		printf("SWEET GPU: no GPU-PM4/GPU-PFP in the payload, no CP test\n");
+-		return;
+-	}
+-	vm_offset_t smmu = ml_io_map(SMMU_PA, 0x10000);
+-	if (smmu == 0) {
+-		return;
+-	}
+-	g_smmu = smmu;
+-	printf("SWEET GPU: SMMU sCR0 %08x IDR0 %08x IDR1 %08x SMR0 %08x S2CR0 %08x CB0 SCTLR %08x\n",
+-	    rd(smmu, 0), rd(smmu, 0x20), rd(smmu, 0x24), rd(smmu, 0x800), rd(smmu, 0xc00), rd(smmu, 0x8000));
+-	if (!smmu_identity(smmu)) {
+-		printf("SWEET GPU: no GPU memory access without the SMMU set up, stop\n");
+-		return;
+-	}
+-	vm_offset_t ring_va, scratch_va;
+-	uint64_t scratch = gpu_page(&scratch_va);
+-	rb_pa = gpu_page(&ring_va);
+-	if (rb_pa == 0 || scratch == 0) {
+-		printf("SWEET GPU: no ring/scratch page\n");
+-		return;
+-	}
+-	rb = (uint32_t *)ring_va;
+-	printf("SWEET GPU: pm4 %llx (%u) pfp %llx (%u) ring %llx scratch %llx\n",
+-	    pm4, pm4_len, pfp, pfp_len, rb_pa, scratch);
+-	flush_dcache64((addr64_t)pm4, pm4_len, TRUE);
+-	flush_dcache64((addr64_t)pfp, pfp_len, TRUE);
+-	gpu_wait(11);
+-
+ 	/*
+ 	 * a5xx_pm_resume (A530): power the RB/CCU and SP islands; without them
+ 	 * the CP hung on the first 2D blit (0126a, RBBM_STATUS c00001c3).
+@@ -1964,6 +2214,10 @@ cp_test(vm_offset_t gpu, int level)
+ 
+ 	/* Subset of a5xx_hw_init (A530 values; HWCG, GPMU firmware, CP_PROTECT left out). */
+ 	gw(gpu, R_VBIF_RR_QOS_ARB, 3);
++	if (a540) {
++		gw(gpu, 0x302a, 9);             /* VBIF_GATE_OFF_WRREQ_EN */
++		gw(gpu, 0x0038, 0);             /* RBBM_INT_0_MASK: no interrupts */
++	}
+ 	gw(gpu, R_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
+ 	gw(gpu, R_RBBM_AHB_CNTL0, 1);
+ 	gw(gpu, R_UCHE_CACHE_WAYS, 2);
+@@ -1972,7 +2226,7 @@ cp_test(vm_offset_t gpu, int level)
+ 	gw64(gpu, R_UCHE_GMEM_RANGE_MIN, 0x00100000);
+ 	gw64(gpu, R_UCHE_GMEM_RANGE_MAX, 0x00100000 + 0x100000 - 1);   /* 1 MB GMEM */
+ 	gw(gpu, R_CP_MEQ_THRESHOLDS, 0x40);
+-	gw(gpu, R_CP_MERCIU_SIZE, 0x40);
++	gw(gpu, R_CP_MERCIU_SIZE, a540 ? 0x400 : 0x40);
+ 	gw(gpu, R_CP_ROQ_THRESHOLDS_2, 0x80000060);
+ 	gw(gpu, R_CP_ROQ_THRESHOLDS_1, 0x40201b16);
+ 	gw(gpu, R_PC_DBG_ECO_CNTL, (0x400u << 11) | (0x300u << 22));
+@@ -1982,6 +2236,11 @@ cp_test(vm_offset_t gpu, int level)
+ 	gw(gpu, R_RBBM_AHB_CNTL2, 0x3f);
+ 	gw(gpu, R_TPL1_MODE_CNTL, 2u << 7);     /* highest bank bit 15 */
+ 	gw(gpu, R_RB_MODE_CNTL, 2u << 1);
++	if (a540) {
++		gw(gpu, 0x0e8f, 2);             /* UCHE_DBG_ECO_CNTL_2: highest bank bit */
++		gw(gpu, R_VPC_DBG_ECO_CNTL, gr(gpu, R_VPC_DBG_ECO_CNTL) | (1u << 23));  /* LMLOADKILL_DISABLE, with the next one */
++		gw(gpu, 0x0e04, gr(gpu, 0x0e04) & ~(1u << 18));
++	}
+ 	gw(gpu, R_VPC_DBG_ECO_CNTL, gr(gpu, R_VPC_DBG_ECO_CNTL) | (1u << 10));
+ 	gw(gpu, R_SECVID_TSB_CNTL, 0);
+ 	gw64(gpu, R_SECVID_TSB_BASE, 0);
+@@ -2003,6 +2262,45 @@ cp_test(vm_offset_t gpu, int level)
+ 	gw64(gpu, R_CP_RB_BASE, rb_pa);
+ 	/* BUFSZ log2(16 KB / 8) = 11, BLKSZ log2(32 / 8) = 2 (mainline), NO_UPDATE */
+ 	gw(gpu, R_CP_RB_CNTL, 11u | (2u << 8) | (1u << 27));
++	return rbccu && sp;
++}
++
++/* Step 2: command processor. */
++static void
++cp_test(vm_offset_t gpu, int level)
++{
++	uint64_t pm4, pfp;
++	uint32_t pm4_len, pfp_len;
++	if (!blob("GPU-PM4", &pm4, &pm4_len) || !blob("GPU-PFP", &pfp, &pfp_len)) {
++		printf("SWEET GPU: no GPU-PM4/GPU-PFP in the payload, no CP test\n");
++		return;
++	}
++	vm_offset_t smmu = ml_io_map(SMMU_PA, 0x10000);
++	if (smmu == 0) {
++		return;
++	}
++	g_smmu = smmu;
++	printf("SWEET GPU: SMMU sCR0 %08x IDR0 %08x IDR1 %08x SMR0 %08x S2CR0 %08x CB0 SCTLR %08x\n",
++	    rd(smmu, 0), rd(smmu, 0x20), rd(smmu, 0x24), rd(smmu, 0x800), rd(smmu, 0xc00), rd(smmu, 0x8000));
++	if (!smmu_identity(smmu)) {
++		printf("SWEET GPU: no GPU memory access without the SMMU set up, stop\n");
++		return;
++	}
++	vm_offset_t ring_va, scratch_va;
++	uint64_t scratch = gpu_page(&scratch_va);
++	rb_pa = gpu_page(&ring_va);
++	if (rb_pa == 0 || scratch == 0) {
++		printf("SWEET GPU: no ring/scratch page\n");
++		return;
++	}
++	rb = (uint32_t *)ring_va;
++	printf("SWEET GPU: pm4 %llx (%u) pfp %llx (%u) ring %llx scratch %llx\n",
++	    pm4, pm4_len, pfp, pfp_len, rb_pa, scratch);
++	flush_dcache64((addr64_t)pm4, pm4_len, TRUE);
++	flush_dcache64((addr64_t)pfp, pfp_len, TRUE);
++	gpu_wait(11);
++
++	(void)cp_setup(gpu, pm4, pfp);
+ 	cp_state(gpu, "before ME start:");
+ 
+ 	rb_n = 0;
+@@ -2112,6 +2410,128 @@ cp_test(vm_offset_t gpu, int level)
+ 	}
+ }
+ 
++/* Stop the command processor and let the bus interface finish. Before the power goes, or the bus could hang. */
++static bool
++a540_stop(vm_offset_t gpu, vm_offset_t smmu)
++{
++	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);               /* halt and reset of both engines, the A540's bits */
++	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0xf);
++	bool ok = poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0xf, 100);
++	wr(smmu, 0x8000, 0);                            /* context bank 0 off: from here on every access is refused */
++	return ok;
++}
++
++/*
++ * SAGIT: the first jobs of the Adreno 540. Called by sagit_gpu.c while the GPU has power and runs at 19.2 MHz, and it takes the
++ * power away again afterwards. Order as in Linux (a5xx_hw_init): SMMU, command processor, signed shader, normal mode, jobs.
++ */
++bool
++sagit_gpu_jobs(void)
++{
++	uint64_t pm4, pfp, x;
++	uint32_t pm4_len, pfp_len, n;
++	vm_offset_t gpu = ml_io_map(sagit_gpujob_pa[0], 0x40000), smmu = ml_io_map(sagit_gpujob_pa[1], 0x10000), ring_va, scratch_va;
++	uint64_t scratch = gpu_page(&scratch_va);
++	uint32_t blits = 0, shaders = 0;
++	bool ok = false;
++
++	a540 = true;
++	rb_pa = gpu_page(&ring_va);
++	if (!gpu || !smmu || !rb_pa || !scratch) {
++		printf("SAGIT GPU: no memory for the test\n");
++		return false;
++	}
++	if (!blob("GPU-PM4", &pm4, &pm4_len) || !blob("GPU-PFP", &pfp, &pfp_len) || !blob("GPU-ZAP-MDT", &x, &n) || !blob("GPU-ZAP-SEG", &x, &n)) {
++		printf("SAGIT GPU: the firmware is missing in this image or damaged\n");
++		return false;
++	}
++	/* the GPU sees two gigabytes from 0x100000000, see smmu_a540() */
++	const uint64_t used[4] = { pm4, pfp, rb_pa, scratch };
++	for (int i = 0; i < 4; i++) {
++		if (used[i] < (4ull << 30) || used[i] + 0x10000 > (6ull << 30)) {
++			printf("SAGIT GPU: a buffer is outside the GPU's memory: %#llx\n", used[i]);
++			return false;
++		}
++	}
++	g_smmu = smmu;
++	rb = (uint32_t *)ring_va;
++	rb_n = 0;
++	flush_dcache64((addr64_t)pm4, pm4_len, TRUE);
++	flush_dcache64((addr64_t)pfp, pfp_len, TRUE);
++	flush_dcache64((addr64_t)scratch, PAGE_SIZE, TRUE);
++
++	printf("SAGIT GPU: step 1 of 5, now the GPU's memory access (SMMU)\n");
++	gpu_sleep(2);
++	if (!smmu_a540(smmu)) {
++		wr(smmu, 0x8000, 0);
++		return false;
++	}
++	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);
++	if (!cp_setup(gpu, pm4, pfp)) {
++		goto out;
++	}
++	printf("SAGIT GPU: step 2 of 5, now the firmware (%u and %u bytes) and the first command\n", pm4_len, pfp_len);
++	gpu_sleep(3);
++	emit(pkt7(CP_ME_INIT, 8));
++	static const uint32_t init[8] = { 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0 };         /* no workarounds on the A540 */
++	for (int i = 0; i < 8; i++) {
++		emit(init[i]);
++	}
++	emit(pkt7(CP_MEM_WRITE, 3));
++	emit((uint32_t)scratch);
++	emit((uint32_t)(scratch >> 32));
++	emit(0xc0ffee01);
++	flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);       /* complete in memory before the engine starts */
++	gw(gpu, R_CP_PFP_ME_CNTL, 0);
++	bool read = kick(gpu);
++	volatile uint32_t *sv = (volatile uint32_t *)scratch_va;
++	fence_wait(scratch, sv, 0xc0ffee01);
++	bool clean = smmu_clean(smmu, "first command");
++	printf("SAGIT GPU: the GPU %s its commands and wrote %08x: %s\n", read ? "read" : "did NOT read", sv[0], sv[0] == 0xc0ffee01 ? "THE GPU WORKS WITH ITS FIRMWARE" : "FAILED");
++	if (!read || !clean || sv[0] != 0xc0ffee01) {
++		cp_state(gpu, "after the first command:");
++		goto out;
++	}
++
++	printf("SAGIT GPU: step 3 of 5, now the signed shader\n");
++	gpu_sleep(3);
++	if (!zap_load()) {
++		printf("SAGIT GPU: the signed shader was NOT accepted\n");
++		goto out;
++	}
++	printf("SAGIT GPU: step 4 of 5, now out of the protected mode\n");
++	gpu_sleep(3);
++	emit(pkt7(CP_SET_SECURE_MODE, 1));
++	emit(0);
++	emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	emit(pkt7(CP_MEM_WRITE, 3));
++	emit((uint32_t)scratch + 8);
++	emit((uint32_t)(scratch >> 32));
++	emit(0x5ec0de00);
++	read = kick(gpu);
++	fence_wait(scratch, &sv[2], 0x5ec0de00);
++	uint32_t trust = gr(gpu, R_SECVID_TRUST_CNTL);
++	clean = smmu_clean(smmu, "normal mode");
++	printf("SAGIT GPU: wrote %08x, protected mode %u: %s\n", sv[2], trust, sv[2] == 0x5ec0de00 && trust == 0 ? "ok" : "FAILED");
++	if (!read || !clean || sv[2] != 0x5ec0de00 || trust != 0) {
++		cp_state(gpu, "after the mode change:");
++		goto out;
++	}
++
++	printf("SAGIT GPU: step 5 of 5, now picture jobs and shader programs\n");
++	gpu_sleep(3);
++	blits = blit_test(gpu, smmu, scratch_va, scratch);
++	if (*(volatile uint32_t *)(scratch_va + 16) == 0x102) {                         /* all three came to an end */
++		shaders = compute_test(gpu, smmu, scratch_va, scratch);
++	}
++	printf("SAGIT GPU: exact results: copy %s, format %s, scale %s, shader %s, blend %s\n", blits & 1 ? "YES" : "no", blits & 2 ? "YES" : "no",
++	    blits & 4 ? "YES" : "no (may differ)", shaders & 1 ? "YES" : "no", shaders & 2 ? "YES" : "no");
++	ok = (blits & 3) == 3 && shaders == 3;
++out:
++	printf("SAGIT GPU: commands stopped: %s\n", a540_stop(gpu, smmu) ? "ok" : "the bus interface is NOT idle");
++	return ok;
++}
++
+ static void
+ gpu_thread(void *arg, wait_result_t result)
+ {
