@@ -17,10 +17,10 @@ index 5159c27..f8686ad 100644
  		printf("SAGIT CLOCK: set to %u, %s\n", epoch, raw ? "from the phone's counter" : "a fixed start value");
 diff --git a/bsd/dev/sagit_state.h b/bsd/dev/sagit_state.h
 new file mode 100644
-index 0000000..ecada0e
+index 0000000..aed0459
 --- /dev/null
 +++ b/bsd/dev/sagit_state.h
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,137 @@
 +/*
 + * sagit_state=1: start the RAM write layer (ufsram, sweet_ufs.c) with blocks
 + * from the boot image instead of empty, for example an iOS that has finished
@@ -38,6 +38,8 @@ index 0000000..ecada0e
 +#include <libkern/zlib.h>
 +#include <libkern/crypto/sha2.h>
 +#include <kern/kalloc.h>
++
++extern vm_map_address_t phystokv(uint64_t pa);
 +
 +struct sagit_state_head {
 +	char magic[8];
