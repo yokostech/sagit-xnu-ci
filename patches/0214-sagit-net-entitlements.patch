@@ -1,0 +1,81 @@
+Network privileges for daemons whose signature carries Apple's entitlement (sagit_usb=3 only), current names in SWEET TOP
+
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index ed175fe..8444429 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -417,8 +417,8 @@ top_visit(proc_t p, __unused void *arg)
+ 		i = free;
+ 		top_tab[i].pid = pid;
+ 		top_tab[i].last = ns;
+-		strlcpy(top_tab[i].name, proc_best_name(p), sizeof(top_tab[i].name));
+ 	}
++	strlcpy(top_tab[i].name, proc_best_name(p), sizeof(top_tab[i].name));	/* every time, launchd's children start as xpcproxy */
+ 	top_tab[i].delta = ns >= top_tab[i].last ? ns - top_tab[i].last : 0;	/* pid reused */
+ 	top_tab[i].last = ns;
+ 	top_tab[i].gen = top_gen;
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index bd919bc..db532d2 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -27,6 +27,7 @@
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
++#include <pexpert/pexpert.h>
+ #include <sys/codesign.h>
+ #include <sys/kauth.h>
+ #include <sys/mount.h>
+@@ -392,10 +393,51 @@ static struct {
+ } sweet_priv_logged[SWEET_PRIV_LOG_MAX];
+ static int sweet_priv_logged_count;
+ 
++/*
++ * Network privileges of daemons that don't run as root. mDNSResponder,
++ * nsurlsessiond and WebKit's network process open connections on behalf of
++ * other programs, without this there is no DNS and no web page. Granted only
++ * to a program whose own signature carries Apple's entitlement for it, and
++ * only with the USB network for iOS (boot-arg sagit_usb=3).
++ */
++static const struct {
++	int priv;
++	const char *entitlement;
++} sagit_net_privs[] = {
++	{ PRIV_NET_PRIVILEGED_SOCKET_DELEGATE, "com.apple.private.network.socket-delegate" },
++	{ PRIV_NET_INTERFACE_CONTROL, "com.apple.private.network.interface-control" },
++	{ PRIV_NET_PRIVILEGED_NETWORK_STATISTICS, "com.apple.private.network.statistics" },
++	{ PRIV_NET_PRIVILEGED_NECP_POLICIES, "com.apple.private.necp.policies" },
++	{ PRIV_NET_PRIVILEGED_NECP_MATCH, "com.apple.private.necp.match" },
++	{ PRIV_NETINET_RESERVEDPORT, "com.apple.private.network.reserved-port" },
++};
++
++static bool
++sagit_net_priv(int priv)
++{
++	static int mode = -1;
++
++	if (mode < 0) {
++		int v = 0;
++		mode = PE_parse_boot_argn("sagit_usb", &v, sizeof(v)) ? v : 0;
++	}
++	if (mode != 3) {
++		return false;
++	}
++	for (size_t i = 0; i < sizeof(sagit_net_privs) / sizeof(sagit_net_privs[0]); i++) {
++		if (sagit_net_privs[i].priv == priv) {
++			return proc_pid(current_proc()) != 0 &&
++			       sweet_amfi_query_boolean_with_proc(current_proc(),
++			           sagit_net_privs[i].entitlement) == KERN_SUCCESS;
++		}
++	}
++	return false;
++}
++
+ static int
+ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ {
+-	if (priv == PRIV_WORK_INTERVAL) {
++	if (priv == PRIV_WORK_INTERVAL || sagit_net_priv(priv)) {
+ 		return 0;
+ 	}
+ 	char name[20];
