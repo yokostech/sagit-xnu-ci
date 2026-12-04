@@ -4,6 +4,8 @@ Patches and build scripts that compile Apple's open-source XNU kernel (`xnu-8796
 
 **This repository builds with Xcode 16.0.** The reference builds of this port use Xcode 15.0, which GitHub's runners no longer have. Everything built here is labelled `XCODE16`: the file names, the report and the kernel's version line. An Xcode 16 kernel counts as untested until it has booted on the phone.
 
+**This branch (`fenced`) is a separate kernel that can write.** With the boot argument `ufsrw=1` it may write to the phone's storage, but only inside the `userdata` partition (patch `0300`). Without it, it only reads, like the kernel of branch `features`, which can't write at all. Kernels from this branch have `FENCED` in their version line. Use it only if you know that `userdata` may be overwritten.
+
 ## What is here
 
 | Path | Contents |
@@ -20,7 +22,7 @@ No iOS files, no IPSW, no Xcode, no Kernel Debug Kit, no phone firmware and no b
 
 **No KDK.** XNU links KDK libraries only for a few Apple machine types, not for this one. `KDKROOT` is an empty folder, the KDK download is cut out of the build script, its download hosts are blocked, and the run fails if a KDK shows up anyway.
 
-**UFS write block.** Patch `0196` makes the kernel refuse every command that could write to the phone's storage. The build stops if that patch or the file it changes is different, or if the finished kernel lacks it.
+**UFS write block and fence.** Patch `0196` makes the kernel refuse every command that could write to the phone's storage. It is unchanged. On this branch, patch `0300` comes after it and replaces the block with a fence: LUN 0, `userdata` from the partition table, checked against fixed values, and nothing else. Query, task management, unmap and format requests don't exist in the driver and are refused by the check before the doorbell.
 
 **RAM layer (patch `0198`, off by default).** With `ufsram=MiB` the kernel keeps writes to its root disk in RAM, so a read-write system can run without a single write to the phone. They are gone after a reset. The write block stays as it is.
 

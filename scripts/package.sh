@@ -5,7 +5,7 @@ die() { echo "STOP: $*" >&2; exit 1; }
 python3 "$SAGIT_REPO/scripts/audit.py" after "$SAGIT_WORK/xnu" "$SAGIT_OUT"
 kernel=$SAGIT_WORK/fakeroot/System/Library/Kernels/kernel.development.sweet
 [[ -s $kernel ]] || die "no kernel was built"
-for s in "WRITE BLOCK refused op" "ufsrw ignored, this kernel is built with the write block" "SAGIT UFS PROBE" \
+for s in "FENCE refused op" "FENCE open, writes only to LUN 0 blocks" "OUTSIDE USERDATA" "SAGIT UFS PROBE" \
 	"$KERNEL_BUILDER:$KERNEL_BUILD_OBJROOT"; do
 	LC_ALL=C grep -aqF "$s" "$kernel" || die "the kernel lacks the text: $s"
 done
@@ -15,7 +15,8 @@ cp "$kernel" "$r/kernel.development.sweet.XCODE16"
 cp "$SAGIT_OUT/source-tree.json" "$r/"
 gzip -9c "$SAGIT_OUT/kernel-build.log" >"$r/kernel-build-XCODE16.log.gz"
 cat >"$r/REPORT-XCODE16.txt" <<REPORT
-XCODE 16 BUILD. Not the Xcode 15.0 reference build. Never booted on the phone when this was written.
+XCODE 16 BUILD, FENCED KERNEL: with boot-arg ufsrw=1 it writes inside userdata. The read-only kernel is branch features.
+Not the Xcode 15.0 reference build. Never booted on the phone when this was written.
 Toolchain:
 $(xcodebuild -version)
 $(xcrun clang --version | sed -n 1p)

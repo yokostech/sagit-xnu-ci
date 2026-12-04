@@ -1,0 +1,392 @@
+SAGIT FENCED KERNEL: with boot-arg ufsrw=1, writes to LUN 0 inside the userdata partition only. Without it as read-only as before. Not for the read-only kernel (branch features).
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index d1d7404..7c4b6c9 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -14,17 +14,19 @@
+  * a 1 MiB bounce buffer); the host is not cache coherent, so caches are
+  * cleaned/invalidated around each command.
+  *
+- * SAGIT: writes are blocked at compile time (SAGIT_UFS_WRITE_BLOCK). Boot-arg
+- * ufsrw=1 is ignored, and sagit_ufs_gate() re-reads every finished request
+- * right before the only doorbell write and refuses anything but TEST UNIT
+- * READY and READ(10). The driver has no code for query, task management or
+- * UIC requests.
++ * SAGIT, FENCED KERNEL (not the read-only one with patch 0196's write block):
++ * without boot-arg ufsrw=1 nothing but TEST UNIT READY and READ(10) reaches
++ * the device, as in the read-only kernel. With ufsrw=1 and a partition table
++ * that matches, WRITE(10) is also allowed, inside userdata only, and a plain
++ * SYNCHRONIZE CACHE(10). sagit_ufs_gate() re-reads every finished request
++ * right before the only doorbell write. The driver has no code for query,
++ * task management or UIC requests, and none for unmap or format.
+  *
+  * SAGIT: boot-arg ufsram=MiB adds a copy-on-write layer in RAM above the
+  * driver. Writes to ufsroot0 change only that memory, and reads see them.
+- * They are gone after a reset. Nothing more can reach the device: the write
+- * block is unchanged, su.writable stays false and ufs_write_blocks() is not
+- * used.
++ * They are gone after a reset. Nothing more can reach the device: the fence
++ * is not opened, su.writable stays false and ufs_write_blocks() is not used.
++ * The layer is off when ufsrw=1 is given.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -80,13 +82,27 @@ extern void sweet_usb_probe(void);
+ #define HCS_UTRLRDY     (1u << 1)
+ #define CAP_64AS        (1u << 24)              /* 64-bit DMA addressing */
+ 
+-#define SAGIT_UFS_WRITE_BLOCK 1
++#define SAGIT_UFS_WRITE_BLOCK 0
++/*
++ * The fence. Its range is the GPT's userdata partition, accepted only if it
++ * starts at FENCE_FIRST and has FENCE_MIB whole MiB (read on the phone). The
++ * gate also has these two compiled in, so a corrupted variable cannot move the
++ * range to another partition.
++ */
++#define SAGIT_UFS_FENCE         1
++#define FENCE_FIRST             0x29c000ull
++#define FENCE_MIB               43552ull
++#define FENCE_CEILING           (FENCE_FIRST + (FENCE_MIB << 8) + 254)  /* the last block that still fits FENCE_MIB */
++#if SAGIT_UFS_WRITE_BLOCK == SAGIT_UFS_FENCE
++#error choose exactly one of the write block and the fence
++#endif
+ 
+ #define UFS_BLOCK       4096u
+ #define BOUNCE_SIZE     (1u << 20)
+ #define PRDT_CHUNK      (256u << 10)            /* PRDT byte count field: 18 bits */
+ #define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
+ #define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
++#define CMD_TIMEOUT_WR_NS (30ull * NSEC_PER_SEC)        /* write and flush: the device may be cleaning up */
+ #define CMD_SPIN_NS     (50ull * NSEC_PER_USEC)
+ #define CMD_SLEEP_NS    (200ull * NSEC_PER_USEC)
+ 
+@@ -162,33 +178,97 @@ dma_clean(uint32_t off, uint32_t len)
+ 	clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
+ }
+ 
++static bool fence_open;                 /* set once by sagit_fence_arm() */
++static bool fence_dead;                 /* something failed after that: nothing more is sent until reboot */
++static uint64_t fence_last;             /* last block of userdata, set once by sagit_fence_arm() */
++
+ /*
+- * SAGIT write block: judge the request the controller is about to fetch, not
+- * the caller's intent. Only a COMMAND UPIU, with no data or data-in, for an
+- * allowed opcode may reach the doorbell.
++ * Judge the request the controller is about to fetch, not the caller's
++ * intent. This is the only way to the doorbell. Allowed: TEST UNIT READY,
++ * READ(10), and while the fence is open WRITE(10) inside it and a plain
++ * SYNCHRONIZE CACHE(10). Everything else is refused and logged.
+  */
+ static bool
+ sagit_ufs_gate(void)
+ {
+-#if SAGIT_UFS_WRITE_BLOCK
+ 	const volatile struct utrd *utrd = (const volatile struct utrd *)(su.dma + DMA_UTRL);
+ 	const volatile struct ucd *ucd = (const volatile struct ucd *)(su.dma + DMA_UCD);
+-	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
+-	uint32_t dw0 = utrd->dw0, dir = (dw0 >> 25) & 3;
+-	uint8_t type = ucd->cmd[0], flags = ucd->cmd[1], op = ucd->cmd[16];
+-
+-	if ((op != 0x00 && op != 0x28) || type != 0x01 ||
+-	    (flags != 0x00 && flags != 0x40) || (dir != 0 && dir != 2) ||
+-	    (dw0 >> 28) != 1 || utrd->ucdba != (uint32_t)ucd_pa ||
+-	    utrd->ucdbau != (uint32_t)(ucd_pa >> 32)) {
+-		printf("SWEET UFS: WRITE BLOCK refused op 0x%02x type 0x%02x flags 0x%02x dir %u, not sent\n",
+-		    op, type, flags, dir);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD, bounce_pa = su.dma_pa + DMA_BOUNCE;
++	uint8_t c[32];
++	const char *why = NULL;
++
++	for (unsigned i = 0; i < sizeof(c); i++) {
++		c[i] = ucd->cmd[i];
++	}
++	const uint8_t *cdb = c + 16;
++	uint8_t op = cdb[0];
++	uint32_t dir = (utrd->dw0 >> 25) & 3, nprd = utrd->prdt & 0xffff;
++	uint32_t len = (uint32_t)c[12] << 24 | (uint32_t)c[13] << 16 | (uint32_t)c[14] << 8 | c[15];
++	uint64_t lba = (uint32_t)cdb[2] << 24 | (uint32_t)cdb[3] << 16 | (uint32_t)cdb[4] << 8 | cdb[5];
++	uint32_t count = (uint32_t)cdb[7] << 8 | cdb[8];
++	bool plain = c[4] == 0 && c[5] == 0 && c[6] == 0 && c[7] == 0 && c[8] == 0 && c[9] == 0 && c[10] == 0 && c[11] == 0;
++
++	if (fence_dead) {
++		why = "closed after an error";
++	} else if (c[0] != 0x01 || (utrd->dw0 >> 28) != 1 || !plain || c[2] != 0 ||
++	    utrd->ucdba != (uint32_t)ucd_pa || utrd->ucdbau != (uint32_t)(ucd_pa >> 32)) {
++		why = "not a plain SCSI command for LUN 0";
++	} else if (op == 0x00) {
++		why = (c[1] == 0x00 && dir == 0 && len == 0) ? NULL : "bad direction";
++	} else if (op == 0x28) {
++		why = (c[1] == 0x40 && dir == 2) ? NULL : "bad direction";
++	} else if (op != 0x2a && op != 0x35) {
++		why = "opcode";
++	} else if (!fence_open) {
++		why = "fence not open";
++	} else if (op == 0x35) {
++		for (unsigned i = 1; i < 16; i++) {
++			why = cdb[i] ? "bad flush" : why;
++		}
++		why = (c[1] == 0x00 && dir == 0 && len == 0) ? why : "bad flush";
++	} else if (c[1] != 0x20 || dir != 1 || cdb[1] || cdb[6] || cdb[9]) {
++		why = "bad write flags";
++	} else if (count == 0 || count > BOUNCE_SIZE / UFS_BLOCK || len != count * UFS_BLOCK) {
++		why = "bad write length";
++	} else if (lba < FENCE_FIRST || lba + count - 1 > fence_last || lba + count - 1 > FENCE_CEILING) {
++		why = "OUTSIDE USERDATA";
++	} else {
++		/* The data must be exactly our bounce buffer. */
++		uint32_t done = 0;
++		for (uint32_t i = 0; i < nprd && i < PRDT_MAX && done < len; i++) {
++			uint64_t pa = (uint64_t)ucd->prdt[i].addr_hi << 32 | ucd->prdt[i].addr_lo;
++			uint32_t chunk = MIN(PRDT_CHUNK, len - done);
++			if (pa != bounce_pa + done || ucd->prdt[i].dbc != chunk - 1) {
++				break;
++			}
++			done += chunk;
++		}
++		why = (done == len && nprd == (len + PRDT_CHUNK - 1) / PRDT_CHUNK &&
++		    (utrd->prdt >> 16) == 1024u / 4) ? NULL : "bad data pointers";
++	}
++	if (why) {
++		printf("SWEET UFS: FENCE refused op 0x%02x type 0x%02x lun %u lba 0x%llx count %u: %s, not sent\n",
++		    op, c[0], c[2], lba, count, why);
+ 		return false;
+ 	}
+-#endif
+ 	return true;
+ }
+ 
++/*
++ * Close the fence for good. After a timeout (reads too) the controller may
++ * still use our buffers, and a late write would send whatever is in them by
++ * then. After a failed write or flush the device may have lost data it had
++ * accepted. Either way the journal on the device is consistent: stop here.
++ */
++static void
++sagit_fence_fail(uint8_t op, bool timeout)
++{
++	if (fence_open && (timeout || op == 0x2a || op == 0x35)) {
++		fence_dead = true;
++		printf("SWEET UFS: FENCE closed for good, op 0x%02x %s\n", op, timeout ? "timed out" : "failed");
++	}
++}
++
+ /*
+  * One SCSI command in slot 0, data (if any) to/from the bounce buffer
+  * (to the device when write is set). Returns 0 or an errno.
+@@ -257,7 +337,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	}
+ 	ufs_wr(REG_UTRLDBR, 1);
+ 	uint64_t deadline;
+-	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
++	nanoseconds_to_absolutetime(cdb[0] == 0x2a || cdb[0] == 0x35 ? CMD_TIMEOUT_WR_NS : CMD_TIMEOUT_NS, &deadline);
+ 	deadline += mach_absolute_time();
+ 	bool sleepable = su.wait && su.ready && ml_get_interrupts_enabled() &&
+ 	    !ml_at_interrupt_context() && get_preemption_level() == 0;
+@@ -272,6 +352,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		if (now > deadline) {
+ 			ufs_wr(REG_UTRLCLR, ~1u);
+ 			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
++			sagit_fence_fail(cdb[0], true);
+ 			return ETIMEDOUT;
+ 		}
+ 		if (sleepable && now >= spin_until) {
+@@ -302,6 +383,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
+ 		printf("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
+ 		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		sagit_fence_fail(cdb[0], false);
+ 		return EIO;
+ 	}
+ 	return 0;
+@@ -468,6 +550,102 @@ sagit_ufs_check_gpt(void)
+ 	return crc32(0, b, nent * esz) == ecrc ? 0 : EBADMSG;
+ }
+ 
++/*
++ * The volume has to be the one prepared for writing: HFS+ with a journal. The
++ * phone is often switched off hard and nothing checks the volume before it is
++ * mounted, so a root without a journal is never written.
++ */
++static int
++sagit_fence_check_volume(void)
++{
++	const uint8_t *h = (const uint8_t *)(su.dma + DMA_BOUNCE) + 1024;
++
++	int error = ufs_read_blocks(su.first_block, 1);
++	if (error) {
++		return error;
++	}
++	uint32_t attr = (uint32_t)h[4] << 24 | (uint32_t)h[5] << 16 | (uint32_t)h[6] << 8 | h[7];
++	uint32_t jib = (uint32_t)h[12] << 24 | (uint32_t)h[13] << 16 | (uint32_t)h[14] << 8 | h[15];
++	uint32_t bsize = (uint32_t)h[40] << 24 | (uint32_t)h[41] << 16 | (uint32_t)h[42] << 8 | h[43];
++	uint32_t total = (uint32_t)h[44] << 24 | (uint32_t)h[45] << 16 | (uint32_t)h[46] << 8 | h[47];
++	if (h[0] != 'H' || (h[1] != 'X' && h[1] != '+') || bsize != UFS_BLOCK || total > su.nblocks) {
++		printf("SWEET UFS: FENCE stays closed, no HFS+ volume on userdata\n");
++		return EBADMSG;
++	}
++	if (!(attr & 0x2000u) || jib == 0) {
++		printf("SWEET UFS: FENCE stays closed, the volume has no journal. Prepare the root for writing first\n");
++		return EBADMSG;
++	}
++	return 0;
++}
++
++/*
++ * Open the fence if the GPT agrees with the compiled-in values in every way.
++ * Called once, with the lock held, only for ufsrw=1 and after
++ * ufs_find_partition("userdata").
++ */
++static int
++sagit_fence_arm(void)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	uint64_t my_lba, first_usable, last_usable, end = su.first_block + su.nblocks;
++	uint32_t nent, found = 0;
++
++	int error = ufs_read_blocks(1, 1);
++	if (error) {
++		return error;
++	}
++	memcpy(&my_lba, b + 24, 8);
++	memcpy(&first_usable, b + 40, 8);
++	memcpy(&last_usable, b + 48, 8);
++	memcpy(&nent, b + 80, 4);
++	error = sagit_ufs_check_gpt();          /* leaves the checked entries in the buffer */
++	if (error) {
++		return error;
++	}
++	if (su.lun != 0 || my_lba != 1 || su.first_block != FENCE_FIRST || su.nblocks >> 8 != FENCE_MIB ||
++	    first_usable > FENCE_FIRST || last_usable < end - 1) {
++		printf("SWEET UFS: FENCE stays closed, GPT says 0x%llx + 0x%llx blocks\n", su.first_block, su.nblocks);
++		return EBADMSG;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		static const char name[] = "userdata";
++		const uint8_t *e = b + i * 128;
++		uint64_t first, last;
++		bool used = false, same = true;
++
++		for (unsigned k = 0; k < 16; k++) {
++			used |= e[k] != 0;
++		}
++		for (unsigned k = 0; k < sizeof(name); k++) {
++			same &= e[56 + 2 * k] == (uint8_t)name[k] && e[57 + 2 * k] == 0;
++		}
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (same) {
++			found++;
++			if (!used || first != su.first_block || last != end - 1) {
++				return EBADMSG;
++			}
++		} else if (used && (last < first || (first < end && last >= FENCE_FIRST))) {
++			printf("SWEET UFS: FENCE stays closed, partition entry %u overlaps userdata\n", i);
++			return EBADMSG;
++		}
++	}
++	if (found != 1) {
++		printf("SWEET UFS: FENCE stays closed, %u partitions named userdata\n", found);
++		return EBADMSG;
++	}
++	error = sagit_fence_check_volume();
++	if (error) {
++		return error;
++	}
++	fence_last = end - 1;
++	fence_open = true;
++	printf("SWEET UFS: FENCE open, writes only to LUN 0 blocks 0x%llx to 0x%llx\n", FENCE_FIRST, fence_last);
++	return 0;
++}
++
+ /* ---- ufsram: copy-on-write layer in RAM (all under sweet_ufs_lock) ---- */
+ 
+ /* The RAM copy of a partition block, or NULL. *at: its hash entry, or the free one. */
+@@ -608,8 +786,8 @@ sagit_ram_init(void)
+ 	su.ram_mask = entries - 1;
+ 	su.ram_max = mib * 256;
+ 	su.ram = (uint8_t *)data;
+-	printf("SAGIT UFS RAM: writes go to %u MiB of RAM and are lost at reset. UFS write block %s\n",
+-	    mib, SAGIT_UFS_WRITE_BLOCK ? "ON" : "OFF");
++	printf("SAGIT UFS RAM: writes go to %u MiB of RAM and are lost at reset. UFS fence %s\n",
++	    mib, fence_open ? "OPEN" : "closed, the phone is only read");
+ }
+ 
+ #include "sagit_state.h"
+@@ -664,6 +842,9 @@ sweet_ufs_strategy(buf_t bp)
+ 	}
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
++	if (fence_dead) {
++		panic("SAGIT UFS: storage closed after an error, nothing more is written. Photograph this, then hold Power and Volume down");
++	}
+ 	if (!rd && su.ram) {
+ 		error = sagit_ram_write(off, (const uint8_t *)vaddr, count);
+ 		if (!error) {
+@@ -877,6 +1058,12 @@ sweet_ufs_init(bool probe_only)
+ 	if (!error && probe_only) {
+ 		error = sagit_ufs_check_gpt();
+ 	}
++	if (!error && !probe_only && rw == 1) {
++		int closed = sagit_fence_arm();
++		if (closed) {                   /* not read-only or in RAM instead: changes must not get lost unnoticed */
++			panic("SAGIT UFS: ufsrw=1, but the fence stays closed (%d). Nothing was written", closed);
++		}
++	}
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	if (error) {
+ 		return error;
+@@ -900,14 +1087,7 @@ sweet_ufs_init(bool probe_only)
+ 	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
+ 	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
+ 	/* Only now, with the partition bounds known, can writes be allowed. */
+-#if SAGIT_UFS_WRITE_BLOCK
+-	if (rw != 0) {
+-		printf("SWEET UFS: ufsrw ignored, this kernel is built with the write block\n");
+-	}
+-	su.writable = false;
+-#else
+-	su.writable = (rw != 0);
+-#endif
++	su.writable = fence_open;
+ 	sagit_ram_init();
+ 	sagit_state_init();
+ 	su.ready = true;
+@@ -937,7 +1117,7 @@ sweet_ufs_init(bool probe_only)
+  *   "SWEETLOG" | u32 version 1 | u32 ring size | u64 total bytes written
+  *   | u64 flush sequence
+  * ring offset of byte n = n % ring size. Read it from a recovery with
+- * tools/sweet-log-pull.sh. Disabled with boot-arg sweetlog=0.
++ * tools/sweet-log-pull.sh. SAGIT: only with boot-arg sweetlog=1.
+  */
+ #define SWEET_LOG_SIZE          (4u << 20)
+ #define SWEET_LOG_BLOCKS        (1 + SWEET_LOG_SIZE / UFS_BLOCK)
+@@ -1060,7 +1240,7 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ static void
+ sweet_log_start(void)
+ {
+-	uint32_t on = 1;
++	uint32_t on = 0;                        /* SAGIT: only with sweetlog=1 */
+ 	thread_t thread;
+ 
+ 	PE_parse_boot_argn("sweetlog", &on, sizeof(on));
+@@ -1084,6 +1264,11 @@ sagit_ufs_quiesce(void)
+ {
+ 	if (su.ready) {
+ 		lck_mtx_lock(&sweet_ufs_lock);          /* never unlocked */
++		if (fence_open && !fence_dead) {
++			int error = ufs_sync_cache();
++			printf("SWEET UFS: last flush %s\n", error ? "FAILED" : "done, storage closed");
++			fence_dead = true;
++		}
+ 	}
+ }
+ 
+@@ -1117,6 +1302,6 @@ sagit_ufs_probe(void)
+ 
+ 	printf("SAGIT UFS PROBE: %s (%d), write block %s\n",
+ 	    error ? "FAILED" : "KERNEL READ WORKS, GPT CRCs OK", error,
+-	    SAGIT_UFS_WRITE_BLOCK ? "ON" : "OFF");
++	    "ON (fence closed)");
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
