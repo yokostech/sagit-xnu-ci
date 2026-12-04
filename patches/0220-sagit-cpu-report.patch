@@ -1,0 +1,212 @@
+SAGIT: sagit_cpuinfo=1 reports how the bootloader left clock and supply of the Gold cores. Only reads, off by default.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 7966a3a..93a8c1b 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sagit_thermal.c			standard
+ bsd/dev/sagit_gpuinfo.c			standard
++bsd/dev/sagit_cpuinfo.c			standard
+ bsd/dev/sagit_battery.c			standard
+ bsd/dev/sagit_wled.c			standard
+ bsd/dev/sagit_info.c			standard
+diff --git a/bsd/dev/sagit_cpuinfo.c b/bsd/dev/sagit_cpuinfo.c
+new file mode 100644
+index 0000000..01aba4d
+--- /dev/null
++++ b/bsd/dev/sagit_cpuinfo.c
+@@ -0,0 +1,146 @@
++/*
++ * SAGIT (Xiaomi Mi 6, MSM8998): how did the bootloader leave the clock and the supply of the Gold cores? Boot-arg sagit_cpuinfo=1, otherwise off.
++ *
++ * Nothing is written: no clock, voltage, OSM, CPR, SAW or PMIC register. There is no write function in this file.
++ *   - PM8998 S13 (supply of the Gold cores, SID 1, 0x3800) and S10 (Silver, 0x2f00), through the PMIC arbiter's observer channel, which can only read.
++ *   - Calibration fuses. Rows and fields as in the phone's own kernel (cprh-kbss-regulator.c).
++ *   - Clock registers in GCC, and of the Gold cluster: clock source, PLL, SAW (voltage interface), OSM (speed control).
++ *   - CPRh (voltage control), but only if its clock is already running: an access without the clock can hang the bus.
++ * Each group is announced on the screen before it is read. If the phone stops there, that line says where.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <mach/thread_act.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++extern const char *sagit_usb_result;
++void sagit_cpuinfo_init(void);
++
++/* 4 KiB pages. Not const and not static: the VM test points them at plain memory. */
++enum { FUSE, GCC0, GCC48, LMH, RCG, PLL, SAW, OSM, CPR, CPRS, PAGES };
++uint32_t sagit_cpu_pa[PAGES] = {
++	0x00784000u, 0x00100000u, 0x00148000u, 0x179d1000u, 0x17811000u, 0x17816000u, 0x17812000u, 0x179c3000u, 0x179c4000u, 0x179c7000u
++};
++static int cpuinfo_chan;
++
++static void
++cpuinfo_wait(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&cpuinfo_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint32_t
++rd(int page, uint32_t off)
++{
++	static vm_offset_t map[PAGES];
++	vm_offset_t p = map[page] ? map[page] : (map[page] = ml_io_map(sagit_cpu_pa[page], 0x1000));
++	uint32_t v = p ? *(volatile uint32_t *)(p + off) : 0xdeadbeefu;
++	__asm__ volatile("dsb sy" ::: "memory");
++	return v;
++}
++
++static void
++next(const char *what)
++{
++	printf("SAGIT CPUINFO: reading %s\n", what);
++	cpuinfo_wait(300);              /* time for the line to be seen */
++}
++
++static void
++supply(const char *what, uint16_t ppid)
++{
++	static const uint8_t regs[9] = { 0x04, 0x05, 0x08, 0x40, 0x41, 0x42, 0x43, 0x45, 0x46 };
++	uint8_t v[9] = {0};
++	for (unsigned i = 0; i < 9; i++) {
++		if (!sweet_pmic_read(ppid, regs[i], &v[i])) {
++			printf("SAGIT CPUINFO: RESULT: supply %s could not be read\n", what);
++			return;
++		}
++	}
++	printf("SAGIT CPUINFO: RESULT: supply %s: set to %u mV (second value %u), %s | type %#x/%#x status %#x mode %#x enable %#x\n",
++	    what, v[3] | v[4] << 8, v[5] | v[6] << 8, (v[8] & 0x80) ? "ON" : "OFF", v[0], v[1], v[2], v[7], v[8]);
++}
++
++static int
++fuse_mv(int ref, uint64_t row, unsigned bit)
++{
++	uint32_t f = (uint32_t)(row >> bit) & 63u;      /* sign and 5 bits, 10 mV each */
++	return ref + ((f & 32u) ? -10 : 10) * (int)(f & 31u);
++}
++
++static void
++cpuinfo_thread(void *arg, wait_result_t result)
++{
++	static const uint8_t rows[8] = { 38, 39, 67, 68, 69, 70, 71, 100 };
++	uint64_t f[8];
++	(void)arg;
++	(void)result;
++	cpuinfo_wait(20000);
++
++	next("1 of 7, the supplies (PMIC)");
++	supply("Gold S13", 0x138);
++	supply("Silver S10", 0x12f);
++
++	next("2 of 7, the calibration fuses");
++	for (unsigned i = 0; i < 8; i++) {
++		uint64_t again;
++		f[i] = rd(FUSE, rows[i] * 8u) | (uint64_t)rd(FUSE, rows[i] * 8u + 4) << 32;
++		again = rd(FUSE, rows[i] * 8u) | (uint64_t)rd(FUSE, rows[i] * 8u + 4) << 32;
++		printf("SAGIT CPUINFO: fuse row %u: %08x %08x%s\n", rows[i], (uint32_t)(f[i] >> 32), (uint32_t)f[i], again == f[i] ? "" : " NOT STABLE");
++	}
++	printf("SAGIT CPUINFO: RESULT: Gold speed grade %u, calibration revision %u, fused voltages %d %d %d %d mV\n",
++	    (uint32_t)(f[0] >> 29) & 7u, (uint32_t)(f[1] >> 51) & 7u, fuse_mv(756, f[4], 48), fuse_mv(756, f[4], 42), fuse_mv(828, f[4], 36), fuse_mv(1056, f[4], 30));
++
++	next("3 of 7, the clock controller");
++	printf("SAGIT CPUINFO: GPLL0 %#x %#x %#x %#x | 300 MHz source %#x/%#x | CPR clock %#x/%#x branch %#x\n",
++	    rd(GCC0, 0), rd(GCC0, 4), rd(GCC0, 0x0c), rd(GCC0, 0x38), rd(GCC48, 0x05c), rd(GCC48, 0x060), rd(GCC48, 0x044), rd(GCC48, 0x048), rd(GCC48, 0x008));
++
++	next("4 of 7, the clock of the Gold cores");
++	uint32_t cfg = rd(RCG, 0x054), mode = rd(PLL, 0), src = (cfg >> 8) & 7u;
++	printf("SAGIT CPUINFO: Gold source %#x/%#x, PLL %#x %#x %#x %#x %#x | OSM clock %#x/%#x\n",
++	    rd(RCG, 0x050), cfg, mode, rd(PLL, 4), rd(PLL, 8), rd(PLL, 0x0c), rd(PLL, 0x2c), rd(LMH, 0x12c), rd(LMH, 0x130));
++	printf("SAGIT CPUINFO: RESULT: Gold takes its clock from input %u, %s\n", src, src == 3 || src == 5 ? "its own PLL" : "not its own PLL");
++
++	next("5 of 7, the voltage interface (SAW)");
++	printf("SAGIT CPUINFO: SAW version %#x control %#x limit %#x status %#x pmic %#x\n",
++	    rd(SAW, 0xfd0), rd(SAW, 0x904), rd(SAW, 0x908), rd(SAW, 0xc14), rd(SAW, 0xc18));
++
++	next("6 of 7, the speed control (OSM)");
++	uint32_t on = rd(OSM, 0x004);
++	printf("SAGIT CPUINFO: RESULT: the OSM of the Gold cores is %s (%#x)\n", (on & 1u) ? "ON" : "off", on);
++
++	uint32_t branch = rd(GCC48, 0x008);
++	if ((branch & 0x80000001u) == 1u) {
++		next("7 of 7, the voltage control (CPRh)");
++		printf("SAGIT CPUINFO: CPRh version %#x control %#x status %#x | %#x %#x\n", rd(CPR, 0), rd(CPR, 4), rd(CPR, 8), rd(CPRS, 0xaa0), rd(CPRS, 0xaa4));
++	} else {
++		printf("SAGIT CPUINFO: 7 of 7, CPRh has no clock (%#x), so it was not read\n", branch);
++	}
++	printf("SAGIT CPUINFO: again: %s\n", sagit_usb_result);
++	printf("SAGIT CPUINFO: DONE, nothing was written. Photograph all lines with SAGIT CPUINFO\n");
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++sagit_cpuinfo_init(void)
++{
++	uint32_t on = 0;
++	thread_t thread;
++
++	if (PE_parse_boot_argn("sagit_cpuinfo", &on, sizeof(on)) && on &&
++	    kernel_thread_start(cpuinfo_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 5f30887..4fcad2c 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -54,6 +54,7 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+ static uint32_t sagit_usb;
+ /* GCC, DWC3, QUSB2 PHY, wrapper. A table in data, so the VM test can point it at plain memory. */
++const char *sagit_usb_result = "SAGIT USB: not asked for (sagit_usb=0)";        /* printed again by sagit_cpuinfo.c */
+ uint32_t sagit_usb_pa[4] = { 0x00100000, 0x0a800000, 0x0c012000, 0x0a8f8800 };
+ static const struct usb_clk {
+ 	const char *name;
+@@ -128,7 +129,8 @@ sweet_usb_probe(void)
+ 	if (!clocks_on) {
+ 		printf("SWEET USB: controller unpowered or unclocked; DWC3 not read\n");
+ 		if (sagit_usb) {
+-			printf("SAGIT USB: RESULT: the bootloader left USB off. Nothing was switched on.\n");
++			sagit_usb_result = "SAGIT USB: RESULT: the bootloader left USB off. Nothing was switched on.";
++			printf("%s\n", sagit_usb_result);
+ 		}
+ 		return;
+ 	}
+@@ -147,7 +149,9 @@ sweet_usb_probe(void)
+ 	    usb_rd(dwc, 0xc140));
+ 	if (sagit_usb) {
+ 		uint32_t id = usb_rd(dwc, 0xc120);
+-		printf("SAGIT USB: RESULT: USB is powered and clocked, controller %s\n", (id >> 16) == 0x5533 ? "found" : "NOT RECOGNISED");
++		sagit_usb_result = (id >> 16) == 0x5533 ? "SAGIT USB: RESULT: USB is powered and clocked, controller found" :
++		    "SAGIT USB: RESULT: USB is powered and clocked, controller NOT RECOGNISED";
++		printf("%s\n", sagit_usb_result);
+ 		if ((id >> 16) != 0x5533) {
+ 			return;
+ 		}
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 4240934..1dcb5be 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -772,6 +772,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		sagit_thermal_init();
+ 		extern void sagit_gpuinfo_init(void);   // off without its boot-arg, only reads (bsd/dev/sagit_gpuinfo.c)
+ 		sagit_gpuinfo_init();
++		extern void sagit_cpuinfo_init(void);   // off without its boot-arg, only reads (bsd/dev/sagit_cpuinfo.c)
++		sagit_cpuinfo_init();
+ 		extern void sweet_keys_init(void), sweet_touch_init(void);
+ 		uint32_t sagit_input = 0;
+ 		if (PE_parse_boot_argn("sagit_input", &sagit_input, sizeof(sagit_input)) && sagit_input) {
