@@ -1,0 +1,52 @@
+sagit_top=SECONDS: CPU use per process and pictures per second, read from memory only
+
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 906e679..ed175fe 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -607,6 +607,33 @@ fastboot_thread(void *arg, wait_result_t result)
+ 	printf("SWEET FASTBOOT: still running after PS_HOLD\n");
+ }
+ 
++/*
++ * Boot-arg sagit_top=SECONDS: which processes used the CPU and how many
++ * pictures were shown, every SECONDS. Only reads counters in memory: no clock,
++ * regulator or other device register is touched (perf_thread does that, it is
++ * for the Pixel and stays off here).
++ */
++static void
++sagit_top_thread(void *arg, wait_result_t result)
++{
++	(void)result;
++	uint64_t swaps = sweet_fb_stat_swaps, presents = sweet_fb_stat_presents, pabs = sweet_fb_stat_present_abs, t = mach_absolute_time();
++	top_gen = 1;
++	perf_top(0);
++	for (;;) {
++		perf_wait((unsigned)(uintptr_t)arg);
++		uint64_t now = mach_absolute_time(), ms = MAX(perf_ns(now - t) / NSEC_PER_MSEC, 1);
++		uint64_t ds = sweet_fb_stat_swaps - swaps, dp = sweet_fb_stat_presents - presents, dabs = sweet_fb_stat_present_abs - pabs;
++		printf("SAGIT TOP: iOS drew %llu.%llu pictures/s, shown %llu.%llu/s, copy to the panel %llu us each\n",
++		    ds * 1000 / ms, ds * 10000 / ms % 10, dp * 1000 / ms, dp * 10000 / ms % 10, dp ? perf_ns(dabs) / 1000 / dp : 0);
++		perf_top(perf_ns(now - t));
++		swaps += ds;
++		presents += dp;
++		pabs += dabs;
++		t = now;
++	}
++}
++
+ void
+ sweet_perf_init(void)
+ {
+@@ -633,6 +660,11 @@ sweet_perf_init(void)
+ 
+ 	int enabled = 1;
+ 	thread_t thread;
++	int top = 0;
++	if (PE_parse_boot_argn("sagit_top", &top, sizeof(top)) && top > 0 &&
++	    kernel_thread_start(sagit_top_thread, (void *)(uintptr_t)top, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	(void)PE_parse_boot_argn("sweetperf", &enabled, sizeof(enabled));
+ 	if (!enabled) {
+ 		return;
