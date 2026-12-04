@@ -1,0 +1,386 @@
+SAGIT: one lock for every PMIC bus transaction, dropped reads are repeated, and the CPU speed code only believes clean voltage readings
+
+diff --git a/bsd/dev/sagit_cpuclk.c b/bsd/dev/sagit_cpuclk.c
+index 4b9a819..b1c6b38 100644
+--- a/bsd/dev/sagit_cpuclk.c
++++ b/bsd/dev/sagit_cpuclk.c
+@@ -30,7 +30,8 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern processor_t cpu_to_processor(int cpu);
+ extern processor_t thread_bind(processor_t processor);
+-bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);   /* sweet_keys.c, the only lock of the PMIC bus */
++extern uint32_t sweet_pmic_stat[3];     /* reads, repeated attempts, failed for good */
+ int sagit_temp_now(void);               /* sagit_thermal.c: hottest sensor, tenths of a degree, 0 = unknown */
+ void sagit_cpuclk_init(void);
+ 
+@@ -65,6 +66,7 @@ static uint32_t need_uv[30];
+ static vm_offset_t map[PAGES], fake;
+ static int now_at;                      /* index into speeds[] */
+ static int cpuclk_chan;
++static uint32_t supply_odd;             /* voltage readings that were not the expected one at first */
+ static volatile bool testing;
+ static volatile uint32_t jobs_done[4], jobs_bad;
+ static uint8_t reference[32];
+@@ -257,40 +259,98 @@ job_thread(void *arg, __unused wait_result_t wr)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/* Set voltage of S13 in mV, both bytes from one transaction. 0: not read, or switched off */
+ static uint32_t
+ supply_mv(void)
+ {
+-	uint8_t lo = 0, hi = 0, en = 0;
+-	if (!sweet_pmic_read(0x138, 0x40, &lo) || !sweet_pmic_read(0x138, 0x41, &hi) || !sweet_pmic_read(0x138, 0x46, &en) || !(en & 0x80u)) {
++	uint8_t v[2] = {0}, en = 0;
++	if (!sweet_pmic_read_n(0x138, 0x40, v, 2) || !sweet_pmic_read_n(0x138, 0x46, &en, 1) || !(en & 0x80u)) {
+ 		return 0;
+ 	}
+-	return (uint32_t)hi << 8 | lo;
++	return (uint32_t)v[1] << 8 | v[0];
++}
++
++/* A clean reading: two in a row that worked and agree. Otherwise 0 */
++static uint32_t
++supply_clean(void)
++{
++	uint32_t a = supply_mv(), b = supply_mv();
++	return a == b ? a : 0;
+ }
+ 
+ /*
+- * Is the supply still at mv? A reading that differs is taken again up to 20 times, 2 ms apart: three right ones in a row and it goes on, and the odd one is
+- * shown. Otherwise the voltage did change, or can't be read: false.
++ * Is the voltage that is set now enough for this speed, with 60 mV to spare? It is never changed here. The bootloader's 896 mV is above the ceiling
++ * of the speeds up to 1132.8 MHz (828 mV), as it already is at 300 MHz, and below the one of the speeds from 1190.4 MHz on.
+  */
+ static bool
+-supply_same(uint32_t mv)
++voltage_ok(int i, uint32_t mv, bool say)
+ {
+-	static uint32_t odd;
+-	uint8_t v[3] = {0};
+-	uint32_t now = supply_mv(), first = now, right = 0;
++	for (unsigned c = 0; c < 30; c++) {
++		if (corners[c].khz == speeds[i].khz) {
++			uint32_t need = need_uv[c] / 1000, top = MAX(corners[c].hi, 900u);
++			bool ok = mv >= need + 60 && mv <= top;
++			if (say) {
++				printf("SAGIT SPEED: %u MHz needs %u mV on this chip, set are %u mV, %s\n", speeds[i].mhz, need, mv, ok ? "ok" : "NOT used");
++			}
++			return ok;
++		}
++	}
++	return false;
++}
++
++/*
++ * Is the supply still at mv? NULL: yes. Otherwise what is wrong.
++ * A failed or torn reading is only a reason to read again. 3 clean right ones in a row: go on. The voltage counts as changed after 20 clean readings in a row
++ * with the same other value. Neither within half a second: it can't be read. While a clean reading says less than the present speed needs, the cores run at 600 MHz.
++ */
++static const char *
++supply_check(uint32_t mv)
++{
++	uint32_t now = supply_mv(), first = now, n = 0, good = 0, other = 0, bad = 0, right = 0, same = 0, value = 0;
++	int was = now_at;
++	uint64_t end, t0 = mach_absolute_time(), ns;
++	const char *why = NULL;
+ 	if (now == mv) {
+-		return true;
++		return NULL;
+ 	}
+-	for (int i = 0; i < 20 && right < 3; i++) {
+-		cpuclk_wait(2);
+-		now = supply_mv();
+-		right = now == mv ? right + 1 : 0;
++	supply_odd++;
++	clock_interval_to_deadline(500, NSEC_PER_MSEC, &end);
++	while (right < 3 && same < 20 && !why) {
++		if (n++ && mach_absolute_time() > end) {
++			why = "the supply voltage can't be read";
++			break;
++		}
++		cpuclk_wait(3);
++		now = supply_clean();
++		if (now == mv) {
++			good++;
++			right++;
++			same = 0;
++		} else if (now == 0) {
++			bad++;
++			right = same = 0;
++		} else {
++			other++;
++			right = 0;
++			same = now == value ? same + 1 : 1;
++			value = now;
++			if (now_at > 1 && !voltage_ok(now_at, now, false) && !set_speed(1)) {
++				why = "the speed could not be set";
++			}
++		}
+ 	}
+-	if (right < 3 || odd++ < 10) {
+-		bool r = sweet_pmic_read(0x138, 0x40, &v[0]) && sweet_pmic_read(0x138, 0x41, &v[1]) && sweet_pmic_read(0x138, 0x46, &v[2]);
+-		printf("SAGIT SPEED: supply read as %u mV instead of %u, then as %u. Registers %s %02x %02x %02x: %s\n", first, mv, now, r ? "now" : "NOT READ", v[0], v[1], v[2],
+-		    right < 3 ? "NOT the voltage it was" : "a wrong reading, going on");
++	if (!why && same >= 20) {
++		why = "the supply voltage changed";
++	}
++	if (!why && now_at != was && !set_speed(was)) {
++		why = "the speed could not be set";
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (why || supply_odd <= 10) {
++		printf("SAGIT SPEED: supply read as %u mV instead of %u. Then in %u ms: %u clean and right, %u clean but other (last %u mV), %u failed or torn: %s\n",
++		    first, mv, (uint32_t)(ns / 1000000), good, other, value, bad, why ? why : "still the same voltage, going on");
+ 	}
+-	return right >= 3;
++	return why;
+ }
+ 
+ /* The hottest sensor. No answer: again up to 20 times, 2 ms apart, then 0 */
+@@ -309,26 +369,6 @@ temp_now(void)
+ 	return t;
+ }
+ 
+-/*
+- * Is the voltage that is set now enough for this speed, with 60 mV to spare? It is never changed here. The bootloader's 896 mV is above the ceiling
+- * of the speeds up to 1132.8 MHz (828 mV), as it already is at 300 MHz, and below the one of the speeds from 1190.4 MHz on.
+- */
+-static bool
+-voltage_ok(int i, uint32_t mv, bool say)
+-{
+-	for (unsigned c = 0; c < 30; c++) {
+-		if (corners[c].khz == speeds[i].khz) {
+-			uint32_t need = need_uv[c] / 1000, top = MAX(corners[c].hi, 900u);
+-			bool ok = mv >= need + 60 && mv <= top;
+-			if (say) {
+-				printf("SAGIT SPEED: %u MHz needs %u mV on this chip, set are %u mV, %s\n", speeds[i].mhz, need, mv, ok ? "ok" : "NOT used");
+-			}
+-			return ok;
+-		}
+-	}
+-	return false;
+-}
+-
+ static uint32_t limit_c = 70;
+ 
+ /* One look at the temperature: the speed for it, at most `top`. -1: no temperature */
+@@ -384,8 +424,8 @@ stress(int top, uint32_t seconds, uint32_t mv)
+ 			why = "a WRONG RESULT";
+ 		} else if (want < 0) {
+ 			why = "no temperature";
+-		} else if (ms % 1000 == 0 && !supply_same(mv)) {
+-			why = "the supply voltage changed or can't be read";
++		} else if (ms % 1000 == 0 && (why = supply_check(mv)) != NULL) {
++			break;
+ 		} else if (want != now_at) {
+ 			lowered += want < now_at;
+ 			why = set_speed(want) ? NULL : "the speed could not be set";
+@@ -415,6 +455,8 @@ stress(int top, uint32_t seconds, uint32_t mv)
+ 	int be = sagit_battery_sample(&b);
+ 	printf("SAGIT SPEED: calculation test %u s at up to %u MHz: %u %u %u %u done, %u WRONG, hottest %d C, lowered %u times, battery %d %% %d mA: %s%s\n",
+ 	    seconds, speeds[top].mhz, done[0], done[1], done[2], done[3], jobs_bad, hottest / 10, lowered, be ? -1 : (int)b.percent, be ? 0 : b.ma, why ? "FAIL: " : "PASS", why ? why : "");
++	printf("SAGIT SPEED: PMIC bus so far: %u reads, %u attempts repeated, %u failed. Odd voltage readings: %u\n",
++	    sweet_pmic_stat[0], sweet_pmic_stat[1], sweet_pmic_stat[2], supply_odd);
+ 	if (why) {
+ 		printf("SAGIT SPEED: it failed after %u ms of %u s. Supply now %u mV, %d C\n", (uint32_t)(ns / 1000000), seconds, supply_mv(), sagit_temp_now() / 10);
+ 	}
+@@ -603,7 +645,7 @@ cpuclk_thread(void *arg, __unused wait_result_t wr)
+ 	for (uint32_t n = 1;; n++) {
+ 		cpuclk_wait(250);
+ 		want = throttle(now_at, top, (int)limit_c * 10, &calm, 250);
+-		why = want < 0 ? "no temperature" : n % 4 == 0 && !supply_same(mv) ? "the supply voltage changed" : NULL;
++		why = want < 0 ? "no temperature" : n % 4 == 0 ? supply_check(mv) : NULL;
+ 		if (!why && n % 40 == 0) {
+ 			(void)thread_bind(cpu_to_processor((int)(again++ & 3)));
+ 			thread_block(THREAD_CONTINUE_NULL);
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index cda7bf8..ec01be6 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -33,6 +33,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+ void sweet_keys_init(void);
+ bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);
+ bool sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val);
+ 
+ /* qcom,spmi@400f000: core, obsrvr, cnfg */
+@@ -61,7 +62,7 @@ enum { KEY_POWER = 0, KEY_VOLUP = 1, KEY_HOME = 3 };
+ 
+ static vm_offset_t keys_core, keys_obs, keys_cnfg, keys_volup, keys_voldn;
+ static uint16_t keys_pon_apid = KEYS_NO_APID;
+-static uint32_t keys_version, keys_last_status;
++static uint32_t keys_version;
+ static bool keys_started;
+ static int keys_sleep_chan;
+ 
+@@ -91,21 +92,33 @@ keys_find_apid(uint16_t ppid)
+ 	return found;
+ }
+ 
+-/* obs maps one APID's observer channel page. */
++/*
++ * One lock for every transaction on the PMIC bus, reads and writes of all drivers, held from the command to the result. Linux does the same
++ * (pmic_arb_read_cmd: bus->lock). Until 2026-12-04 the poll of Power and Volume down went without it: on the Mi 6 a read was then dropped (status 0x9).
++ */
++static LCK_GRP_DECLARE(sweet_pmic_grp, "sweet_pmic");
++static LCK_MTX_DECLARE(sweet_pmic_lock, &sweet_pmic_grp);
++uint32_t sweet_pmic_stat[3];            /* for sagit_cpuclk.c: reads, attempts that had to be repeated, reads that failed for good */
++
++/* One transaction, 1 to 4 bytes, with sweet_pmic_lock held. obs maps one APID's observer channel page. */
+ static bool
+-keys_obs_read(vm_offset_t obs, uint16_t addr, uint8_t *out)
++keys_obs_once(vm_offset_t obs, uint16_t addr, uint8_t *out, unsigned n, uint32_t *status)
+ {
+-	uint32_t cmd = (1u << 27) | ((uint32_t)(addr & 0xffu) << 4);
++	uint32_t cmd = (1u << 27) | ((uint32_t)(addr & 0xffu) << 4) | (n - 1u);
+ 	__asm__ volatile("dmb oshst" ::: "memory");
+-	*(volatile uint32_t *)obs = cmd;	/* EXT_READL, one byte */
++	*(volatile uint32_t *)obs = cmd;	/* EXT_READL, n bytes */
+ 	__asm__ volatile("dsb osh" ::: "memory");
++	delay(5);                               /* the transfer takes longer than that anyway. Never look at the status of the one before */
+ 	for (unsigned i = 0; i < 1000; ++i) {
+-		keys_last_status = keys_rd(obs, 0x08u);
+-		if (keys_last_status & 1u) {
+-			if (keys_last_status & 0x0eu) {
++		uint32_t st = *status = keys_rd(obs, 0x08u);
++		if (st & 1u) {
++			if (st & 0x0eu) {       /* 2 failure, 4 denied, 8 dropped */
+ 				return false;
+ 			}
+-			*out = (uint8_t)keys_rd(obs, 0x18u);
++			uint32_t v = keys_rd(obs, 0x18u);
++			for (unsigned k = 0; k < n; k++) {
++				out[k] = (uint8_t)(v >> (8 * k));
++			}
+ 			return true;
+ 		}
+ 		delay(1);
+@@ -113,28 +126,50 @@ keys_obs_read(vm_offset_t obs, uint16_t addr, uint8_t *out)
+ 	return false;
+ }
+ 
++/* The same with up to 5 attempts: reading again changes nothing. */
++static bool
++keys_obs_read(vm_offset_t obs, uint16_t addr, uint8_t *out, unsigned n, uint32_t *status)
++{
++	sweet_pmic_stat[0]++;
++	for (unsigned i = 0; i < 5; i++) {
++		if (keys_obs_once(obs, addr, out, n, status)) {
++			return true;
++		}
++		sweet_pmic_stat[1]++;
++		delay(50);
++	}
++	sweet_pmic_stat[2]++;
++	return false;
++}
++
+ static bool
+-keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
++keys_read(uint16_t apid, uint16_t addr, uint8_t *out, uint32_t *status)
+ {
+-	return apid != KEYS_NO_APID && keys_obs_read(keys_obs, addr, out);
++	*status = 0;
++	if (apid == KEYS_NO_APID) {
++		return false;
++	}
++	lck_mtx_lock(&sweet_pmic_lock);
++	bool ok = keys_obs_read(keys_obs, addr, out, 1, status);
++	lck_mtx_unlock(&sweet_pmic_lock);
++	return ok;
+ }
+ 
+ /*
+  * Read-only PMIC register access for other drivers (after sweet_keys_init),
+  * ppid = SID << 8 | peripheral. Observer pages are mapped once per
+  * peripheral (io map space is small); 32 peripherals at most.
++ * 1 to 4 registers in one transaction: they belong together.
+  */
+-static LCK_GRP_DECLARE(sweet_pmic_grp, "sweet_pmic");
+-static LCK_MTX_DECLARE(sweet_pmic_lock, &sweet_pmic_grp);
+-
+ bool
+-sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out)
++sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n)
+ {
+ 	static vm_offset_t obs[32];
+ 	static uint16_t obs_ppid[32];
+ 	static unsigned obs_n;
+ 	bool ok = false;
+-	if (keys_core == 0 || keys_cnfg == 0) {
++	uint32_t status = 0;
++	if (keys_core == 0 || keys_cnfg == 0 || n < 1 || n > 4) {
+ 		return false;
+ 	}
+ 	lck_mtx_lock(&sweet_pmic_lock);
+@@ -155,10 +190,12 @@ sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out)
+ 		}
+ 	}
+ 	if (i < obs_n && sagit_pmic_fake_pa) {
+-		*out = *(volatile uint8_t *)(obs[i] + addr);
++		for (unsigned k = 0; k < n; k++) {
++			out[k] = *(volatile uint8_t *)(obs[i] + addr + k);
++		}
+ 		ok = true;
+ 	} else if (i < obs_n) {
+-		ok = keys_obs_read(obs[i], addr, out);
++		ok = keys_obs_read(obs[i], addr, out, n, &status);
+ 	}
+ 	static uint16_t failed[8];
+ 	static unsigned failed_n;
+@@ -168,14 +205,20 @@ sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out)
+ 	if (!ok && f == failed_n && f < 8) {
+ 		failed[failed_n++] = ppid;
+ 		uint16_t apid = keys_find_apid(ppid);
+-		printf("SWEET PMIC: read ppid 0x%03x addr 0x%02x failed: apid %u owner %u map 0x%08x slot %u/%u status 0x%x\n",
++		printf("SWEET PMIC: read ppid 0x%03x addr 0x%02x failed 5 times: apid %u owner %u map 0x%08x slot %u/%u status 0x%x\n",
+ 		    ppid, addr, apid, apid == KEYS_NO_APID ? 0 : keys_rd(keys_cnfg, 0x700u + 4u * apid) & 7u,
+-		    apid == KEYS_NO_APID ? 0 : keys_rd(keys_core, 0x800u + 4u * apid), i, obs_n, keys_last_status);
++		    apid == KEYS_NO_APID ? 0 : keys_rd(keys_core, 0x800u + 4u * apid), i, obs_n, status);
+ 	}
+ 	lck_mtx_unlock(&sweet_pmic_lock);
+ 	return ok;
+ }
+ 
++bool
++sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out)
++{
++	return sweet_pmic_read_n(ppid, addr, out, 1);
++}
++
+ /*
+  * One-byte PMIC write (Linux pmic_arb v2 EXT_WRITEL on the APID's channel
+  * page: WDATA0 +0x10, CMD +0x00, STATUS +0x08). Only for peripherals owned
+@@ -353,7 +396,8 @@ keys_thread(void *arg, wait_result_t result)
+ 	(void)result;
+ 	for (;;) {
+ 		uint8_t pon = 0;
+-		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
++		uint32_t status;
++		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon, &status);
+ 		int now[3] = {
+ 			!!(pon & 1u),
+ 			sagit_keys ? 0 : !(keys_rd(keys_volup, 4) & 1u),
+@@ -364,7 +408,7 @@ keys_thread(void *arg, wait_result_t result)
+ 			now[1] = sweet_pmic_read(0x0c5, 0x10, &gpio6) ? !(gpio6 & 1u) : state[1];
+ 		}
+ 		if (!pok && keys_pon_apid != KEYS_NO_APID && (errors++ % 250u) == 0) {
+-			printf("SWEET KEYS: PON read error arb-status=%#x\n", keys_last_status);
++			printf("SWEET KEYS: PON read error arb-status=%#x\n", status);
+ 		}
+ 		for (int k = 0; k < 3; ++k) {
+ 			if ((k != 0 || pok) && now[k] != state[k]) {
+@@ -423,7 +467,8 @@ sweet_keys_init(void)
+ 		}
+ 	}
+ 	uint8_t pon = 0;
+-	bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
++	uint32_t status;
++	bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon, &status);
+ 	printf("SWEET KEYS: arb=%#x pon-apid=%u pon=%#x/%d (Home = volume down)\n",
+ 	    keys_version, keys_pon_apid, pon, pok);
+ 	if (!pok) {

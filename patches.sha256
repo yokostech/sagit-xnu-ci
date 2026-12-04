@@ -225,3 +225,4 @@ f6326bdbb4fecadd914761853c75bc8b44f470077207c23ced377be540595b9c  0220-sagit-cpu
 ddfaa138f2d23b24acf4a75c680d3730c7155fd07fd35d693e704bce25f808a4  0222-sagit-cpu-speed.patch
 260243e2a7d09bbda46f1b605dd424180efc8661c927eceb52631122a3fd4f50  0223-sagit-cpu-speed-busy-start.patch
 48b649435cb5bdde171bb6a0656dd10c0e844db0becff15608e4e7bde2e7b9fc  0224-sagit-cpu-speed-reasons.patch
+07e7a7d1e9b90ad8eb9d6bd139e35f8df3731ef848bb67d813d22c86756a2a05  0225-sagit-pmic-one-lock.patch
