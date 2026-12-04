@@ -28,7 +28,7 @@ No iOS files, no IPSW, no Xcode, no Kernel Debug Kit, no phone firmware and no b
 
 **RAM layer and display (patches `0201` and `0202`).** `0201` gives blocks of the `ufsram` layer back when HFS frees them, so deleted files no longer fill it. It touches RAM only, the write block of patch `0196` is unchanged. `0202` shows the iPhone 8 display (750x1334) scaled to the whole 32 bpp panel when the device tree describes an iPhone 8. `sweetfb_native=1` turns that off.
 
-**Power (patches `0217` and `0218`, off by default).** `sagit_power=N` switches off and restarts through PSCI, shows the battery when the charger started the phone, and shuts down at a low battery. It only reads the PMIC.
+**Power (patches `0217` to `0219`, off by default).** `sagit_power=N` switches off and restarts through PSCI, shows the battery when the charger started the phone, and shuts down at a low battery. It only reads the PMIC.
 
 ## Result
 
