@@ -1,0 +1,256 @@
+SAGIT: switch off and restart through PSCI, charger display, clean shutdown at low battery. Off without boot-arg sagit_power. PMIC only read.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index f82e535..7966a3a 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@ bsd/dev/sagit_gpuinfo.c			standard
+ bsd/dev/sagit_battery.c			standard
+ bsd/dev/sagit_wled.c			standard
+ bsd/dev/sagit_info.c			standard
++bsd/dev/sagit_power.c			standard
+ bsd/dev/sweet_perf.c			standard
+ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/sagit_power.c b/bsd/dev/sagit_power.c
+new file mode 100644
+index 0000000..f73c732
+--- /dev/null
++++ b/bsd/dev/sagit_power.c
+@@ -0,0 +1,201 @@
++/*
++ * SAGIT (Xiaomi Mi 6): switch off and restart without a PC, boot-arg sagit_power (sum of):
++ *   1  "switch off" ends in PSCI SYSTEM_OFF. A restart request also switches off, unless 2 is set.
++ *   2  a restart request does PSCI SYSTEM_RESET. Only for an image in the boot partition: otherwise Android starts.
++ *   4  started by plugging in a charger while off: wait here with a battery display, before anything is mounted.
++ *   8  clean shutdown at 3 % or less (or below 3.3 V) without a charger. Refuses to start iOS with that little.
++ *  16  test, no iOS needed: volume up asks for the switch-off, 60 s without a key do nothing.
++ * Off without the boot-arg. Only reads the PMIC (SID 0 power-on block 0x800, qpnp-power-on.c; PMI8998 via sagit_battery.c).
++ * Nothing is configured: the charger, the reset keys and what the PMIC does when the SoC drops its power-hold line stay as the bootloader left them.
++ * A panic still stays on the screen. The long press of Power (+ Volume down) is done by the PMIC itself and needs no software.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/reboot.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include <IOKit/IOPlatformExpert.h>
++#include "sagit_battery.h"
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern int (*PE_halt_restart)(unsigned int type);       /* IOPlatformExpert.cpp */
++bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++void sagit_ufs_quiesce(void);                           /* sweet_ufs.c */
++void sagit_power_init(void);
++
++#define PON             0x008           /* PM8998, SID 0, block 0x800 */
++#define PSCI_VERSION    0x84000000u
++#define PSCI_OFF        0x84000008u
++#define PSCI_RESET      0x84000009u
++#define PSCI_FEATURES   0x8400000au
++#define LOW_PERCENT     3u
++#define LOW_MV          3300
++
++static uint32_t power_bits;
++static int power_chan;
++
++static int32_t
++psci(uint32_t function, uint64_t arg)
++{
++	register uint64_t x0 __asm__("x0") = function;
++	register uint64_t x1 __asm__("x1") = arg;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
++
++static void
++power_wait(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&power_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* PE_halt_restart: the end of every shutdown, the file systems are unmounted by now. Panics are not handled here, they stay on the screen. */
++static int
++power_halt_restart(unsigned int type)
++{
++	bool reset = type == kPERestartCPU && (power_bits & 2u);
++
++	if (type != kPEHaltCPU && type != kPERestartCPU) {
++		return -1;
++	}
++	sagit_ufs_quiesce();            /* no request on its way, nothing is sent any more */
++	printf("SAGIT POWER: %s now\n", reset ? "restarting" : "switching off");
++	delay(300000);
++	int32_t r = psci(reset ? PSCI_RESET : PSCI_OFF, 0);
++	printf("SAGIT POWER: the firmware did not do it (%d). The storage is finished: hold Power and Volume down\n", r);
++	return -1;
++}
++
++static bool
++power_key(void)
++{
++	uint8_t v = 0;
++	return sweet_pmic_read(PON, 0x10, &v) && (v & 1u);
++}
++
++static bool
++battery_low(const struct sagit_battery *b)
++{
++	return !b->external && (b->percent <= LOW_PERCENT || b->mv < LOW_MV);
++}
++
++static void
++power_gate(void)
++{
++	uint8_t sub = 0, on = 0, warm = 0, off[3] = {0}, cfg[8] = {0}, hold[2] = {0};
++	struct sagit_battery b;
++
++	(void)sweet_pmic_read(PON, 0x05, &sub);
++	bool gen2 = sub == 4 || sub == 5, ok = sub != 0 && sweet_pmic_read(PON, gen2 ? 0xc0 : 0x08, &on);
++	(void)sweet_pmic_read(PON, gen2 ? 0xc2 : 0x0a, &warm);
++	for (unsigned i = 0; i < 3; i++) {
++		(void)sweet_pmic_read(PON, (uint8_t)((gen2 ? 0xc5 : 0x0c) + i), &off[i]);
++	}
++	for (unsigned i = 0; i < 8; i++) {
++		(void)sweet_pmic_read(PON, (uint8_t)(0x40 + i), &cfg[i]);
++	}
++	(void)sweet_pmic_read(PON, 0x5a, &hold[0]);
++	(void)sweet_pmic_read(PON, 0x5b, &hold[1]);
++	printf("SAGIT POWER: type %u on-reason 0x%02x warm 0x%02x off-reason %02x %02x %02x | long press %02x %02x %02x %02x / %02x %02x %02x %02x | hold %02x %02x (only read)\n",
++	    sub, on, warm, off[0], off[1], off[2], cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], hold[0], hold[1]);
++
++	/* bit 3 DC, bit 4 USB; not if a key (7) or a reset (0) started the phone */
++	if ((power_bits & 4u) && ok && (on & 0x18u) && !(on & 0x81u)) {
++		unsigned unplugged = 0, held = 0, last = 1000, t = 0;
++
++		printf("\nSAGIT CHARGING: the charger started the phone, iOS is not running and nothing is mounted\n"
++		    "SAGIT CHARGING: hold Power for 2 seconds to start iOS. Unplug the charger to switch off\n");
++		while (held < 8) {
++			if (t++ % 20 == 0) {            /* every 5 s */
++				int bad = sagit_battery_sample(&b);
++				unplugged = !bad && !b.external ? unplugged + 1 : 0;
++				if (!bad && b.percent != last) {
++					last = b.percent;
++					printf("SAGIT CHARGING: %u %%, %d mV, %d mA%s\n", b.percent, b.mv, b.ma, b.full ? ", full" : "");
++				}
++				if (unplugged >= 3) {
++					(void)power_halt_restart(kPEHaltCPU);
++					unplugged = 0;
++				}
++			}
++			held = power_key() ? held + 1 : 0;
++			power_wait(250);
++		}
++		printf("SAGIT CHARGING: starting iOS\n");
++	}
++	if (power_bits & 8u) {
++		unsigned low = 0;
++		while (low < 3 && sagit_battery_sample(&b) == 0 && battery_low(&b)) {
++			low++;
++			power_wait(1000);
++		}
++		if (low == 3) {
++			printf("\nSAGIT POWER: BATTERY EMPTY (%u %%, %d mV). iOS is not started. Plug in the charger. Switching off in 10 s\n", b.percent, b.mv);
++			power_wait(10000);
++			(void)power_halt_restart(kPEHaltCPU);
++		}
++	}
++}
++
++static void
++power_thread(void *arg, wait_result_t result)
++{
++	unsigned low = 0, t = 0;
++	(void)arg;
++	(void)result;
++	for (;;) {
++		if (power_bits & 16u) {         /* test: volume up, PM8998 GPIO 6, low while pressed */
++			uint8_t v = 1;
++			power_wait(250);
++			if (sweet_pmic_read(0x0c5, 0x10, &v) && !(v & 1u)) {
++				printf("SAGIT POWER TEST: shutting down\n");
++				(void)reboot_kernel(RB_HALT, NULL);
++			}
++			if (++t % 40 == 1) {
++				printf("SAGIT POWER TEST: hold Volume down (so that Android cannot start), then press Volume up once\n");
++			}
++			continue;
++		}
++		power_wait(10000);
++		struct sagit_battery b;
++		if (sagit_battery_sample(&b) != 0 || !battery_low(&b)) {
++			low = 0;
++		} else if (++low == 4) {
++			printf("SAGIT POWER: battery %u %%, %d mV and no charger: clean shutdown\n", b.percent, b.mv);
++			(void)reboot_kernel(RB_HALT, NULL);
++			low = 0;                        /* EBUSY: a shutdown is already running */
++		}
++	}
++}
++
++void
++sagit_power_init(void)
++{
++	thread_t thread;
++
++	if (!PE_parse_boot_argn("sagit_power", &power_bits, sizeof(power_bits)) || power_bits == 0) {
++		return;
++	}
++	if (power_bits & 1u) {
++		PE_halt_restart = power_halt_restart;
++	}
++	uint32_t v = (uint32_t)psci(PSCI_VERSION, 0);
++	printf("SAGIT POWER: PSCI %u.%u, switch-off %d, restart %d (0: there)\n", v >> 16, v & 0xffff,
++	    v >= 0x10000 ? psci(PSCI_FEATURES, PSCI_OFF) : 0, v >= 0x10000 ? psci(PSCI_FEATURES, PSCI_RESET) : 0);
++	power_gate();
++	if ((power_bits & 24u) && kernel_thread_start(power_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6710ff8..d1d7404 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1076,6 +1076,17 @@ sweet_log_start(void)
+ 	}
+ }
+ 
++/* Just before the phone switches off: wait for the running request and let no other one start. */
++void sagit_ufs_quiesce(void);
++
++void
++sagit_ufs_quiesce(void)
++{
++	if (su.ready) {
++		lck_mtx_lock(&sweet_ufs_lock);          /* never unlocked */
++	}
++}
++
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+ int sweet_ufs_rootdev(dev_t *dev);
+ 
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index af969a1..4240934 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -786,6 +786,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 			extern void sweet_usb_probe(void);
+ 			sweet_usb_probe();              // with any root: runs only once
+ 		}
++		extern void sagit_power_init(void);     // off without its boot-arg (bsd/dev/sagit_power.c)
++		sagit_power_init();
+ 	}
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
