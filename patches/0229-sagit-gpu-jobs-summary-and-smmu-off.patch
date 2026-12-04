@@ -1,0 +1,189 @@
+SAGIT: after the GPU jobs the SMMU entry goes away instead of the context bank (a bank that is off lets accesses through), and a repeated summary line. sagit_gpu=2 only.
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 3757f75..14f33b2 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -24,6 +24,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);
+ bool sagit_gfx_supply(bool on);                 /* sweet_keys.c */
+ bool sagit_gpu_jobs(void);                      /* sweet_gpu.c */
++extern char sagit_gpu_note[640];
+ int sagit_temp_now(void);                       /* sagit_thermal.c: tenths of a degree, 0 = unknown */
+ void sagit_gpu_init(void);
+ 
+@@ -247,7 +248,12 @@ gpu_thread(void *arg, wait_result_t result)
+ 		printf("SAGIT GPU: now reading the GPU's memory timing setting\n");
+ 		gpu_ms(1000);
+ 		vm_offset_t acc = ml_io_map(sagit_gpupwr_pa[6], 0x1000);
+-		printf("SAGIT GPU: memory timing setting %#x (only read). ALL DONE\n", acc ? rd(acc, 4) : 0xffffffffu);
++		uint32_t timing = acc ? rd(acc, 4) : 0xffffffffu;
++		printf("SAGIT GPU: memory timing setting %#x (only read). ALL DONE\n", timing);
++		for (int i = 0; i < 60; i++) {          /* the heartbeat lines push the others off the screen */
++			gpu_ms(15000);
++			printf("SAGIT GPU: SUMMARY: %s, timing %#x, %s\n", jobs ? "ALL JOBS PASSED" : "FAILED", timing, sagit_gpu_note);
++		}
+ 		goto out;
+ 	}
+ 	gpu_off();
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 5c4a381..6419875 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -93,6 +93,7 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include <libkern/crypto/sha2.h>
++#include <stdarg.h>
+ 
+ /* A compute kernel as tools/ir3asm describes it (sweet_gpu_shaders.h). */
+ struct sweet_kernel {
+@@ -233,6 +234,18 @@ static bool a540;       /* MSM8998, set by sagit_gpu_jobs() */
+ uint32_t sagit_gpujob_pa[4] = { 0x05000000u, 0x05040000u, 0xf7900000u, 0xf7a00000u };
+ uint32_t sagit_gpuscm_fake_pa;  /* VM only: a page where a simulator answers instead of TrustZone */
+ bool sagit_gpu_jobs(void);
++/* A short version of what happened, for sagit_gpu.c to print again and again: the screen moves on. */
++char sagit_gpu_note[640];
++
++static void __attribute__((format(printf, 1, 2)))
++note(const char *fmt, ...)
++{
++	va_list ap;
++	size_t n = strlen(sagit_gpu_note);
++	va_start(ap, fmt);
++	vsnprintf(sagit_gpu_note + n, sizeof(sagit_gpu_note) - n, fmt, ap);
++	va_end(ap);
++}
+ 
+ static int gpu_chan;
+ static vm_offset_t mmcc;        /* MMSS clock controller, for the gfx3d clock */
+@@ -483,6 +496,7 @@ cp_state(vm_offset_t gpu, const char *when)
+ } while (0)
+ 
+ static uint64_t *g_l1, g_l1_pa;  /* context bank 0 L1 table (64 x 1 GB) */
++static uint32_t g_slot = ~0u;    /* A540: the SMMU entry of stream 0 */
+ 
+ static bool
+ smmu_identity(vm_offset_t smmu)
+@@ -569,6 +583,7 @@ smmu_a540(vm_offset_t smmu)
+ 	uint32_t id0 = rd(smmu, 0x20), id1 = rd(smmu, 0x24), id2 = rd(smmu, 0x28);
+ 	uint32_t groups = id0 & 0xff, slot = ~0u, cr0 = rd(smmu, 0);
+ 	printf("SAGIT GPU: SMMU sCR0 %#x ID %#x %#x %#x bank 0 %#x %#x\n", cr0, id0, id1, id2, rd(smmu, cb), rd(smmu, cb + 0x58));
++	note("smmu %x %x %x %x", cr0, id0, id1, id2);
+ 	/* stage 1 and stream matching, 4 KB pages, 8 global pages, 4 KB granule */
+ 	if (id0 == 0xffffffffu || (id0 & (1u << 30 | 1u << 27)) != (1u << 30 | 1u << 27) || (id1 >> 31) || ((id1 >> 28) & 7) != 2 ||
+ 	    (id1 & 0xff) == 0 || !(id2 & (1u << 12)) || groups == 0 || groups > 128) {
+@@ -582,6 +597,7 @@ smmu_a540(vm_offset_t smmu)
+ 			continue;
+ 		}
+ 		printf("SAGIT GPU: SMMU entry %u as found: %#x -> %#x\n", i, smr, rd(smmu, 0xc00 + 4 * i));
++		note(" [%u]%x>%x", i, smr, rd(smmu, 0xc00 + 4 * i));
+ 		if (((smr & 0xffff) & ~mask) == 0) {            /* matches stream 0 */
+ 			if (mask != 0) {
+ 				printf("SAGIT GPU: that entry covers more than stream 0\n");
+@@ -597,6 +613,7 @@ smmu_a540(vm_offset_t smmu)
+ 		printf("SAGIT GPU: no free SMMU entry or no page\n");
+ 		return false;
+ 	}
++	g_slot = slot;
+ 	g_l1 = (uint64_t *)pt_va;
+ 	g_l1_pa = pt;
+ 	for (uint64_t gb = 4; gb < 6; gb++) {
+@@ -633,6 +650,7 @@ smmu_clean(vm_offset_t smmu, const char *when)
+ 		return true;
+ 	}
+ 	printf("SAGIT GPU: %s: the GPU asked for memory it may not use: %#x %#x address %#x%08x\n", when, gf, fsr, rd(smmu, 0x8064), rd(smmu, 0x8060));
++	note(" FAULT %x %x %x.%08x", gf, fsr, rd(smmu, 0x8064), rd(smmu, 0x8060));
+ 	wr(smmu, 0x8058, 0xffffffffu);
+ 	wr(smmu, 0x48, 0xffffffffu);
+ 	return false;
+@@ -801,16 +819,19 @@ zap_a540(const uint8_t *mdt, uint32_t mdt_len, uint64_t seg, uint32_t seg_len, u
+ 	gpu_sleep(2);
+ 	r = scm_call(2, 1, 2u | (2u << 6), GPU_PAS_ID, sagit_gpujob_pa[3], 0, &r1);
+ 	printf("SAGIT GPU: TrustZone, signature: %lld/%llu\n", r, r1);
++	note(" tz %lld/%llu", r, r1);
+ 	if (r != 0 || r1 != 0) {
+ 		return false;
+ 	}
+ 	r = scm_call(2, 2, 3, GPU_PAS_ID, sagit_gpujob_pa[2], size, &r1);
+ 	printf("SAGIT GPU: TrustZone, memory: %lld/%llu\n", r, r1);
++	note(" %lld/%llu", r, r1);
+ 	if (r != 0 || r1 != 0) {
+ 		return false;
+ 	}
+ 	r = scm_call(2, 5, 1, GPU_PAS_ID, 0, 0, &r1);
+ 	printf("SAGIT GPU: TrustZone, start: %lld/%llu\n", r, r1);
++	note(" %lld/%llu", r, r1);
+ 	return r == 0 && r1 == 0;
+ }
+ 
+@@ -989,6 +1010,7 @@ blit_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t sc
+ 		if (a540) {
+ 			printf("SAGIT GPU: job %u, %s: %s, %u of %u bytes wrong, %02x %02x %02x %02x\n", t + 1, name[t],
+ 			    !read ? "NOT READ" : *fv != 0x100 + t ? "NOT FINISHED" : "finished", bad, t == 0 ? 16384 : t == 1 ? 12288 : 6348, o[0], o[1], o[2], o[3]);
++			note(" job%u %s%u", t + 1, !read ? "unread " : *fv != 0x100 + t ? "unfinished " : "", bad);
+ 			if (!read || *fv != 0x100 + t || !smmu_clean(smmu, "this job")) {
+ 				cp_state(gpu, "after this job:");
+ 				return good;
+@@ -2175,6 +2197,7 @@ compute_test(vm_offset_t gpu, vm_offset_t smmu, vm_offset_t scratch_va, uint64_t
+ 		if (a540) {
+ 			printf("SAGIT GPU: job %u, shader program, %s: %s, %u of %u wrong, %08x %08x\n", t + 4, t == 0 ? "fill" : "blend pixels",
+ 			    !read ? "NOT READ" : *fv != 0x400 + t ? "NOT FINISHED" : "finished", bad, n, o[1], o[2]);
++			note(" job%u %s%u", t + 4, !read ? "unread " : *fv != 0x400 + t ? "unfinished " : "", bad);
+ 			if (!read || *fv != 0x400 + t || !smmu_clean(smmu, "this job")) {
+ 				cp_state(gpu, "after this job:");
+ 				return good;
+@@ -2410,6 +2433,19 @@ cp_test(vm_offset_t gpu, int level)
+ 	}
+ }
+ 
++/*
++ * From here on every access of the GPU is refused: without an entry, stream 0 is unknown, and unknown streams fault (sCR0.USFCFG).
++ * A context bank that is only switched off would let everything through untranslated. So the entry goes first, and the bank stays on.
++ */
++static void
++a540_smmu_off(vm_offset_t smmu)
++{
++	if (g_slot != ~0u) {
++		(void)sset(smmu, 0x800 + 4 * g_slot, 0);
++		(void)smmu_tlb_cb0(smmu);
++	}
++}
++
+ /* Stop the command processor and let the bus interface finish. Before the power goes, or the bus could hang. */
+ static bool
+ a540_stop(vm_offset_t gpu, vm_offset_t smmu)
+@@ -2417,7 +2453,7 @@ a540_stop(vm_offset_t gpu, vm_offset_t smmu)
+ 	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);               /* halt and reset of both engines, the A540's bits */
+ 	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0xf);
+ 	bool ok = poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0xf, 100);
+-	wr(smmu, 0x8000, 0);                            /* context bank 0 off: from here on every access is refused */
++	a540_smmu_off(smmu);
+ 	return ok;
+ }
+ 
+@@ -2463,7 +2499,7 @@ sagit_gpu_jobs(void)
+ 	printf("SAGIT GPU: step 1 of 5, now the GPU's memory access (SMMU)\n");
+ 	gpu_sleep(2);
+ 	if (!smmu_a540(smmu)) {
+-		wr(smmu, 0x8000, 0);
++		a540_smmu_off(smmu);
+ 		return false;
+ 	}
+ 	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);
+@@ -2487,6 +2523,7 @@ sagit_gpu_jobs(void)
+ 	volatile uint32_t *sv = (volatile uint32_t *)scratch_va;
+ 	fence_wait(scratch, sv, 0xc0ffee01);
+ 	bool clean = smmu_clean(smmu, "first command");
++	note(" cp %s %x", read ? "read" : "UNREAD", sv[0]);
+ 	printf("SAGIT GPU: the GPU %s its commands and wrote %08x: %s\n", read ? "read" : "did NOT read", sv[0], sv[0] == 0xc0ffee01 ? "THE GPU WORKS WITH ITS FIRMWARE" : "FAILED");
+ 	if (!read || !clean || sv[0] != 0xc0ffee01) {
+ 		cp_state(gpu, "after the first command:");
+@@ -2512,6 +2549,7 @@ sagit_gpu_jobs(void)
+ 	fence_wait(scratch, &sv[2], 0x5ec0de00);
+ 	uint32_t trust = gr(gpu, R_SECVID_TRUST_CNTL);
+ 	clean = smmu_clean(smmu, "normal mode");
++	note(" mode %x %u", sv[2], trust);
+ 	printf("SAGIT GPU: wrote %08x, protected mode %u: %s\n", sv[2], trust, sv[2] == 0x5ec0de00 && trust == 0 ? "ok" : "FAILED");
+ 	if (!read || !clean || sv[2] != 0x5ec0de00 || trust != 0) {
+ 		cp_state(gpu, "after the mode change:");

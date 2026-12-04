@@ -229,3 +229,4 @@ ddfaa138f2d23b24acf4a75c680d3730c7155fd07fd35d693e704bce25f808a4  0222-sagit-cpu
 37034eb4a004ac3fc868d7633baa646ec7a55ef298cb5b534a29e2632398a395  0226-sagit-cpu-speed-voltage-doubt.patch
 420e2046a587227db62888c15c77795d6eb2c6dfb2b5c0bd200dcffc2025d73a  0227-sagit-gpu-power.patch
 4b7f6a2aba4b3635a82a270bacba19dc87abfd22ed722d4e11dbc85c33347e4f  0228-sagit-gpu-first-jobs.patch
+eff43515a376d5d85200d30c2bf6bb7b2e86ea53d02cbbabcb7e7007f2c1552b  0229-sagit-gpu-jobs-summary-and-smmu-off.patch
