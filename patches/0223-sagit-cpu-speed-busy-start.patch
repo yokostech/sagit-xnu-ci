@@ -1,0 +1,41 @@
+SAGIT: sagit_cpuclk: the calculation test waits for a core that is busy, and a late failure also lowers the speed
+
+diff --git a/bsd/dev/sagit_cpuclk.c b/bsd/dev/sagit_cpuclk.c
+index 9f88a89..37e952b 100644
+--- a/bsd/dev/sagit_cpuclk.c
++++ b/bsd/dev/sagit_cpuclk.c
+@@ -245,13 +245,13 @@ job_thread(void *arg, __unused wait_result_t wr)
+ 	uint8_t out[32];
+ 	(void)thread_bind(cpu_to_processor(c));
+ 	thread_block(THREAD_CONTINUE_NULL);
+-	while (testing) {
++	do {                                    /* at least once, also on a core that was busy all the time */
+ 		job(job_mem[c], out);
+ 		if (memcmp(out, reference, 32) != 0) {
+ 			(void)__sync_fetch_and_add(&jobs_bad, 1u);
+ 		}
+ 		jobs_done[c]++;
+-	}
++	} while (testing);
+ 	jobs_done[c] |= 0x80000000u;            /* ended */
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+@@ -348,12 +348,16 @@ stress(int top, uint32_t seconds, uint32_t mv)
+ 	}
+ 	testing = false;
+ 	for (int c = 0; c < 4; c++) {
+-		for (int t = 0; t < 500 && !(jobs_done[c] & 0x80000000u); t++) {
++		for (int t = 0; t < 3000 && !(jobs_done[c] & 0x80000000u); t++) {
+ 			cpuclk_wait(10);
+ 		}
+ 		done[c] = jobs_done[c] & 0x7fffffffu;
++		ok = ok && (jobs_done[c] & 0x80000000u);
++	}
++	ok = ok && jobs_bad == 0 && done[0] && done[1] && done[2] && done[3];
++	if (!ok) {
++		(void)set_speed(0);             /* again: the last calculations ended only now */
+ 	}
+-	ok = ok && done[0] && done[1] && done[2] && done[3];
+ 	struct sagit_battery b = {0};
+ 	int be = sagit_battery_sample(&b);
+ 	printf("SAGIT SPEED: calculation test %u s at up to %u MHz: %u %u %u %u done, %u WRONG, hottest %d C, lowered %u times, battery %d mA: %s\n",

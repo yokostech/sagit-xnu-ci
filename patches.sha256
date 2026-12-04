@@ -223,3 +223,4 @@ c57705d004f83a998cb9fd4a0fb1cadc12a6dd70ab3a4756be8e4912bf5a90a5  0219-sagit-pow
 f6326bdbb4fecadd914761853c75bc8b44f470077207c23ced377be540595b9c  0220-sagit-cpu-report.patch
 5a4b3318cd231f6d786662d705ec21a3cbae4795e9e2d074f69bad6bf5b1aeef  0221-sagit-backlight-sync.patch
 ddfaa138f2d23b24acf4a75c680d3730c7155fd07fd35d693e704bce25f808a4  0222-sagit-cpu-speed.patch
+260243e2a7d09bbda46f1b605dd424180efc8661c927eceb52631122a3fd4f50  0223-sagit-cpu-speed-busy-start.patch
