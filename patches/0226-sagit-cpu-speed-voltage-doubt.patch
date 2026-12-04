@@ -1,0 +1,49 @@
+SAGIT: sagit_cpuclk: up to 2 s to settle a doubtful voltage reading, at 600 MHz after 0.1 s
+
+diff --git a/bsd/dev/sagit_cpuclk.c b/bsd/dev/sagit_cpuclk.c
+index b1c6b38..c500d77 100644
+--- a/bsd/dev/sagit_cpuclk.c
++++ b/bsd/dev/sagit_cpuclk.c
+@@ -301,23 +301,25 @@ voltage_ok(int i, uint32_t mv, bool say)
+ /*
+  * Is the supply still at mv? NULL: yes. Otherwise what is wrong.
+  * A failed or torn reading is only a reason to read again. 3 clean right ones in a row: go on. The voltage counts as changed after 20 clean readings in a row
+- * with the same other value. Neither within half a second: it can't be read. While a clean reading says less than the present speed needs, the cores run at 600 MHz.
++ * with the same other value (5 if the 2 s are over). Neither: it can't be read. While a clean reading says less than the present speed needs, and in any case after
++ * 0.1 s of doubt, the cores run at 600 MHz.
+  */
+ static const char *
+ supply_check(uint32_t mv)
+ {
+ 	uint32_t now = supply_mv(), first = now, n = 0, good = 0, other = 0, bad = 0, right = 0, same = 0, value = 0;
+ 	int was = now_at;
+-	uint64_t end, t0 = mach_absolute_time(), ns;
++	uint64_t end, slow, t0 = mach_absolute_time(), ns;
+ 	const char *why = NULL;
+ 	if (now == mv) {
+ 		return NULL;
+ 	}
+ 	supply_odd++;
+-	clock_interval_to_deadline(500, NSEC_PER_MSEC, &end);
++	clock_interval_to_deadline(2000, NSEC_PER_MSEC, &end);
++	clock_interval_to_deadline(100, NSEC_PER_MSEC, &slow);
+ 	while (right < 3 && same < 20 && !why) {
+ 		if (n++ && mach_absolute_time() > end) {
+-			why = "the supply voltage can't be read";
++			why = same >= 5 ? "the supply voltage changed" : "the supply voltage can't be read";
+ 			break;
+ 		}
+ 		cpuclk_wait(3);
+@@ -334,9 +336,9 @@ supply_check(uint32_t mv)
+ 			right = 0;
+ 			same = now == value ? same + 1 : 1;
+ 			value = now;
+-			if (now_at > 1 && !voltage_ok(now_at, now, false) && !set_speed(1)) {
+-				why = "the speed could not be set";
+-			}
++		}
++		if (now_at > 1 && ((same && !voltage_ok(now_at, value, false)) || mach_absolute_time() > slow) && !set_speed(1)) {
++			why = "the speed could not be set";
+ 		}
+ 	}
+ 	if (!why && same >= 20) {
