@@ -1,0 +1,17 @@
+SAGIT: recognise a start by the charger the way the bootloader does (PON1 with a charger present).
+
+diff --git a/bsd/dev/sagit_power.c b/bsd/dev/sagit_power.c
+index 84e7644..88db4cd 100644
+--- a/bsd/dev/sagit_power.c
++++ b/bsd/dev/sagit_power.c
+@@ -113,8 +113,8 @@ power_gate(void)
+ 	printf("SAGIT POWER: type %u on-reason 0x%02x warm 0x%02x off-reason %02x %02x %02x | long press %02x %02x %02x %02x / %02x %02x %02x %02x | hold %02x %02x (only read)\n",
+ 	    sub, on, warm, off[0], off[1], off[2], cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], hold[0], hold[1]);
+ 
+-	/* bit 3 DC, bit 4 USB; not if a key (7) or a reset (0) started the phone */
+-	if ((power_bits & 4u) && ok && (on & 0x18u) && !(on & 0x81u)) {
++	/* bit 3 DC, bit 4 USB, bit 5 (PON1) only with a charger, as the bootloader decides it; not if a key (7) or a reset (0) started the phone */
++	if ((power_bits & 4u) && ok && !(on & 0x81u) && ((on & 0x18u) || ((on & 0x20u) && sagit_battery_sample(&b) == 0 && b.external))) {
+ 		unsigned unplugged = 0, held = 0, last = 1000, t = 0;
+ 
+ 		printf("\nSAGIT CHARGING: the charger started the phone, iOS is not running and nothing is mounted\n"

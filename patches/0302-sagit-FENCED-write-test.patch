@@ -1,0 +1,78 @@
+SAGIT FENCED KERNEL: before anything is mounted, 1 MiB is written behind the volume, flushed, read back and compared.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 95f59aa..83330e6 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -92,6 +92,7 @@ extern void sweet_usb_probe(void);
+  */
+ #define SAGIT_UFS_FENCE         1
+ #define FENCE_FIRST             0x29c000ull
++#define FENCE_SCRATCH           0x500000ull     /* userdata block for the write test at every start: 20 GiB in, behind the 16 GiB volume */
+ #define FENCE_MIB               43552ull
+ #define FENCE_CEILING           (FENCE_FIRST + (FENCE_MIB << 8) + 254)  /* the last block that still fits FENCE_MIB */
+ #if SAGIT_UFS_WRITE_BLOCK == SAGIT_UFS_FENCE
+@@ -570,7 +571,7 @@ sagit_fence_check_volume(void)
+ 	uint32_t jib = (uint32_t)h[12] << 24 | (uint32_t)h[13] << 16 | (uint32_t)h[14] << 8 | h[15];
+ 	uint32_t bsize = (uint32_t)h[40] << 24 | (uint32_t)h[41] << 16 | (uint32_t)h[42] << 8 | h[43];
+ 	uint32_t total = (uint32_t)h[44] << 24 | (uint32_t)h[45] << 16 | (uint32_t)h[46] << 8 | h[47];
+-	if (h[0] != 'H' || (h[1] != 'X' && h[1] != '+') || bsize != UFS_BLOCK || total > su.nblocks) {
++	if (h[0] != 'H' || (h[1] != 'X' && h[1] != '+') || bsize != UFS_BLOCK || total > su.nblocks || total > FENCE_SCRATCH) {
+ 		printf("SWEET UFS: FENCE stays closed, no HFS+ volume on userdata\n");
+ 		return EBADMSG;
+ 	}
+@@ -649,6 +650,40 @@ sagit_fence_arm(void)
+ 	return 0;
+ }
+ 
++/*
++ * The first write of every start: 1 MiB behind the volume, flushed, read back
++ * and compared, before anything is mounted. Every 64-bit word has its own
++ * value, so data that ends up in the wrong place is noticed too.
++ */
++static int
++sagit_fence_selftest(uint64_t seed)
++{
++	uint64_t *b = (uint64_t *)(su.dma + DMA_BOUNCE), lba = su.first_block + FENCE_SCRATCH;
++	const uint32_t words = BOUNCE_SIZE / 8;
++
++	if (su.nblocks < FENCE_SCRATCH + BOUNCE_SIZE / UFS_BLOCK) {
++		return EINVAL;
++	}
++	for (uint32_t i = 0; i < words; i++) {
++		b[i] = (seed << 32 | i) * 0x9e3779b97f4a7c15ull;
++	}
++	int error = ufs_write_blocks(lba, BOUNCE_SIZE / UFS_BLOCK);
++	if (!error) {
++		error = ufs_sync_cache();
++	}
++	bzero(b, BOUNCE_SIZE);
++	if (!error) {
++		error = ufs_read_blocks(lba, BOUNCE_SIZE / UFS_BLOCK);
++	}
++	for (uint32_t i = 0; !error && i < words; i++) {
++		if (b[i] != (seed << 32 | i) * 0x9e3779b97f4a7c15ull) {
++			printf("SWEET UFS: WRITE TEST: word %u of %u is wrong\n", i, words);
++			error = EIO;
++		}
++	}
++	return error;
++}
++
+ /* ---- ufsram: copy-on-write layer in RAM (all under sweet_ufs_lock) ---- */
+ 
+ /* The RAM copy of a partition block, or NULL. *at: its hash entry, or the free one. */
+@@ -1107,6 +1142,13 @@ sweet_ufs_init(bool probe_only)
+ 			clock_set_calendar_microtime((clock_sec_t)(last + 60), 0);
+ 			printf("SAGIT CLOCK: set to %llu, one minute after the last change on the phone\n", last + 60);
+ 		}
++		lck_mtx_lock(&sweet_ufs_lock);
++		error = sagit_fence_selftest(last);
++		lck_mtx_unlock(&sweet_ufs_lock);
++		if (error) {
++			panic("SAGIT UFS: the write test failed (%d). Nothing is mounted, and iOS's files were not touched", error);
++		}
++		printf("SWEET UFS: WRITE TEST OK, 1 MiB written behind the volume, flushed, read back, the same\n");
+ 	}
+ 	sagit_ram_init();
+ 	sagit_state_init();
