@@ -1,0 +1,379 @@
+SAGIT: sagit_gpu=1: GPU supply at 772 mV, power domains and 19.2 MHz clocks of the Adreno 540, read its registers, off again
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index c867105..d40a395 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sagit_thermal.c			standard
+ bsd/dev/sagit_gpuinfo.c			standard
++bsd/dev/sagit_gpu.c			standard
+ bsd/dev/sagit_cpuinfo.c			standard
+ bsd/dev/sagit_cpuclk.c			standard
+ bsd/dev/sagit_battery.c			standard
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+new file mode 100644
+index 0000000..5c3b379
+--- /dev/null
++++ b/bsd/dev/sagit_gpu.c
+@@ -0,0 +1,238 @@
++/*
++ * SAGIT (Xiaomi Mi 6, MSM8998): power and clocks of the Adreno 540. Boot-arg sagit_gpu=1, otherwise off and nothing is touched.
++ *
++ *   sagit_gpu=1  on, read the GPU's own registers at 19.2 MHz, off again. No firmware, no memory access by the GPU.
++ *
++ * The supply is PM8005 S1. The only voltage this port can set there is 772 mV, see sagit_gfx_supply() in sweet_keys.c: the highest value the phone's own
++ * table allows for 342 MHz. The GPU's clock stays at the 19.2 MHz crystal here. CX and MX are left as they are and only read.
++ * Every step is checked and printed before it runs, so that the last line on the screen names the step that hung. Any failure switches everything off again.
++ * Registers: Linux gpucc-msm8998.c, gcc-msm8998.c, gdsc.c, msm8998.dtsi, the phone's own device tree.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <mach/thread_act.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);
++bool sagit_gfx_supply(bool on);                 /* sweet_keys.c */
++int sagit_temp_now(void);                       /* sagit_thermal.c: tenths of a degree, 0 = unknown */
++void sagit_gpu_init(void);
++
++/* GCC 0x71000, GPUCC 0, GPUCC 0x1000, GPU 0, GPU 0xc000. Not const and not static: the VM test points them at plain memory. */
++uint32_t sagit_gpupwr_pa[5] = { 0x00171000u, 0x05065000u, 0x05066000u, 0x05000000u, 0x0500c000u };
++static vm_offset_t gcc, cc0, cc1, gpu0, gpu3;
++static int gpu_chan;
++
++static uint32_t
++rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dsb sy" ::: "memory");
++	return v;
++}
++
++static void
++wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dsb sy\n\tstr %w0, [%1]\n\tdsb sy" : : "r"(v), "r"(base + off) : "memory");
++}
++
++static void
++bits(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t v)
++{
++	wr(base, off, (rd(base, off) & ~mask) | v);
++}
++
++static bool
++poll(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want)
++{
++	for (unsigned i = 0; i < 2000; i++) {
++		if ((rd(base, off) & mask) == want) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++gpu_ms(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&gpu_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++say(const char *what, bool ok, uint32_t v)
++{
++	printf("SAGIT GPU: %s: %s (%#x)\n", what, ok ? "ok" : "FAILED", v);
++	return ok;
++}
++
++/* A supply that is only read: set voltage of an FTS426 in mV, 0 if unknown */
++static void
++rail(const char *what, uint16_t ppid)
++{
++	uint8_t type[2] = {0}, v[2] = {0}, en = 0;
++	bool ok = sweet_pmic_read_n(ppid, 0x04, type, 2) && sweet_pmic_read_n(ppid, 0x40, v, 2) && sweet_pmic_read_n(ppid, 0x46, &en, 1);
++	printf("SAGIT GPU: %s (only read): %s type %#x/%#x set %u enable %#x\n", what, ok ? "ok" : "UNREADABLE", type[0], type[1], (uint32_t)v[1] << 8 | v[0], en);
++}
++
++/* Root clock to the crystal, undivided */
++static bool
++root_xo(uint32_t cmd)
++{
++	wr(cc1, cmd + 4, 0);
++	bits(cc1, cmd, 1u, 1u);
++	return poll(cc1, cmd, 1u, 0);
++}
++
++static void
++gpu_off(void)
++{
++	bits(cc1, 0x098, 1u, 0);                        /* gfx3d clock */
++	bits(cc1, 0x0d0, 1u, 0);                        /* rbbmtimer clock */
++	delay(5);
++	bits(cc1, 0x098, 3u << 13, 0);                  /* keep nothing in memories and logic */
++	bits(cc1, 0x094, 1u, 1u);                       /* GX domain off */
++	bool gx = poll(cc1, 0x094, 1u << 31, 0);
++	bits(cc0, 0x130, 1u, 1u);                       /* clamp its outputs */
++	bool sup = sagit_gfx_supply(false);
++	bits(cc1, 0x004, 1u, 1u);                       /* CX domain: our vote back */
++	printf("SAGIT GPU: off again: GX domain %s, supply %s\n", gx ? "off" : "STILL ON", sup ? "off" : "NOT OFF");
++}
++
++static bool
++gpu_on(void)
++{
++	uint32_t v;
++
++	v = rd(gcc, 0x004);
++	if (!say("bus clock of the GPU clock controller is on", (v & 1u) && !(v >> 31), v)) {
++		return false;                           /* reading the controller without it can hang the bus */
++	}
++	printf("SAGIT GPU: as found: CX %#x/%#x GX %#x clamp %#x PLL %#x clocks %#x %#x %#x\n", rd(cc1, 0x004), rd(cc1, 0x008), rd(cc1, 0x094), rd(cc0, 0x130),
++	    rd(cc0, 0), rd(cc1, 0x020), rd(cc1, 0x098), rd(cc1, 0x0d0));
++	if ((rd(cc1, 0x094) >> 31) || (rd(cc1, 0x098) & 1u)) {
++		printf("SAGIT GPU: the GX domain or its clock is already on, that is not the state this was written for\n");
++		return false;
++	}
++	/* 1. crystal clock and CX domain */
++	bits(cc1, 0x020, 1u, 1u);
++	if (!say("crystal clock", poll(cc1, 0x020, 1u << 31, 0), rd(cc1, 0x020))) {
++		return false;
++	}
++	bits(cc1, 0x004, 0x00fff007u, 0x00282000u);     /* no hardware control, waits 2, 8, 2, not collapsed */
++	if (!say("CX domain on", poll(cc1, 0x008, 1u << 31, 1u << 31), rd(cc1, 0x008))) {
++		bits(cc1, 0x004, 1u, 1u);
++		return false;
++	}
++	/* 2. root clocks to the crystal while GX is off */
++	if (!say("root clocks to 19.2 MHz", root_xo(0x070) && root_xo(0x0b0), rd(cc1, 0x070))) {
++		bits(cc1, 0x004, 1u, 1u);
++		return false;
++	}
++	/* 3. the supply, then GX */
++	printf("SAGIT GPU: now the supply: 772 mV\n");
++	gpu_ms(500);
++	if (!sagit_gfx_supply(true)) {
++		printf("SAGIT GPU: the supply did not come up as asked: FAILED\n");
++		(void)sagit_gfx_supply(false);
++		bits(cc1, 0x004, 1u, 1u);
++		return false;
++	}
++	printf("SAGIT GPU: now the GX domain\n");
++	gpu_ms(500);
++	bits(cc1, 0x090, 1u, 1u);                       /* reset of the domain */
++	delay(2);
++	bits(cc1, 0x090, 1u, 0);
++	bits(cc0, 0x130, 1u << 4, 1u << 4);             /* reset of its memory */
++	delay(2);
++	bits(cc0, 0x130, 1u << 4, 0);
++	bits(cc0, 0x130, 1u, 0);                        /* release the outputs */
++	bits(cc1, 0x094, 0x00fff007u, 0x00282000u);
++	if (!say("GX domain on", poll(cc1, 0x094, 1u << 31, 1u << 31), rd(cc1, 0x094))) {
++		gpu_off();
++		return false;
++	}
++	bits(cc1, 0x098, 3u << 13, 3u << 13);
++	delay(2);
++	bits(cc1, 0x0d0, 1u, 1u);
++	bits(cc1, 0x098, 1u, 1u);
++	if (!say("GPU clocks on", poll(cc1, 0x0d0, 1u << 31, 0) && poll(cc1, 0x098, 1u << 31, 0), rd(cc1, 0x098))) {
++		gpu_off();
++		return false;
++	}
++	return true;
++}
++
++static void
++gpu_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	gpu_ms(15000);                                  /* after the other boot messages */
++	uint32_t rw = 0;
++	if (PE_parse_boot_argn("ufsrw", &rw, sizeof(rw)) && rw) {
++		printf("SAGIT GPU: RESULT: not started, never together with writes to the storage\n");
++		goto out;
++	}
++	gcc = ml_io_map(sagit_gpupwr_pa[0], 0x1000);
++	cc0 = ml_io_map(sagit_gpupwr_pa[1], 0x1000);
++	cc1 = ml_io_map(sagit_gpupwr_pa[2], 0x1000);
++	gpu0 = ml_io_map(sagit_gpupwr_pa[3], 0x2000);
++	gpu3 = ml_io_map(sagit_gpupwr_pa[4], 0x1000);
++	if (!gcc || !cc0 || !cc1 || !gpu0 || !gpu3) {
++		printf("SAGIT GPU: RESULT: not started, mapping failed\n");
++		goto out;
++	}
++	rail("CX, PM8998 S1", 0x114);
++	rail("MX, PM8998 S9", 0x12c);
++	int t = sagit_temp_now();
++	printf("SAGIT GPU: hottest sensor %d C\n", t / 10);
++	if (t <= 0 || t > 550) {
++		printf("SAGIT GPU: RESULT: not started, the phone is too warm (55 C) or has no temperature\n");
++		goto out;
++	}
++	if (!gpu_on()) {
++		printf("SAGIT GPU: RESULT: FAILED, see the last steps. The GPU is off\n");
++		goto out;
++	}
++	printf("SAGIT GPU: now the first read of a GPU register\n");
++	gpu_ms(1000);
++	uint32_t status = rd(gpu0, 0x4f5 * 4), vbif = rd(gpu3, 0);
++	uint32_t a = rd(gpu0, 0x4d2 * 4);
++	uint64_t t0 = mach_absolute_time(), ns;
++	gpu_ms(100);
++	uint32_t b = rd(gpu0, 0x4d2 * 4);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	uint32_t khz = (uint32_t)((uint64_t)(b - a) * 1000000ull / ns);
++	printf("SAGIT GPU: status %#x, bus interface version %#x, its own counter %u -> %u: %u kHz\n", status, vbif, a, b, khz);
++	gpu_off();
++	bool ok = vbif != 0 && vbif != 0xffffffffu && khz > 19000 && khz < 19400;
++	printf("SAGIT GPU: RESULT: %s\n", ok ? "THE GPU ANSWERS. It was on at 772 mV and is off again" : "the GPU did not answer as expected. It is off again");
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++sagit_gpu_init(void)
++{
++	uint32_t on = 0;
++	thread_t thread;
++
++	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && on == 1 &&
++	    kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index ec01be6..52abae4 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -270,7 +270,102 @@ sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val)
+ }
+ 
+ /*
+- * SAGIT: the only PMIC writes of this port, backlight (PMI8998 WLED sinks, SID 3, 0xd900). Two functions, and nothing else can be expressed here:
++ * SAGIT: the GPU supply, PM8005 S1 (SID 5, 0x1400). Two things can be expressed here and nothing else: 772 mV and on, or off.
++ * 772 mV is the highest value the phone's own table allows for 342 MHz, the part itself may have 516 to 1088 mV. The voltage is only written while the supply is off.
++ * Works only with the boot-arg sagit_gpu, and never with ufsrw=1. The channel must belong to this processor (owner 0).
++ */
++#define GFX_PPID        0x514u
++#define GFX_MV          772u
++bool sagit_gfx_supply(bool on);
++
++static bool
++gfx_write(uint8_t addr, uint16_t val)
++{
++	static vm_offset_t ch;
++	bool two = addr == 0x40u, ok = false;
++	if (!(two && val == GFX_MV) && !(addr == 0x46u && val <= 0xffu)) {
++		return false;
++	}
++	lck_mtx_lock(&sweet_pmic_lock);
++	if (ch == 0) {
++		uint16_t apid = keys_find_apid(GFX_PPID);
++		if (apid != KEYS_NO_APID && (keys_rd(keys_cnfg, 0x700u + 4u * apid) & 7u) == 0) {
++			ch = ml_io_map(sagit_spmi_chnl_pa + 0x8000u * apid, 0x1000);
++		}
++	}
++	if (ch != 0) {
++		*(volatile uint32_t *)(ch + 0x10) = val;
++		__asm__ volatile("dmb oshst" ::: "memory");
++		*(volatile uint32_t *)ch = (uint32_t)addr << 4 | (two ? 1u : 0u);       /* EXT_WRITEL, one or two bytes */
++		__asm__ volatile("dsb osh" ::: "memory");
++		delay(5);
++		for (unsigned t = 0; t < 1000; ++t) {
++			uint32_t st = keys_rd(ch, 0x08u);
++			if (st & 1u) {
++				ok = (st & 0x0eu) == 0;
++				break;
++			}
++			delay(1);
++		}
++		if (ok && sagit_pmic_fake_pa) {         /* VM: the table takes the new value */
++			vm_offset_t t = ml_io_map(sagit_pmic_fake_pa + ((GFX_PPID >> 4) << 12), 0x1000) + ((GFX_PPID & 0xfu) << 8);
++			*(volatile uint8_t *)(t + addr) = (uint8_t)val;
++			if (two) {
++				*(volatile uint8_t *)(t + addr + 1) = (uint8_t)(val >> 8);
++			} else {
++				*(volatile uint8_t *)(t + 8) = (uint8_t)(val & 0x80u);
++			}
++		}
++	}
++	lck_mtx_unlock(&sweet_pmic_lock);
++	return ok;
++}
++
++bool
++sagit_gfx_supply(bool on)
++{
++	uint8_t type[2] = {0}, v[2] = {0}, en = 0, st = 0;
++	uint32_t arg = 0, rw = 0;
++	if (!sagit_keys || keys_core == 0 || keys_cnfg == 0 || !PE_parse_boot_argn("sagit_gpu", &arg, sizeof(arg)) || !arg ||
++	    (PE_parse_boot_argn("ufsrw", &rw, sizeof(rw)) && rw)) {
++		return false;
++	}
++	if (!sweet_pmic_read_n(GFX_PPID, 0x04, type, 2) || !sweet_pmic_read_n(GFX_PPID, 0x46, &en, 1) || !sweet_pmic_read_n(GFX_PPID, 0x40, v, 2)) {
++		printf("SAGIT GPU: supply: can't be read\n");
++		return false;
++	}
++	printf("SAGIT GPU: supply before: type %#x/%#x set %u mV enable %#x\n", type[0], type[1], (uint32_t)v[1] << 8 | v[0], en);
++	if (type[0] != 0x1cu || type[1] != 0x0au) {     /* FTS426: the two bytes are millivolts. Any other kind counts differently */
++		printf("SAGIT GPU: supply: not the kind this was written for, nothing written\n");
++		return false;
++	}
++	if (!on) {
++		if ((en & 0x80u) && !gfx_write(0x46, en & 0x7fu)) {
++			(void)gfx_write(0x46, en & 0x7fu);
++		}
++		return sweet_pmic_read_n(GFX_PPID, 0x46, &en, 1) && !(en & 0x80u);
++	}
++	if (en & 0x80u) {
++		printf("SAGIT GPU: supply: already on, nothing written\n");
++		return false;
++	}
++	if (!gfx_write(0x40, GFX_MV) || !sweet_pmic_read_n(GFX_PPID, 0x40, v, 2) || ((uint32_t)v[1] << 8 | v[0]) != GFX_MV) {
++		printf("SAGIT GPU: supply: 772 mV was not taken (reads %u), not switched on\n", (uint32_t)v[1] << 8 | v[0]);
++		return false;
++	}
++	bool ok = gfx_write(0x46, en | 0x80u);
++	delay(1000);                                    /* the phone's own driver waits 500 us */
++	ok = sweet_pmic_read_n(GFX_PPID, 0x46, &en, 1) && sweet_pmic_read_n(GFX_PPID, 0x08, &st, 1) && sweet_pmic_read_n(GFX_PPID, 0x40, v, 2) && ok;
++	ok = ok && (en & 0x80u) && (st & 0x80u) && ((uint32_t)v[1] << 8 | v[0]) == GFX_MV;
++	printf("SAGIT GPU: supply after: set %u mV enable %#x status %#x: %s\n", (uint32_t)v[1] << 8 | v[0], en, st, ok ? "on" : "WRONG, off again");
++	if (!ok) {
++		(void)gfx_write(0x46, en & 0x7fu);
++	}
++	return ok;
++}
++
++/*
++ * SAGIT: the other PMIC writes of this port, backlight (PMI8998 WLED sinks, SID 3, 0xd900). Two functions, and nothing else can be expressed here:
+  *   - the level of one string, two registers, refused outside of 16..4095
+  *   - the sync register 0xd947, only with the boot-arg sagit_wledsync=1, only the pulse of the phone's own driver: 0x0f, 1 ms, 0x00
+  * The peripheral, the register offsets and the two sync values are constants. See sagit_wled.c.
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 044a671..6ae4eb8 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -772,6 +772,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		sagit_thermal_init();
+ 		extern void sagit_gpuinfo_init(void);   // off without its boot-arg, only reads (bsd/dev/sagit_gpuinfo.c)
+ 		sagit_gpuinfo_init();
++		extern void sagit_gpu_init(void);       // off without its boot-arg (bsd/dev/sagit_gpu.c)
++		sagit_gpu_init();
+ 		extern void sagit_cpuinfo_init(void);   // off without its boot-arg, only reads (bsd/dev/sagit_cpuinfo.c)
+ 		sagit_cpuinfo_init();
+ 		extern void sagit_cpuclk_init(void);    // off without its boot-arg (bsd/dev/sagit_cpuclk.c)
