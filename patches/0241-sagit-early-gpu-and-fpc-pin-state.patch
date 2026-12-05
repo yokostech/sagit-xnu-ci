@@ -1,0 +1,430 @@
+From e66b3054cc2c7c357b140343597641dd287de45f Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Sat, 5 Dec 2026 13:18:16 +0100
+Subject: [PATCH] Decouple early GPU bring-up and report its precise outcome
+
+---
+ bsd/dev/sagit_gpu.c                   | 78 ++++++++++++++++-----------
+ bsd/dev/sweet_perf.c                  | 35 ++++++++----
+ bsd/dev/sweet_touch.c                 | 32 +++++++++--
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 73 ++++++++++++++++---------
+ 4 files changed, 147 insertions(+), 71 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 5c2d45f..88fce37 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -45,8 +45,7 @@ static unsigned resources;
+ static uint32_t xo_was, cx_was, m0_was, m1_was;
+ int sagit_temp_now(void);                       /* sagit_thermal.c: tenths of a degree, 0 = unknown */
+ void sagit_gpu_init(void);
+-bool sagit_gpu_diag_ready(void);
+-void sagit_gpu_diag_result(uint32_t vbif, uint32_t khz, bool answers, bool off);
++void sagit_gpu_diag_result(const char *status, uint32_t vbif, uint32_t khz, bool answers, bool attempted, bool off);
+ static bool gpu_diag;
+ 
+ /* GCC 0x71000, GPUCC 0, GPUCC 0x1000, GPU 0, GPU 0xc000, GCC 0x46000, GPU memory timing. Not const and not static: the VM test points them at plain memory. */
+@@ -181,20 +180,32 @@ gpu_off(bool emergency)
+ }
+ 
+ static bool
+-gpu_on(void)
++gpu_on(const char **failure)
+ {
+ 	uint32_t v;
+ 
+ 	v = rd(gcc, 0x004);
+ 	if (!say("bus clock of the GPU clock controller is on", (v & 1u) && !(v >> 31), v)) {
++		*failure = "GCC AHB off";
+ 		return false;                           /* reading the controller without it can hang the bus */
+ 	}
+ 	printf("SAGIT GPU: as found: CX %#x/%#x GX %#x clamp %#x PLL %#x clocks %#x %#x %#x\n", rd(cc1, 0x004), rd(cc1, 0x008), rd(cc1, 0x094), rd(cc0, 0x130),
+ 	    rd(cc0, 0), rd(cc1, 0x020), rd(cc1, 0x098), rd(cc1, 0x0d0));
+ 	uint8_t enable;
+-	if (!sweet_pmic_read_n(0x514, 0x46, &enable, 1) || (enable & 0x80u) ||
+-	    (rd(cc1, 0x094) >> 31) || ((rd(cc1, 0x098) | rd(cc1, 0x0d0)) & 1u)) {
+-		printf("SAGIT GPU: GX, its clocks and PM8005 S1 must start off\n");
++	if (!sweet_pmic_read_n(0x514, 0x46, &enable, 1)) {
++		*failure = "S1 observer unavailable";
++		return false;
++	}
++	if (enable & 0x80u) {
++		*failure = "inherited S1 already on";
++		return false;
++	}
++	if (rd(cc1, 0x094) >> 31) {
++		*failure = "inherited GX already on";
++		return false;
++	}
++	if ((rd(cc1, 0x098) | rd(cc1, 0x0d0)) & 1u) {
++		*failure = "inherited GPU branch enabled";
+ 		return false;
+ 	}
+ 	/* 1. crystal clock and CX domain */
+@@ -202,16 +213,19 @@ gpu_on(void)
+ 	own(GPU_XO);
+ 	bits(cc1, 0x020, 1u, 1u);
+ 	if (!say("crystal clock", poll(cc1, 0x020, 1u << 31, 0), rd(cc1, 0x020))) {
++		*failure = "XO clock timeout";
+ 		return false;
+ 	}
+ 	cx_was = rd(cc1, 0x004) & 0x00fff007u;
+ 	own(GPU_CX);
+ 	bits(cc1, 0x004, 0x00fff007u, 0x00282000u);     /* no hardware control, waits 2, 8, 2, not collapsed */
+ 	if (!say("CX domain on", poll(cc1, 0x008, 1u << 31, 1u << 31), rd(cc1, 0x008))) {
++		*failure = "CX power timeout";
+ 		return false;
+ 	}
+ 	/* 2. root clocks to the crystal while GX is off */
+ 	if (!say("root clocks to 19.2 MHz", root_xo(0x070) && root_xo(0x0b0), rd(cc1, 0x070))) {
++		*failure = "root clock timeout";
+ 		return false;
+ 	}
+ 	/* 3. the supply, then GX */
+@@ -219,6 +233,7 @@ gpu_on(void)
+ 	gpu_ms(500);
+ 	own(GPU_SUPPLY);
+ 	if (!sagit_gfx_supply(true)) {
++		*failure = "S1 enable/readback refused";
+ 		printf("SAGIT GPU: the supply did not come up as asked: FAILED\n");
+ 		return false;
+ 	}
+@@ -237,6 +252,7 @@ gpu_on(void)
+ 	bits(cc0, 0x130, 1u, 0);                        /* release the outputs */
+ 	bits(cc1, 0x094, 0x00fff007u, 0x00282000u);
+ 	if (!say("GX domain on", poll(cc1, 0x094, 1u << 31, 1u << 31), rd(cc1, 0x094))) {
++		*failure = "GX power timeout";
+ 		return false;
+ 	}
+ 	own(GPU_BRANCH);
+@@ -245,6 +261,7 @@ gpu_on(void)
+ 	bits(cc1, 0x0d0, 1u, 1u);
+ 	bits(cc1, 0x098, 1u, 1u);
+ 	if (!say("GPU clocks on", poll(cc1, 0x0d0, 1u << 31, 0) && poll(cc1, 0x098, 1u << 31, 0), rd(cc1, 0x098))) {
++		*failure = "GPU branch timeout";
+ 		return false;
+ 	}
+ 	return true;
+@@ -288,7 +305,8 @@ guard_thread(void *arg, wait_result_t result)
+ 				off = false;
+ 			}
+ 			if (gpu_diag) {
+-				sagit_gpu_diag_result(0, 0, false, off);
++				sagit_gpu_diag_result("watchdog stall", 0, 0, false,
++				    __atomic_load_n(&resources, __ATOMIC_ACQUIRE) != 0, off);
+ 			}
+ 			printf("SAGIT GPU: RESULT: WATCHDOG %s 2%c last %c%04x, shutdown %s\n",
+ 			    expired ? "deadline" : "stall", step ? step : '-', (char)(last >> 24),
+@@ -322,25 +340,12 @@ gpu_thread(void *arg, wait_result_t result)
+ 		status = "refused storage-write mode";
+ 		goto finish;
+ 	}
+-	if (gpu_diag) {
+-		if (level != 1) {
+-			status = "combined image requires register-only GPU mode";
+-			goto finish;
+-		}
+-		bool ready = false;
+-		for (unsigned i = 0; i < 420; ++i) {
+-			if (sagit_gpu_diag_ready()) {
+-				ready = true;
+-				break;
+-			}
+-			gpu_ms(1000);
+-		}
+-		if (!ready) {
+-			status = "IOKit match or framebuffer unavailable";
+-			goto finish;
+-		}
+-		gpu_ms(3000);
++	if (gpu_diag && level != 1) {
++		status = "combined image requires register-only GPU mode";
++		goto finish;
+ 	}
++	/* Keep the register probe at the same early point as the successful
++	 * standalone g1. The registry publishes the result independently. */
+ 	gcc = ml_io_map(sagit_gpupwr_pa[0], 0x1000);
+ 	cc0 = ml_io_map(sagit_gpupwr_pa[1], 0x1000);
+ 	cc1 = ml_io_map(sagit_gpupwr_pa[2], 0x1000);
+@@ -356,7 +361,7 @@ gpu_thread(void *arg, wait_result_t result)
+ 	int t = sagit_temp_now();
+ 	printf("SAGIT GPU: hottest sensor %d C\n", t / 10);
+ 	if (t <= 0 || t > 550) {
+-		status = "temperature outside allowed range";
++		status = t <= 0 ? "GPU temperature unreadable" : "GPU temperature exceeds 55 C";
+ 		goto finish;
+ 	}
+ 	sagit_gpu_careful = level >= 3 || gpu_diag;
+@@ -369,8 +374,7 @@ gpu_thread(void *arg, wait_result_t result)
+ 		thread_deallocate(guard);
+ 	}
+ 	__atomic_store_n(&sagit_gpu_last, (uint32_t)'g' << 24 | 0x090u, __ATOMIC_RELAXED);
+-	if (!gpu_on()) {
+-		status = "power-up failed";
++	if (!gpu_on(&status)) {
+ 		goto finish;
+ 	}
+ 	printf("SAGIT GPU: now the first read of a GPU register\n");
+@@ -391,8 +395,16 @@ gpu_thread(void *arg, wait_result_t result)
+ 	khz = ns ? (uint32_t)((uint64_t)(b - counter) * 1000000ull / ns) : 0;
+ 	printf("SAGIT GPU: status %#x, bus interface version %#x, its own counter %u -> %u: %u kHz\n",
+ 	    rbbm, vbif, counter, b, khz);
+-	ok = vbif != 0 && vbif != 0xffffffffu && khz > 19000 && khz < 19400;
+-	status = ok ? "THE GPU ANSWERS" : "the GPU did not answer as expected";
++	if (!vbif || vbif == 0xffffffffu) {
++		status = "VBIF version unreadable";
++	} else if (khz == 0) {
++		status = "counter did not advance";
++	} else if (khz <= 19000 || khz >= 19400) {
++		status = "counter rate outside 19.2 MHz range";
++	} else {
++		ok = true;
++		status = "THE GPU ANSWERS";
++	}
+ 	if (level >= 2 && ok && !sagit_gpu_dead) {
+ 		__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
+ 		m0_was = rd(gcc, 0x010) & 1u;
+@@ -419,7 +431,8 @@ finish:
+ 	off = gpu_off(false);
+ 	__atomic_store_n(&jobs_over, true, __ATOMIC_RELEASE);
+ 	if (gpu_diag) {
+-		sagit_gpu_diag_result(vbif, khz, ok, off);
++		sagit_gpu_diag_result(status, vbif, khz, ok,
++		    __atomic_load_n(&resources, __ATOMIC_ACQUIRE) != 0, off);
+ 	}
+ 	printf("SAGIT GPU: RESULT: %s; shutdown %s\n", status, off ? "verified" : "UNCONFIRMED");
+ 	if (level >= 2) {
+@@ -447,6 +460,9 @@ sagit_gpu_init(void)
+ 			thread_deallocate(thread);
+ 		} else {
+ 			printf("SAGIT GPU: off again: worker unavailable; no resources acquired\n");
++			if (gpu_diag) {
++				sagit_gpu_diag_result("worker unavailable", 0, 0, false, false, true);
++			}
+ 		}
+ 	}
+ }
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 54dc750..6cd5ce2 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -633,7 +633,20 @@ static uint32_t input_seq;
+ static int sagit_input_trace_on;
+ static bool sagit_hwdiag;
+ uint32_t sagit_center_snapshot(void);
+-const char *sagit_gpu_diag_line(void);
++uint32_t sagit_center_wiring_snapshot(void);
++void sagit_gpu_diag_lines(char *registry, char *probe, size_t size);
++
++static const char *
++sagit_center_pin_mode(uint32_t wire)
++{
++	if (!(wire & 8u)) {
++		return (wire & 1u) ? "alt-mux" : "?";
++	}
++	if (wire & 4u) {
++		return (wire & 2u) ? "out-high" : "out-low";
++	}
++	return (wire & 1u) ? "in-high" : "in-low";
++}
+ 
+ void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
+ 
+@@ -658,19 +671,19 @@ static void
+ sagit_input_overlay(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+-	const char *rows[INPUT_ROWS + 3];
+-	char center[OV_COLS + 1];
++	const char *rows[INPUT_ROWS + 4];
++	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1];
+ 	uint32_t offset = 1;
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
+ 	if (sagit_hwdiag) {
+-		uint32_t state = sagit_center_snapshot();
+-		rows[offset++] = sagit_gpu_diag_line();
+-		if (state >> 31) {
+-			snprintf(center, sizeof(center), "Center FPC IRQ121 %u | edges %u | observer only",
+-			    state & 1u, (state & 0x7fffffffu) >> 1);
+-		} else {
+-			strlcpy(center, "Center FPC IRQ121 unavailable | observer only", sizeof(center));
+-		}
++		uint32_t state = sagit_center_snapshot(), wires = sagit_center_wiring_snapshot();
++		sagit_gpu_diag_lines(registry, probe, sizeof(registry));
++		rows[offset++] = registry;
++		rows[offset++] = probe;
++		snprintf(center, sizeof(center), "FPC IRQ121 %s edges %u | EN %s | RESET %s",
++		    !(state >> 31) ? "?" : (state & 1u) ? "1" : "0",
++		    (state & 0x7fffffffu) >> 1, sagit_center_pin_mode(wires),
++		    sagit_center_pin_mode(wires >> 4));
+ 		rows[offset++] = center;
+ 	}
+ 	lck_mtx_lock(&sagit_input_trace_lock);
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 2dc8441..9e95887 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -653,9 +653,32 @@ touch_poll(void)
+ 
+ /* Stock GPIO121 is a sensor notification line. Polling its inherited state
+  * must never arm it, clear it or turn an edge into a Home report. */
+-uint32_t sagit_center_gpio_pa = 0x03d79000u;
+-static uint32_t sagit_center_state;
++/* Notification, supply-enable and reset; known W1 TLMM pages. */
++uint32_t sagit_center_gpio_pa[3] = { 0x03d79000u, 0x03923000u, 0x03925000u };
++static uint32_t sagit_center_state, sagit_center_wiring;
+ uint32_t sagit_center_snapshot(void);
++uint32_t sagit_center_wiring_snapshot(void);
++
++uint32_t
++sagit_center_wiring_snapshot(void)
++{
++	return __atomic_load_n(&sagit_center_wiring, __ATOMIC_ACQUIRE);
++}
++
++static uint32_t
++sagit_center_wire(unsigned index)
++{
++	vm_offset_t gpio = ml_io_map(sagit_center_gpio_pa[index], 0x1000);
++	if (!gpio) {
++		return 0;
++	}
++	uint32_t cfg = touch_rd(gpio, 0);
++	if (cfg & (15u << 2)) {
++		return 1u; /* alternate mux, GPIO direction and latch do not apply */
++	}
++	/* Valid, output enable, output latch and sampled level. */
++	return 8u | ((cfg >> 7) & 4u) | (touch_rd(gpio, 4) & 3u);
++}
+ 
+ uint32_t
+ sagit_center_snapshot(void)
+@@ -690,7 +713,10 @@ touch_thread(void *arg, wait_result_t result)
+ 	uint32_t diag = 0;
+ 	vm_offset_t center = 0;
+ 	if (sagit_touch && PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1) {
+-		center = ml_io_map(sagit_center_gpio_pa, 0x1000);
++		center = ml_io_map(sagit_center_gpio_pa[0], 0x1000);
++		uint32_t supply = sagit_center_wire(1);
++		uint32_t reset = sagit_center_wire(2);
++		__atomic_store_n(&sagit_center_wiring, supply | (reset << 4), __ATOMIC_RELEASE);
+ 		sagit_center_sample(center);
+ 	}
+ 	int test = 0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f26ca35..58b685c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -391,7 +391,13 @@ extern "C" void sagit_overlay(const char *const *lines, uint32_t count);
+ /* A board-specific registry node for discovery and probe status. It offers
+  * no accelerator class, command queues, client or display ownership. */
+ static IOService *sagit_gpu_nub;
+-static const char *sagit_gpu_diag_status = "Adreno 540 | waiting for IOKit";
++static bool sagit_gpu_nub_failed, sagit_gpu_nub_matched, sagit_gpu_result_published;
++static unsigned sagit_gpu_result_state;
++static struct {
++	const char *status;
++	uint32_t vbif, khz;
++	bool answers, attempted, off;
++} sagit_gpu_result;
+ 
+ static void
+ sagit_gpu_publish_nub(IOService *provider)
+@@ -403,7 +409,7 @@ sagit_gpu_publish_nub(IOService *provider)
+ 	IOService *nub = OSTypeAlloc(IOService);
+ 	if (nub == NULL || !nub->init() || !nub->attach(provider)) {
+ 		OSSafeReleaseNULL(nub);
+-		__atomic_store_n(&sagit_gpu_diag_status, "Adreno 540 | IOKit registration failed", __ATOMIC_RELEASE);
++		__atomic_store_n(&sagit_gpu_nub_failed, true, __ATOMIC_RELEASE);
+ 		return;
+ 	}
+ 	nub->setName("SagitAdreno540");
+@@ -414,13 +420,9 @@ sagit_gpu_publish_nub(IOService *provider)
+ 	nub->registerService();
+ }
+ 
+-extern "C" bool
+-sagit_gpu_diag_ready(void)
++static bool
++sagit_gpu_diag_matches(IOService *nub)
+ {
+-	IOService *nub = __atomic_load_n(&sagit_gpu_nub, __ATOMIC_ACQUIRE);
+-	if (nub == NULL || __atomic_load_n(&sweet_fb_stat_presents, __ATOMIC_RELAXED) == 0) {
+-		return false;
+-	}
+ 	OSDictionary *matching = IOService::nameMatching("SagitAdreno540");
+ 	if (matching == NULL) {
+ 		return false;
+@@ -432,32 +434,51 @@ sagit_gpu_diag_ready(void)
+ 	if (!matched) {
+ 		return false;
+ 	}
+-	IOLog("SAGIT K19: IOKit name match SagitAdreno540 after framebuffer present\n");
+-	__atomic_store_n(&sagit_gpu_diag_status, "Adreno 540 | IOKit matched | probe pending", __ATOMIC_RELEASE);
++	IOLog("SAGIT GPU: IOKit name match SagitAdreno540\n");
+ 	return true;
+ }
+ 
+-extern "C" const char *
+-sagit_gpu_diag_line(void)
++extern "C" void
++sagit_gpu_diag_lines(char *registry, char *probe, size_t size)
+ {
+-	return __atomic_load_n(&sagit_gpu_diag_status, __ATOMIC_ACQUIRE);
++	IOService *nub = __atomic_load_n(&sagit_gpu_nub, __ATOMIC_ACQUIRE);
++	if (nub != NULL && !sagit_gpu_nub_matched) {
++		sagit_gpu_nub_matched = sagit_gpu_diag_matches(nub);
++	}
++	const char *match = sagit_gpu_nub_matched ? "matched" :
++	    __atomic_load_n(&sagit_gpu_nub_failed, __ATOMIC_ACQUIRE) ? "publish failed" : "pending";
++	if (__atomic_load_n(&sagit_gpu_result_state, __ATOMIC_ACQUIRE) != 2) {
++		snprintf(registry, size, "Adreno 540 | IOKit %s", match);
++		strlcpy(probe, "GPU probe | waiting for early register check", size);
++		return;
++	}
++	const auto &r = sagit_gpu_result;
++	if (nub != NULL && !sagit_gpu_result_published) {
++		nub->setProperty("SagitGPUVBIFVersion", r.vbif, 32);
++		nub->setProperty("SagitGPUCounterKHz", r.khz, 32);
++		nub->setProperty("SagitGPUProbeStatus", r.status);
++		nub->setProperty("SagitGPUHardwareAnswered", r.answers);
++		nub->setProperty("SagitGPUResourcesAcquired", r.attempted);
++		nub->setProperty("SagitGPUShutdownVerified", r.attempted && r.off);
++		sagit_gpu_result_published = true;
++	}
++	snprintf(registry, size, "Adreno 540 | IOKit %s | VBIF %08x | %u kHz", match, r.vbif, r.khz);
++	const char *shutdown = !r.attempted ? "no resources owned" : r.off ? "off" : "off unverified";
++	snprintf(probe, size, "GPU probe | %s | %s", r.status, shutdown);
+ }
+ 
+ extern "C" void
+-sagit_gpu_diag_result(uint32_t vbif, uint32_t khz, bool answers, bool off)
++sagit_gpu_diag_result(const char *status, uint32_t vbif, uint32_t khz, bool answers, bool attempted, bool off)
+ {
+-	IOService *nub = __atomic_load_n(&sagit_gpu_nub, __ATOMIC_ACQUIRE);
+-	if (nub != NULL) {
+-		nub->setProperty("SagitGPUVBIFVersion", vbif, 32);
+-		nub->setProperty("SagitGPUCounterKHz", khz, 32);
+-		nub->setProperty("SagitGPUProbeStatus", answers ? "registers answered" : "no verified answer");
+-		nub->setProperty("SagitGPUShutdownVerified", off);
+-	}
+-	const char *status = !off ? "Adreno 540 | shutdown UNCONFIRMED" :
+-	    answers ? "Adreno 540 | IOKit matched | answered | off" :
+-	    "Adreno 540 | no GPU answer | shutdown complete";
+-	__atomic_store_n(&sagit_gpu_diag_status, status, __ATOMIC_RELEASE);
+-	IOLog("SAGIT K19: %s\n", status);
++	unsigned expected = 0;
++	if (!__atomic_compare_exchange_n(&sagit_gpu_result_state, &expected, 1, false,
++	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	sagit_gpu_result = { status, vbif, khz, answers, attempted, off };
++	__atomic_store_n(&sagit_gpu_result_state, 2, __ATOMIC_RELEASE);
++	IOLog("SAGIT GPU: diagnostic result %s | VBIF %08x | %u kHz | %s\n",
++	    status, vbif, khz, !attempted ? "no resources owned" : off ? "off" : "off unverified");
+ }
+ 
+ bool
+-- 
+2.53.0
+
