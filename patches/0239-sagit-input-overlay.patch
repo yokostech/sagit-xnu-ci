@@ -1,0 +1,187 @@
+From b2dcf339bf5dc531bda4b414c6fb9159369fc275 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Sat, 5 Dec 2026 05:16:05 +0100
+Subject: [PATCH] Show SAGIT touch and key events in the iOS framebuffer
+
+---
+ bsd/dev/sweet_keys.c  |  5 ++++
+ bsd/dev/sweet_perf.c  | 54 ++++++++++++++++++++++++++++++++++++++++++-
+ bsd/dev/sweet_touch.c | 17 +++++++++++++-
+ 3 files changed, 74 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 41c9c36..4255ad7 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -31,6 +31,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
++extern void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
+ void sweet_keys_init(void);
+ bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+ bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);
+@@ -543,6 +544,10 @@ keys_thread(void *arg, wait_result_t result)
+ 			if ((!needs_pon || pok) && now[k] != state[k]) {
+ 				state[k] = now[k];
+ 				printf("SWEET KEYS: key=%d down=%d\n", code[k], state[k]);
++				if (sagit_keys) {
++					const char *physical = k == 0 ? "Power" : k == 1 ? "Volume+" : "Volume-";
++					sagit_input_note("PMIC %s %s HID key %d", physical, state[k] ? "DOWN" : "UP", code[k]);
++				}
+ 				sweet_hid_key(code[k], state[k]);
+ 			}
+ 		}
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 7adebc5..b6659aa 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -39,6 +39,7 @@
+ #include <sys/systm.h>
+ #include <sys/proc_internal.h>
+ #include <kern/clock.h>
++#include <kern/locks.h>
+ #include <kern/kalloc.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -624,6 +625,49 @@ extern void sagit_overlay(const char *const *lines, uint32_t count);    /* Sweet
+ #define OV_COLS 67      /* 1080 / 16 */
+ #define OV_ROWS 5
+ 
++#define INPUT_ROWS 5
++static LCK_GRP_DECLARE(sagit_input_trace_group, "sagit input trace");
++static LCK_MTX_DECLARE(sagit_input_trace_lock, &sagit_input_trace_group);
++static char input_trace[INPUT_ROWS][OV_COLS + 1];
++static uint32_t input_seq;
++static int sagit_input_trace_on;
++
++void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
++
++void
++sagit_input_note(const char *fmt, ...)
++{
++	if (!sagit_input_trace_on) {
++		return;
++	}
++	char event[OV_COLS + 1];
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(event, sizeof(event), fmt, ap);
++	va_end(ap);
++	lck_mtx_lock(&sagit_input_trace_lock);
++	uint32_t seq = input_seq++;
++	snprintf(input_trace[seq % INPUT_ROWS], sizeof(input_trace[0]), "%u %s", seq + 1, event);
++	lck_mtx_unlock(&sagit_input_trace_lock);
++}
++
++static void
++sagit_input_overlay(void)
++{
++	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
++	const char *rows[INPUT_ROWS + 1] = {"SAGIT INPUT  F12 touch / F1A front keys / PMIC keys"};
++	lck_mtx_lock(&sagit_input_trace_lock);
++	uint32_t n = MIN(input_seq, INPUT_ROWS);
++	for (uint32_t i = 0; i < n; ++i) {
++		memcpy(text[i], input_trace[(input_seq - n + i) % INPUT_ROWS], sizeof(text[i]));
++	}
++	lck_mtx_unlock(&sagit_input_trace_lock);
++	for (uint32_t i = 0; i < INPUT_ROWS; ++i) {
++		rows[i + 1] = text[i];
++	}
++	sagit_overlay(rows, INPUT_ROWS + 1);
++}
++
+ static void
+ sagit_overlay_show(uint64_t drew10, uint64_t shown10, uint64_t copy_us)
+ {
+@@ -653,6 +697,12 @@ sagit_top_thread(void *arg, wait_result_t result)
+ 	(void)result;
+ 	int overlay = 0;
+ 	(void)PE_parse_boot_argn("sagit_overlay", &overlay, sizeof(overlay));
++	if (overlay == 2) {
++		for (;;) {
++			sagit_input_overlay();
++			perf_wait(1);
++		}
++	}
+ 	uint64_t swaps = sweet_fb_stat_swaps, presents = sweet_fb_stat_presents, pabs = sweet_fb_stat_present_abs, t = mach_absolute_time();
+ 	top_gen = 1;
+ 	perf_top(0);
+@@ -699,7 +749,9 @@ sweet_perf_init(void)
+ 
+ 	int enabled = 1;
+ 	thread_t thread;
+-	int top = 0;
++	int top = 0, overlay = 0;
++	(void)PE_parse_boot_argn("sagit_overlay", &overlay, sizeof(overlay));
++	sagit_input_trace_on = overlay == 2;
+ 	if (PE_parse_boot_argn("sagit_top", &top, sizeof(top)) && top > 0 &&
+ 	    kernel_thread_start(sagit_top_thread, (void *)(uintptr_t)top, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 641a5c4..f7ce6c6 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -385,6 +385,7 @@ static struct {
+ 	uint32_t home;
+ } capkeys = { .home = 0xff };
+ extern void sweet_hid_key(int key, int down);
++extern void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
+ 
+ static int
+ rmi_page(uint8_t page)
+@@ -455,7 +456,10 @@ capkeys_poll(void)
+ 	capkeys.down = now;
+ 	for (unsigned i = 0; i < capkeys.count; i++) {
+ 		if (((was ^ now) >> i) & 1u) {
+-			printf("SAGIT TOUCH: front button %u %s\n", i, ((now >> i) & 1u) ? "down" : "up");
++			const char *edge = ((now >> i) & 1u) ? "DOWN" : "UP";
++			printf("SAGIT TOUCH: front button %u %s\n", i, edge);
++			sagit_input_note("F1A key %u %s mask %02x Home %s", i, edge, now,
++			    (capkeys.home & (1u << i)) ? "yes" : "no");
+ 		}
+ 	}
+ 	if (!(was & capkeys.home) != !(now & capkeys.home)) {
+@@ -554,7 +558,11 @@ static void
+ touch_report(uint32_t mask, const int *x, const int *y)
+ {
+ 	static unsigned logged;
++	static uint64_t move_logged, log_gap;
+ 	uint64_t now = mach_absolute_time();
++	if (!log_gap) {
++		nanoseconds_to_absolutetime(NSEC_PER_SEC / 4, &log_gap);
++	}
+ 	bool move_ok = now - touch_move_last >= touch_move_gap;
+ 	for (unsigned id = 0; id < TOUCH_MAX; ++id) {
+ 		uint32_t bit = 1u << id;
+@@ -566,6 +574,11 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ 				touch_sent_y[id] = y[id];
+ 				touch_move_last = now;
+ 				sweet_touch_moves++;
++				if (down || (id == 0 && now - move_logged >= log_gap)) {
++					sagit_input_note("F12 slot %u %s %d,%d active %03x", id,
++					    down ? "DOWN" : "MOVE", x[id], y[id], mask);
++					move_logged = now;
++				}
+ 				if (!(st.active & bit) && logged++ < 40) {
+ 					printf("SWEET TOUCH: down %u at %d,%d\n", id, x[id], y[id]);
+ 				}
+@@ -580,6 +593,7 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ 			st.y[id] = y[id];
+ 		} else if (st.active & bit) {
+ 			sweet_hid_touch((int)id, 0, st.x[id], st.y[id]);
++			sagit_input_note("F12 slot %u UP %d,%d active %03x", id, st.x[id], st.y[id], mask);
+ 			if (sagit_touch >= 2) {
+ 				printf("SAGIT TOUCH: finger %u up at %d,%d\n", id, st.x[id], st.y[id]);
+ 			}
+@@ -775,6 +789,7 @@ found:
+ 					    err, st.last_status, st.last_err);
+ 				}
+ 				if (errors == 10) {
++					sagit_input_note("QUP recovery err %d: releasing stale touches", err);
+ 					touch_report(0, st.x, st.y);   /* release after persistent bad reads */
+ 					if (capkeys.down & capkeys.home) {
+ 						sweet_hid_key(3, 0);
+-- 
+2.53.0
+

@@ -1,0 +1,356 @@
+From ec7d9a6ae4db7f8014ea30a0620d5c39d87d4d1b Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Sat, 5 Dec 2026 01:57:30 +0100
+Subject: [PATCH] Stop the guarded A540 probe after the first command
+
+Co-Authored-By: Codex <codex@openai.com>
+---
+ bsd/dev/sagit_gpu.c | 90 +++++++++++++++++++++++++++++++--------------
+ bsd/dev/sweet_gpu.c | 65 +++++++++++++++++++++-----------
+ 2 files changed, 107 insertions(+), 48 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 697c8e5..a4dda48 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -5,7 +5,8 @@
+  *   sagit_gpu=2  the same, and before it goes off: its memory access, firmware, the signed shader and five small jobs, still at
+  *                19.2 MHz (sagit_gpu_jobs() in sweet_gpu.c).
+  *   sagit_gpu=3  the same jobs, with a core reset first, every register named on the screen before it is used, and a second thread
+- *                that switches the supply off if the first one hangs.
++ *                that attempts to switch the supply off if the first one hangs.
++ *   sagit_gpu=4  guarded first command only, with no signed shader or picture jobs.
+  *
+  * The supply is PM8005 S1. The only voltage this port can set there is 772 mV, see sagit_gfx_supply() in sweet_keys.c: the highest value the phone's own
+  * table allows for 342 MHz. The GPU's clock stays at the 19.2 MHz crystal here. CX and MX are left as they are and only read.
+@@ -25,7 +26,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);
+ bool sagit_gfx_supply(bool on);                 /* sweet_keys.c */
+-bool sagit_gpu_jobs(void);                      /* sweet_gpu.c */
++bool sagit_gpu_jobs(bool first_only);                      /* sweet_gpu.c */
+ extern char sagit_gpu_note[640];
+ extern bool sagit_gpu_careful;
+ extern volatile uint32_t sagit_gpu_beat, sagit_gpu_last;
+@@ -106,7 +107,7 @@ root_xo(uint32_t cmd)
+ 	return poll(cc1, cmd, 1u, 0);
+ }
+ 
+-static void
++static bool
+ gpu_off(void)
+ {
+ 	bits(cc1, 0x098, 1u, 0);                        /* gfx3d clock */
+@@ -119,6 +120,7 @@ gpu_off(void)
+ 	bool sup = sagit_gfx_supply(false);
+ 	bits(cc1, 0x004, 1u, 1u);                       /* CX domain: our vote back */
+ 	printf("SAGIT GPU: off again: GX domain %s, supply %s\n", gx ? "off" : "STILL ON", sup ? "off" : "NOT OFF");
++	return gx && sup;
+ }
+ 
+ static bool
+@@ -204,8 +206,8 @@ guard_thread(void *arg, wait_result_t result)
+ 	if (!jobs_over) {
+ 		uint32_t last = sagit_gpu_last;
+ 		sagit_gpu_dead = true;
+-		printf("\nSAGIT GPU: the test hangs at %c%x, other cores run. Now the supply off\n", (char)(last >> 24), last & 0xffffffu);
+ 		bool off = sagit_gfx_supply(false);
++		printf("\nSAGIT GPU: the test hangs at %c%x, other cores run\n", (char)(last >> 24), last & 0xffffffu);
+ 		printf("SAGIT GPU: RESULT: HUNG at %c%x, supply %s\n", (char)(last >> 24), last & 0xffffffu, off ? "off" : "NOT OFF, restart the phone now");
+ 		for (int i = 0; i < 60; i++) {
+ 			gpu_ms(15000);
+@@ -246,48 +248,82 @@ gpu_thread(void *arg, wait_result_t result)
+ 		goto out;
+ 	}
+ 	if (!gpu_on()) {
+-		printf("SAGIT GPU: RESULT: FAILED, see the last steps. The GPU is off\n");
++		printf("SAGIT GPU: RESULT: power-up failed; check the shutdown lines\n");
+ 		goto out;
+ 	}
++	sagit_gpu_careful = level >= 3;
++	const bool first_only = level == 4;
++	if (sagit_gpu_careful) {
++		thread_t guard;
++		if (kernel_thread_start(guard_thread, NULL, &guard) != KERN_SUCCESS) {
++			bool off = gpu_off();
++			printf("SAGIT GPU: RESULT: guard unavailable; shutdown %s\n", off ? "verified" : "unconfirmed");
++			goto out;
++		}
++		thread_deallocate(guard);
++		sagit_gpu_last = (uint32_t)'r' << 24 | 0x4f5u;
++		sagit_gpu_beat++;
++	}
+ 	printf("SAGIT GPU: now the first read of a GPU register\n");
+ 	gpu_ms(1000);
+-	uint32_t status = rd(gpu0, 0x4f5 * 4), vbif = rd(gpu3, 0);
++	if (sagit_gpu_dead) {
++		goto out;
++	}
++	uint32_t status = rd(gpu0, 0x4f5 * 4);
++	sagit_gpu_last = (uint32_t)'r' << 24;
++	uint32_t vbif = rd(gpu3, 0);
++	sagit_gpu_last = (uint32_t)'r' << 24 | 0x4d2u;
+ 	uint32_t a = rd(gpu0, 0x4d2 * 4);
+ 	uint64_t t0 = mach_absolute_time(), ns;
+ 	gpu_ms(100);
++	if (sagit_gpu_dead) {
++		goto out;
++	}
+ 	uint32_t b = rd(gpu0, 0x4d2 * 4);
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	uint32_t khz = (uint32_t)((uint64_t)(b - a) * 1000000ull / ns);
++	uint32_t khz = ns ? (uint32_t)((uint64_t)(b - a) * 1000000ull / ns) : 0;
+ 	printf("SAGIT GPU: status %#x, bus interface version %#x, its own counter %u -> %u: %u kHz\n", status, vbif, a, b, khz);
+ 	bool ok = vbif != 0 && vbif != 0xffffffffu && khz > 19000 && khz < 19400;
+ 	if (level >= 2) {
+-		sagit_gpu_careful = level == 3;
+ 		bool jobs = false;
+-		if (ok) {
++		bool off;
++		if (ok && !sagit_gpu_dead) {
++			sagit_gpu_last = (uint32_t)'c' << 24 | 0x71010u;
++			sagit_gpu_beat++;
+ 			uint32_t m0 = rd(gcc, 0x010), m1 = rd(gcc46, 0x040);
+-			bits(gcc, 0x010, 1u, 1u);               /* the GPU's two clocks for the memory. Linux has no halt check for them either */
++			bits(gcc, 0x010, 1u, 1u);
+ 			bits(gcc46, 0x040, 1u, 1u);
+ 			delay(50);
+ 			printf("SAGIT GPU: memory clocks %#x %#x -> %#x %#x\n", m0, m1, rd(gcc, 0x010), rd(gcc46, 0x040));
+-			thread_t guard;
+-			if (sagit_gpu_careful) {
+-				if (kernel_thread_start(guard_thread, NULL, &guard) == KERN_SUCCESS) {
+-					thread_deallocate(guard);
+-				} else {
+-					printf("SAGIT GPU: no second thread, the jobs are not started\n");
+-					goto off;
+-				}
++			jobs = sagit_gpu_jobs(first_only);
++			if (sagit_gpu_dead) {
++				goto out;
+ 			}
+-			jobs = sagit_gpu_jobs();
+-			jobs_over = true;
+-off:
+ 			printf("SAGIT GPU: jobs %s, now switching off\n", jobs ? "PASSED" : "FAILED");
+-			gpu_ms(1000);
+-			gpu_off();
++			sagit_gpu_last = (uint32_t)'o' << 24;
++			sagit_gpu_beat++;
++			off = gpu_off();
++			if (sagit_gpu_dead) {
++				goto out;
++			}
+ 			bits(gcc46, 0x040, 1u, m1 & 1u);
+ 			bits(gcc, 0x010, 1u, m0 & 1u);
+ 		} else {
+-			gpu_off();
++			if (sagit_gpu_dead) {
++				goto out;
++			}
++			off = gpu_off();
++		}
++		jobs_over = true;
++		if (first_only || !off) {
++			const char *test_status = !jobs ? "GPU TEST FAILED" : first_only ? "FIRST COMMAND PASSED" : "GPU JOBS PASSED";
++			printf("SAGIT GPU: RESULT: %s; shutdown %s\n", test_status, off ? "verified" : "UNCONFIRMED");
++			for (int i = 0; i < 60; i++) {
++				gpu_ms(15000);
++				printf("SAGIT GPU: SUMMARY: %s; shutdown %s, %s\n",
++				    test_status, off ? "verified" : "UNCONFIRMED", sagit_gpu_note);
++			}
++			goto out;
+ 		}
+ 		t = sagit_temp_now();
+ 		printf("SAGIT GPU: RESULT: %s. It is off again, hottest sensor %d C\n", jobs ? "THE GPU RUNS JOBS, all exact" :
+@@ -305,8 +341,8 @@ off:
+ 		}
+ 		goto out;
+ 	}
+-	gpu_off();
+-	printf("SAGIT GPU: RESULT: %s\n", ok ? "THE GPU ANSWERS. It was on at 772 mV and is off again" : "the GPU did not answer as expected. It is off again");
++	bool off = gpu_off();
++	printf("SAGIT GPU: RESULT: %s; shutdown %s\n", ok ? "THE GPU ANSWERS" : "the GPU did not answer as expected", off ? "verified" : "UNCONFIRMED");
+ out:
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+@@ -318,7 +354,7 @@ sagit_gpu_init(void)
+ 	uint32_t on = 0;
+ 	thread_t thread;
+ 
+-	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && on >= 1 && on <= 3 && (level = on) &&
++	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && on >= 1 && on <= 4 && (level = on) &&
+ 	    kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index a2152d9..ae3841e 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -233,7 +233,7 @@ static bool a540;       /* MSM8998, set by sagit_gpu_jobs() */
+ /* GPU, its SMMU, zap shader (mainline msm8998-xiaomi-sagit.dts), free memory for its signature. Not const and not static: the VM test changes them. */
+ uint32_t sagit_gpujob_pa[4] = { 0x05000000u, 0x05040000u, 0xf7900000u, 0xf7a00000u };
+ uint32_t sagit_gpuscm_fake_pa;  /* VM only: a page where a simulator answers instead of TrustZone */
+-bool sagit_gpu_jobs(void);
++bool sagit_gpu_jobs(bool first_only);
+ /*
+  * A540, sagit_gpu=3: every access is counted, and named on the screen before it happens. "w832" writes GPU register 0x832, "r" reads
+  * one, "s" is a register of the SMMU and "p" waits for one, both with the byte offset. sagit_gpu.c watches the counter. When it stands
+@@ -598,6 +598,9 @@ static bool
+ sset(vm_offset_t smmu, uint32_t off, uint32_t v)
+ {
+ 	touch('s', off);
++	if (sagit_gpu_dead) {
++		return false;
++	}
+ 	wr(smmu, off, v);
+ 	uint32_t got = rd(smmu, off);
+ 	if (got != v) {
+@@ -610,6 +613,9 @@ static bool
+ smmu_tlb_cb0(vm_offset_t smmu)
+ {
+ 	touch('s', 0x8618);
++	if (sagit_gpu_dead) {
++		return false;
++	}
+ 	wr(smmu, 0x8618, 0);                            /* CB0 TLBIALL */
+ 	wr(smmu, 0x87f0, 0xffffffffu);                  /* TLBSYNC */
+ 	return poll(smmu, 0x87f4, 1u, 0, 100);
+@@ -629,6 +635,10 @@ smmu_a540(vm_offset_t smmu)
+ 		printf("SAGIT GPU: not the SMMU this was written for\n");
+ 		return false;
+ 	}
++	if (rd(smmu, cb) & 1u) {
++		printf("SAGIT GPU: context bank 0 is already enabled\n");
++		return false;
++	}
+ 	for (uint32_t i = 0; i < groups; i++) {
+ 		uint32_t smr = rd(smmu, 0x800 + 4 * i), mask = (smr >> 16) & 0x7fff;
+ 		if (!(smr >> 31)) {
+@@ -638,12 +648,8 @@ smmu_a540(vm_offset_t smmu)
+ 		printf("SAGIT GPU: SMMU entry %u as found: %#x -> %#x\n", i, smr, rd(smmu, 0xc00 + 4 * i));
+ 		note(" [%u]%x>%x", i, smr, rd(smmu, 0xc00 + 4 * i));
+ 		if (((smr & 0xffff) & ~mask) == 0) {            /* matches stream 0 */
+-			if (mask != 0) {
+-				printf("SAGIT GPU: that entry covers more than stream 0\n");
+-				return false;
+-			}
+-			slot = i;
+-			break;
++			printf("SAGIT GPU: inherited SMMU entry already covers stream 0\n");
++			return false;
+ 		}
+ 	}
+ 	vm_offset_t pt_va;
+@@ -685,6 +691,9 @@ static bool
+ smmu_clean(vm_offset_t smmu, const char *when)
+ {
+ 	touch('s', 0x8058);
++	if (sagit_gpu_dead) {
++		return false;
++	}
+ 	uint32_t fsr = rd(smmu, 0x8058);
+ 	touch('s', 0x48);
+ 	uint32_t gf = rd(smmu, 0x48);
+@@ -2482,13 +2491,13 @@ cp_test(vm_offset_t gpu, int level)
+  * From here on every access of the GPU is refused: without an entry, stream 0 is unknown, and unknown streams fault (sCR0.USFCFG).
+  * A context bank that is only switched off would let everything through untranslated. So the entry goes first, and the bank stays on.
+  */
+-static void
++static bool
+ a540_smmu_off(vm_offset_t smmu)
+ {
+-	if (g_slot != ~0u) {
+-		(void)sset(smmu, 0x800 + 4 * g_slot, 0);
+-		(void)smmu_tlb_cb0(smmu);
++	if (g_slot == ~0u) {
++		return true;
+ 	}
++	return sset(smmu, 0x800 + 4 * g_slot, 0) && smmu_tlb_cb0(smmu);
+ }
+ 
+ /* Stop the command processor and let the bus interface finish. Before the power goes, or the bus could hang. */
+@@ -2500,10 +2509,10 @@ a540_stop(vm_offset_t gpu, vm_offset_t smmu)
+ 	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);               /* halt and reset of both engines, the A540's bits */
+ 	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0xf);
+ 	bool ok = poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0xf, 100);
+-	a540_smmu_off(smmu);
++	bool fenced = a540_smmu_off(smmu);
+ 	g_trace = false;
+ 	printf("\n");
+-	return ok;
++	return ok && fenced;
+ }
+ 
+ /* Nothing touches the GPU for two seconds. If the phone stops here, the GPU itself did it, and not an access of the CPU. */
+@@ -2618,7 +2627,7 @@ a540_first(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32_
+  * power away again afterwards. Order as in Linux (a5xx_hw_init): SMMU, command processor, signed shader, normal mode, jobs.
+  */
+ bool
+-sagit_gpu_jobs(void)
++sagit_gpu_jobs(bool first_only)
+ {
+ 	uint64_t pm4, pfp, x;
+ 	uint32_t pm4_len, pfp_len, n;
+@@ -2633,14 +2642,17 @@ sagit_gpu_jobs(void)
+ 		printf("SAGIT GPU: no memory for the test\n");
+ 		return false;
+ 	}
+-	if (!blob("GPU-PM4", &pm4, &pm4_len) || !blob("GPU-PFP", &pfp, &pfp_len) || !blob("GPU-ZAP-MDT", &x, &n) || !blob("GPU-ZAP-SEG", &x, &n)) {
++	if (!blob("GPU-PM4", &pm4, &pm4_len) || !blob("GPU-PFP", &pfp, &pfp_len) ||
++	    (!first_only && (!blob("GPU-ZAP-MDT", &x, &n) || !blob("GPU-ZAP-SEG", &x, &n)))) {
+ 		printf("SAGIT GPU: the firmware is missing in this image or damaged\n");
+ 		return false;
+ 	}
+ 	/* the GPU sees two gigabytes from 0x100000000, see smmu_a540() */
+-	const uint64_t used[4] = { pm4, pfp, rb_pa, scratch };
+-	for (int i = 0; i < 4; i++) {
+-		if (used[i] < (4ull << 30) || used[i] + 0x10000 > (6ull << 30)) {
++	const uint64_t used[] = { pm4, pfp, rb_pa, scratch };
++	const uint32_t sizes[] = { pm4_len, pfp_len, PAGE_SIZE, PAGE_SIZE };
++	for (unsigned i = 0; i < sizeof(used) / sizeof(used[0]); i++) {
++		if (used[i] < (4ull << 30) || used[i] >= (6ull << 30) ||
++		    sizes[i] > (6ull << 30) - used[i]) {
+ 			printf("SAGIT GPU: a buffer is outside the GPU's memory: %#llx\n", used[i]);
+ 			return false;
+ 		}
+@@ -2661,7 +2673,9 @@ sagit_gpu_jobs(void)
+ 	printf("\nSAGIT GPU: step 1 of 5, now the GPU's memory access (SMMU)\n");
+ 	gpu_sleep(2);
+ 	if (!smmu_a540(smmu)) {
+-		a540_smmu_off(smmu);
++		if (!a540_smmu_off(smmu)) {
++			printf("SAGIT GPU: stream shutdown unconfirmed\n");
++		}
+ 		g_trace = false;
+ 		return false;
+ 	}
+@@ -2699,6 +2713,11 @@ sagit_gpu_jobs(void)
+ 		goto out;
+ 	}
+ 
++	if (first_only) {
++		ok = true;
++		goto out;
++	}
++
+ 	printf("SAGIT GPU: step 3 of 5, now the signed shader\n");
+ 	gpu_sleep(3);
+ 	if (!zap_load()) {
+@@ -2735,8 +2754,12 @@ sagit_gpu_jobs(void)
+ 	    blits & 4 ? "YES" : "no (may differ)", shaders & 1 ? "YES" : "no", shaders & 2 ? "YES" : "no");
+ 	ok = (blits & 3) == 3 && shaders == 3;
+ out:
+-	printf("SAGIT GPU: commands stopped: %s\n", a540_stop(gpu, smmu) ? "ok" : "the bus interface is NOT idle");
+-	return ok;
++	if (sagit_gpu_dead) {
++		return false;
++	}
++	bool stopped = a540_stop(gpu, smmu);
++	printf("SAGIT GPU: commands stopped: %s\n", stopped ? "ok" : "unconfirmed");
++	return ok && stopped;
+ }
+ 
+ static void
+-- 
+2.53.0
+

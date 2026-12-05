@@ -1,0 +1,27 @@
+From 0977063e340b679c55c2769149d810197b9e7552 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Sat, 5 Dec 2026 02:00:32 +0100
+Subject: [PATCH] Keep SAGIT Home key state across dropped PON reads
+
+Co-Authored-By: Codex <codex@openai.com>
+---
+ bsd/dev/sweet_keys.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 52abae4..2c211e6 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -506,7 +506,8 @@ keys_thread(void *arg, wait_result_t result)
+ 			printf("SWEET KEYS: PON read error arb-status=%#x\n", status);
+ 		}
+ 		for (int k = 0; k < 3; ++k) {
+-			if ((k != 0 || pok) && now[k] != state[k]) {
++			const bool needs_pon = code[k] == KEY_POWER || (sagit_keys && code[k] == KEY_HOME);
++			if ((!needs_pon || pok) && now[k] != state[k]) {
+ 				state[k] = now[k];
+ 				printf("SWEET KEYS: key=%d down=%d\n", code[k], state[k]);
+ 				sweet_hid_key(code[k], state[k]);
+-- 
+2.53.0
+

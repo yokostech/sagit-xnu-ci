@@ -1,0 +1,138 @@
+From 2bd7de45362b93134fce17c60def1946bff33202 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Sat, 5 Dec 2026 02:00:17 +0100
+Subject: [PATCH] Report inherited SAGIT peripheral resources through XNU
+
+Co-Authored-By: Codex <codex@openai.com>
+---
+ bsd/dev/sagit_info.c             | 42 ++++++++++++++++++++++++++++++++
+ bsd/dev/sagit_peripheral_state.h | 31 +++++++++++++++++++++++
+ 2 files changed, 73 insertions(+)
+ create mode 100644 bsd/dev/sagit_peripheral_state.h
+
+diff --git a/bsd/dev/sagit_info.c b/bsd/dev/sagit_info.c
+index f8686ad..8a816b0 100644
+--- a/bsd/dev/sagit_info.c
++++ b/bsd/dev/sagit_info.c
+@@ -5,6 +5,7 @@
+  *   sagit_rtc=N      set it to N + the PM8998's running seconds counter. The counter itself is never set, as in the phone's own kernel.
+  *   sagit_info=1     print the counter, the speed of each CPU core, and the state of modem, audio DSP and fingerprint pins
+  *   sagit_info=2     the same, and the CPU speed again every 60 s
++ *   sagit_info=3     peripheral clock, pin and PMIC state only
+  *
+  * Read: PM8998 RTC 0x6048..0x604b (observer channel, read-only), GCC clock and reset registers (always accessible), and three GPIO
+  * control words. Modem, Wi-Fi, audio and camera blocks are not touched: without their clocks an access hangs the bus.
+@@ -18,12 +19,14 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include "sagit_peripheral_state.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void clock_set_calendar_microtime(clock_sec_t secs, clock_usec_t microsecs);
+ extern processor_t cpu_to_processor(int cpu);
+ extern processor_t thread_bind(processor_t processor);
+ bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);
+ void sagit_info_init(void);
+ 
+ static int info_chan;
+@@ -107,12 +110,50 @@ peek(uint32_t pa)
+ 	return v;
+ }
+ 
++static void
++peripheral_pmic_state(const char *name, uint16_t ppid)
++{
++	uint8_t id[2], enable;
++	if (!sweet_pmic_read_n(ppid, 0x04, id, sizeof(id)) ||
++	    !sweet_pmic_read(ppid, 0x46, &enable)) {
++		printf("SAGIT PERIPHERALS: %s: observer read failed\n", name);
++		return;
++	}
++	printf("SAGIT PERIPHERALS: %s: type %#x/%#x enable %#x\n", name, id[0], id[1], enable);
++}
++
++static void
++peripheral_state(void)
++{
++#define REPORT_PAIR(name, left, right) do { \
++	uint32_t lvalue = peek(left); \
++	uint32_t rvalue = peek(right); \
++	printf("SAGIT PERIPHERALS: %s: %#x %#x\n", name, lvalue, rvalue); \
++} while (0);
++	SAGIT_GCC_STATE(REPORT_PAIR)
++	SAGIT_GPIO_STATE(REPORT_PAIR)
++	uint32_t mmss_ahb = peek(SAGIT_MMSS_CFG_AHB);
++	if ((mmss_ahb & (SAGIT_CLK_OFF | 1u)) == 1u) {
++		SAGIT_MMCC_STATE(REPORT_PAIR)
++	} else {
++		printf("SAGIT PERIPHERALS: MMSS clock unavailable; skipped MMCC\n");
++	}
++#undef REPORT_PAIR
++	peripheral_pmic_state("PMI8998 haptics", 0x3c0u);
++	peripheral_pmic_state("PMI8998 indicator LEDs", 0x3d0u);
++	printf("SAGIT PERIPHERALS: DONE\n");
++}
++
+ static void
+ info_thread(void *arg, wait_result_t result)
+ {
+ 	(void)arg;
+ 	(void)result;
+ 	info_wait(8000);
++	if (info_on == 3) {
++		peripheral_state();
++		goto out;
++	}
+ 	uint32_t raw = 0;
+ 	if (rtc_read(&raw)) {
+ 		clock_sec_t s;
+@@ -132,6 +173,7 @@ info_thread(void *arg, wait_result_t result)
+ 		info_wait(60000);
+ 		print_cores();
+ 	}
++out:
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+diff --git a/bsd/dev/sagit_peripheral_state.h b/bsd/dev/sagit_peripheral_state.h
+new file mode 100644
+index 0000000..19cb1c9
+--- /dev/null
++++ b/bsd/dev/sagit_peripheral_state.h
+@@ -0,0 +1,31 @@
++#ifndef SAGIT_PERIPHERAL_STATE_H
++#define SAGIT_PERIPHERAL_STATE_H
++
++/* MSM8998 clock controllers and pin control only. Keep the remote processor,
++ * UART, I2C, Wi-Fi and camera data windows out of the register list. */
++#define SAGIT_MMSS_CFG_AHB 0x00109004u
++#define SAGIT_CLK_OFF (1u << 31)
++
++#define SAGIT_GCC_STATE(X) \
++	X("MSS reset / AHB", 0x00179000u, 0x0018a000u) \
++	X("MSS SNOC / BIMC", 0x0018a03cu, 0x0018a004u) \
++	X("BT UART / BLSP1", 0x0011e004u, 0x00117004u) \
++	X("ADSP / LPASS", 0x0017d034u, 0x0017d038u) \
++	X("AMP I2C / BLSP2", 0x0012c008u, 0x00125004u) \
++	X("SSC reset / MMSS AHB", 0x00163000u, SAGIT_MMSS_CFG_AHB)
++
++/* The MMSS configuration AHB must be inherited before reading MMCC. */
++#define SAGIT_MMCC_STATE(X) \
++	X("CAMSS TOP / VFE0", 0x0c8c34a0u, 0x0c8c3664u) \
++	X("CCI core / AHB", 0x0c8c3344u, 0x0c8c3348u)
++
++#define SAGIT_GPIO_STATE(X) \
++	X("BT TX45 / RX46 mux", 0x03d2d000u, 0x03d2e000u) \
++	X("BT CTS47 / RTS48 mux", 0x03d2f000u, 0x03d30000u) \
++	X("AMP reset41 / IRQ42 IO", 0x03d29004u, 0x03d2a004u) \
++	X("FPC supply35 / reset37 IO", 0x03923004u, 0x03925004u) \
++	X("FPC IRQ121 / Hall124 IO", 0x03d79004u, 0x03d7c004u) \
++	X("Rear MCLK13 / reset30 mux", 0x03d0d000u, 0x03d1e000u) \
++	X("Rear analog80 / AF29 IO", 0x03550004u, 0x03d1d004u)
++
++#endif
+-- 
+2.53.0
+

@@ -1,0 +1,32 @@
+From 4c71d141183d23c26adce92ebf7075abe0af6279 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Sat, 5 Dec 2026 02:00:32 +0100
+Subject: [PATCH] Allow retry of a failed SAGIT WLED brightness level
+
+Co-Authored-By: Codex <codex@openai.com>
+---
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f9f5b76..a17bf39 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -286,7 +286,13 @@ AppleARMBacklight::apply(uint32_t level)
+ 		ok = sweet_fbcon_dcs(0x51, (uint8_t)level);
+ 	}
+ 	if (!ok || !fKnown) {
+-		IOLog("SWEET BL: panel level %u %s\n", level, ok ? "set" : "FAILED (no DSI command done)");
++		IOLog("SWEET BL: panel level %u %s\n", level, ok ? "set" :
++		    sagit_bl == 2 ? "FAILED (WLED level or sync)" : "FAILED (no DSI command done)");
++	}
++	if (!ok && sagit_bl == 2) {
++		/* A later request for the same level still needs the PMIC transaction. */
++		fKnown = false;
++		return;
+ 	}
+ 	fKnown = true;
+ 	fLevel = level;
+-- 
+2.53.0
+

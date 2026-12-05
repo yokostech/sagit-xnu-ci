@@ -1,0 +1,177 @@
+From c4888a5cb13f2bb55c7f353f176e4c1f80dc8391 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Sat, 5 Dec 2026 02:05:18 +0100
+Subject: [PATCH] Track GPU rail ownership through power-up and emergency
+ shutdown
+
+Co-Authored-By: Codex <codex@openai.com>
+---
+ bsd/dev/sagit_gpu.c  | 39 +++++++++++++++++++++++------------
+ bsd/dev/sweet_keys.c | 48 ++++++++++++++++++++++++++++++++++++--------
+ 2 files changed, 66 insertions(+), 21 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index a4dda48..0e0c758 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -40,6 +40,7 @@ uint32_t sagit_gpupwr_pa[7] = { 0x00171000u, 0x05065000u, 0x05066000u, 0x0500000
+ static vm_offset_t gcc, cc0, cc1, gpu0, gpu3, gcc46;
+ static uint32_t level;
+ static int gpu_chan;
++static void guard_thread(void *arg, wait_result_t result);
+ 
+ static uint32_t
+ rd(vm_offset_t base, uint32_t off)
+@@ -110,6 +111,9 @@ root_xo(uint32_t cmd)
+ static bool
+ gpu_off(void)
+ {
++	if (sagit_gpu_dead) {
++		return false;
++	}
+ 	bits(cc1, 0x098, 1u, 0);                        /* gfx3d clock */
+ 	bits(cc1, 0x0d0, 1u, 0);                        /* rbbmtimer clock */
+ 	delay(5);
+@@ -162,8 +166,23 @@ gpu_on(void)
+ 		bits(cc1, 0x004, 1u, 1u);
+ 		return false;
+ 	}
++	if (sagit_gpu_careful) {
++		thread_t guard;
++		sagit_gpu_last = (uint32_t)'g' << 24 | 0x090u;
++		sagit_gpu_beat++;
++		if (kernel_thread_start(guard_thread, NULL, &guard) != KERN_SUCCESS) {
++			bool off = sagit_gfx_supply(false);
++			bits(cc1, 0x004, 1u, 1u);
++			printf("SAGIT GPU: guard unavailable; supply %s\n", off ? "off" : "UNCONFIRMED");
++			return false;
++		}
++		thread_deallocate(guard);
++	}
+ 	printf("SAGIT GPU: now the GX domain\n");
+ 	gpu_ms(500);
++	if (sagit_gpu_dead) {
++		return false;
++	}
+ 	bits(cc1, 0x090, 1u, 1u);                       /* reset of the domain */
+ 	delay(2);
+ 	bits(cc1, 0x090, 1u, 0);
+@@ -247,23 +266,17 @@ gpu_thread(void *arg, wait_result_t result)
+ 		printf("SAGIT GPU: RESULT: not started, the phone is too warm (55 C) or has no temperature\n");
+ 		goto out;
+ 	}
+-	if (!gpu_on()) {
+-		printf("SAGIT GPU: RESULT: power-up failed; check the shutdown lines\n");
+-		goto out;
+-	}
+ 	sagit_gpu_careful = level >= 3;
+ 	const bool first_only = level == 4;
+-	if (sagit_gpu_careful) {
+-		thread_t guard;
+-		if (kernel_thread_start(guard_thread, NULL, &guard) != KERN_SUCCESS) {
+-			bool off = gpu_off();
+-			printf("SAGIT GPU: RESULT: guard unavailable; shutdown %s\n", off ? "verified" : "unconfirmed");
+-			goto out;
++	if (!gpu_on()) {
++		jobs_over = true;
++		if (!sagit_gpu_dead) {
++			printf("SAGIT GPU: RESULT: power-up failed; check the shutdown lines\n");
+ 		}
+-		thread_deallocate(guard);
+-		sagit_gpu_last = (uint32_t)'r' << 24 | 0x4f5u;
+-		sagit_gpu_beat++;
++		goto out;
+ 	}
++	sagit_gpu_last = (uint32_t)'r' << 24 | 0x4f5u;
++	sagit_gpu_beat++;
+ 	printf("SAGIT GPU: now the first read of a GPU register\n");
+ 	gpu_ms(1000);
+ 	if (sagit_gpu_dead) {
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 2c211e6..6ef1cac 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -321,6 +321,39 @@ gfx_write(uint8_t addr, uint16_t val)
+ 	return ok;
+ }
+ 
++/* Only the enable bit acquired by this probe may be released. Publish the
++ * saved enable word before attempting the write so cleanup can run after a
++ * bus error even when the subsequent voltage reads are unavailable. */
++enum gfx_enable_state {
++	GFX_ENABLE_UNOWNED,
++	GFX_ENABLE_OWNED,
++	GFX_ENABLE_OFF,
++};
++static unsigned gfx_enable_state;
++static uint8_t gfx_disable_value;
++
++static bool
++gfx_power_off(void)
++{
++	unsigned state = __atomic_load_n(&gfx_enable_state, __ATOMIC_ACQUIRE);
++	if (state != GFX_ENABLE_OWNED) {
++		return state == GFX_ENABLE_OFF;
++	}
++	uint8_t enable;
++	for (unsigned attempt = 0; attempt < 2; ++attempt) {
++		if (sweet_pmic_read_n(GFX_PPID, 0x46, &enable, 1) && !(enable & 0x80u)) {
++			__atomic_store_n(&gfx_enable_state, GFX_ENABLE_OFF, __ATOMIC_RELEASE);
++			return true;
++		}
++		(void)gfx_write(0x46, gfx_disable_value);
++	}
++	if (!sweet_pmic_read_n(GFX_PPID, 0x46, &enable, 1) || (enable & 0x80u)) {
++		return false;
++	}
++	__atomic_store_n(&gfx_enable_state, GFX_ENABLE_OFF, __ATOMIC_RELEASE);
++	return true;
++}
++
+ bool
+ sagit_gfx_supply(bool on)
+ {
+@@ -330,6 +363,9 @@ sagit_gfx_supply(bool on)
+ 	    (PE_parse_boot_argn("ufsrw", &rw, sizeof(rw)) && rw)) {
+ 		return false;
+ 	}
++	if (!on) {
++		return gfx_power_off();
++	}
+ 	if (!sweet_pmic_read_n(GFX_PPID, 0x04, type, 2) || !sweet_pmic_read_n(GFX_PPID, 0x46, &en, 1) || !sweet_pmic_read_n(GFX_PPID, 0x40, v, 2)) {
+ 		printf("SAGIT GPU: supply: can't be read\n");
+ 		return false;
+@@ -339,12 +375,6 @@ sagit_gfx_supply(bool on)
+ 		printf("SAGIT GPU: supply: not the kind this was written for, nothing written\n");
+ 		return false;
+ 	}
+-	if (!on) {
+-		if ((en & 0x80u) && !gfx_write(0x46, en & 0x7fu)) {
+-			(void)gfx_write(0x46, en & 0x7fu);
+-		}
+-		return sweet_pmic_read_n(GFX_PPID, 0x46, &en, 1) && !(en & 0x80u);
+-	}
+ 	if (en & 0x80u) {
+ 		printf("SAGIT GPU: supply: already on, nothing written\n");
+ 		return false;
+@@ -353,13 +383,15 @@ sagit_gfx_supply(bool on)
+ 		printf("SAGIT GPU: supply: 772 mV was not taken (reads %u), not switched on\n", (uint32_t)v[1] << 8 | v[0]);
+ 		return false;
+ 	}
++	gfx_disable_value = en & 0x7fu;
++	__atomic_store_n(&gfx_enable_state, GFX_ENABLE_OWNED, __ATOMIC_RELEASE);
+ 	bool ok = gfx_write(0x46, en | 0x80u);
+ 	delay(1000);                                    /* the phone's own driver waits 500 us */
+ 	ok = sweet_pmic_read_n(GFX_PPID, 0x46, &en, 1) && sweet_pmic_read_n(GFX_PPID, 0x08, &st, 1) && sweet_pmic_read_n(GFX_PPID, 0x40, v, 2) && ok;
+ 	ok = ok && (en & 0x80u) && (st & 0x80u) && ((uint32_t)v[1] << 8 | v[0]) == GFX_MV;
+-	printf("SAGIT GPU: supply after: set %u mV enable %#x status %#x: %s\n", (uint32_t)v[1] << 8 | v[0], en, st, ok ? "on" : "WRONG, off again");
++	printf("SAGIT GPU: supply after: set %u mV enable %#x status %#x: %s\n", (uint32_t)v[1] << 8 | v[0], en, st, ok ? "on" : "read-back failed");
+ 	if (!ok) {
+-		(void)gfx_write(0x46, en & 0x7fu);
++		printf("SAGIT GPU: failed enable cleanup: %s\n", gfx_power_off() ? "off" : "UNCONFIRMED");
+ 	}
+ 	return ok;
+ }
+-- 
+2.53.0
+

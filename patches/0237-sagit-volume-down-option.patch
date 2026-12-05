@@ -1,0 +1,66 @@
+From c873b96d743a5fccd84b7e39e40f855aaf331b37 Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Sat, 5 Dec 2026 02:09:19 +0100
+Subject: [PATCH] Offer native SAGIT Volume down without changing the Home
+ default
+
+Co-Authored-By: Codex <codex@openai.com>
+---
+ bsd/dev/sweet_keys.c | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 6ef1cac..41c9c36 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -58,7 +58,8 @@ static bool sagit_keys;
+ #define KEYS_GPIO_VOLUP  126u
+ #define KEYS_GPIO_VOLDN  121u
+ 
+-enum { KEY_POWER = 0, KEY_VOLUP = 1, KEY_HOME = 3 };
++static bool sagit_volume_down;
++enum { KEY_POWER = 0, KEY_VOLUP = 1, KEY_VOLDOWN = 2, KEY_HOME = 3 };
+ 
+ static vm_offset_t keys_core, keys_obs, keys_cnfg, keys_volup, keys_voldn;
+ static uint16_t keys_pon_apid = KEYS_NO_APID;
+@@ -516,7 +517,7 @@ keys_wait(void)
+ static void
+ keys_thread(void *arg, wait_result_t result)
+ {
+-	static const int code[3] = {KEY_POWER, KEY_VOLUP, KEY_HOME};
++	const int code[3] = {KEY_POWER, KEY_VOLUP, sagit_volume_down ? KEY_VOLDOWN : KEY_HOME};
+ 	int state[3] = {0, 0, 0};
+ 	unsigned errors = 0;
+ 	(void)arg;
+@@ -538,7 +539,7 @@ keys_thread(void *arg, wait_result_t result)
+ 			printf("SWEET KEYS: PON read error arb-status=%#x\n", status);
+ 		}
+ 		for (int k = 0; k < 3; ++k) {
+-			const bool needs_pon = code[k] == KEY_POWER || (sagit_keys && code[k] == KEY_HOME);
++			const bool needs_pon = code[k] == KEY_POWER || (sagit_keys && k == 2);
+ 			if ((!needs_pon || pok) && now[k] != state[k]) {
+ 				state[k] = now[k];
+ 				printf("SWEET KEYS: key=%d down=%d\n", code[k], state[k]);
+@@ -566,6 +567,8 @@ sweet_keys_init(void)
+ 	int sagit = 0;
+ 	(void)PE_parse_boot_argn("sagit_input", &sagit, sizeof(sagit));
+ 	sagit_keys = sagit != 0;
++	uint32_t volume_down = 0;
++	sagit_volume_down = sagit_keys && PE_parse_boot_argn("sagit_voldn", &volume_down, sizeof(volume_down)) && volume_down == 1;
+ 	if (sagit_keys) {
+ 		keys_core_pa = sagit_spmi_pa[0];
+ 		keys_obs_pa = sagit_spmi_pa[1];
+@@ -597,8 +600,8 @@ sweet_keys_init(void)
+ 	uint8_t pon = 0;
+ 	uint32_t status;
+ 	bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon, &status);
+-	printf("SWEET KEYS: arb=%#x pon-apid=%u pon=%#x/%d (Home = volume down)\n",
+-	    keys_version, keys_pon_apid, pon, pok);
++	printf("SWEET KEYS: arb=%#x pon-apid=%u pon=%#x/%d (%s)\n",
++	    keys_version, keys_pon_apid, pon, pok, sagit_volume_down ? "native volume down" : "Home = volume down");
+ 	if (!pok) {
+ 		printf("SWEET KEYS: power key unreadable; volume keys only\n");
+ 		if (sagit_keys) {
+-- 
+2.53.0
+
