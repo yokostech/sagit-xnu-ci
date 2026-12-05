@@ -1,0 +1,60 @@
+From 6f9bdc42652c45c625e17729f43a581c3e469ea8 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sun, 6 Dec 2026 00:09:08 +0100
+Subject: [PATCH] Accept a zero reset-command readback in the isolated probe
+
+---
+ bsd/dev/sagit_gpu_probe.h |  5 ++---
+ bsd/dev/sweet_gpu.c       | 13 +++++++++----
+ 2 files changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu_probe.h b/bsd/dev/sagit_gpu_probe.h
+index 095e23c..07fe92e 100644
+--- a/bsd/dev/sagit_gpu_probe.h
++++ b/bsd/dev/sagit_gpu_probe.h
+@@ -21,9 +21,8 @@
+ #define A540_PROBE_FB_X         516u
+ #define A540_PROBE_FB_Y         950u
+ 
+-/* The owner reported that g3 step 3 passed on the handset. Keep the
+- * framebuffer stage locked pending a verified step 4 result and shutdown. */
+-#define A540_HANDSET_MAX_STEP   4u
++/* The reset diagnostic isolates the first command on the handset. */
++#define A540_HANDSET_MAX_STEP   2u
+ 
+ static unsigned
+ a540_probe_max_step(uint32_t requested, unsigned ceiling)
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 6b84795..cb6507b 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2703,7 +2703,8 @@ a540_reset(vm_offset_t gpu)
+ 	}
+ 	gpu_sleep(1);
+ 	gw(gpu, 0x0043, 1);                             /* RBBM_SW_RESET_CMD */
+-	uint32_t asserted = gr(gpu, 0x0043);
++	/* The read orders the reset write. The command bit can read as zero. */
++	uint32_t assert_read = gr(gpu, 0x0043);
+ 	delay(1000);
+ 	gw(gpu, 0x0043, 0);
+ 	delay(1000);
+@@ -2712,9 +2713,13 @@ a540_reset(vm_offset_t gpu)
+ 	idle = poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0xf, 100);
+ 	uint32_t left = gr(gpu, 0x0043);
+ 	halt = gr(gpu, R_CP_PFP_ME_CNTL);
+-	printf("\nSAGIT GPU: step 0d, reset done (%#x), engines %#x, bus interface %s, status %#x\n", left,
+-	    halt, idle ? "idle" : "NOT idle", gr(gpu, R_RBBM_STATUS));
+-	return idle && (asserted & 1u) && left == 0 && (halt & 0x303u) == 0x303u;
++	uint32_t status = gr(gpu, R_RBBM_STATUS);
++	bool ok = !sagit_gpu_dead && assert_read != 0xffffffffu && left == 0 &&
++	    halt != 0xffffffffu && (halt & 0x303u) == 0x303u && status != 0xffffffffu && idle;
++	printf("\nSAGIT GPU: step 0d reset %s: assert %#x clear %#x CP %#x VBIF %s status %#x\n",
++	    ok ? "PASSED" : "FAILED", assert_read, left, halt, idle ? "idle" : "NOT idle", status);
++	note(" reset0d %s %x/%x", ok ? "PASS" : "FAIL", assert_read, left);
++	return ok;
+ }
+ 
+ static bool
+-- 
+2.53.0
+
