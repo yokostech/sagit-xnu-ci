@@ -1,0 +1,258 @@
+From 266e871073477e0f7e2e268b60b60d5fd0574058 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 5 Dec 2026 18:45:41 +0100
+Subject: [PATCH] Check A540 DMA and controller state before the first fetch
+
+---
+ bsd/dev/sagit_gpu.c     | 13 ++++--
+ bsd/dev/sagit_thermal.c | 51 +++++++++++++++++++++++
+ bsd/dev/sweet_gpu.c     | 89 ++++++++++++++++++++++++++++++++++++-----
+ 3 files changed, 140 insertions(+), 13 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 88fce37..ff5dd7f 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -43,7 +43,7 @@ enum gpu_resource {
+ };
+ static unsigned resources;
+ static uint32_t xo_was, cx_was, m0_was, m1_was;
+-int sagit_temp_now(void);                       /* sagit_thermal.c: tenths of a degree, 0 = unknown */
++int sagit_temp_for_gpu(void);                   /* hottest SoC sensor, tenths of a degree, 0 = unknown */
+ void sagit_gpu_init(void);
+ void sagit_gpu_diag_result(const char *status, uint32_t vbif, uint32_t khz, bool answers, bool attempted, bool off);
+ static bool gpu_diag;
+@@ -358,10 +358,9 @@ gpu_thread(void *arg, wait_result_t result)
+ 	}
+ 	rail("CX, PM8998 S1", 0x114);
+ 	rail("MX, PM8998 S9", 0x12c);
+-	int t = sagit_temp_now();
+-	printf("SAGIT GPU: hottest sensor %d C\n", t / 10);
++	int t = sagit_temp_for_gpu();
+ 	if (t <= 0 || t > 550) {
+-		status = t <= 0 ? "GPU temperature unreadable" : "GPU temperature exceeds 55 C";
++		status = t <= 0 ? "SoC temperature unreadable" : "hottest SoC sensor exceeds 55 C";
+ 		goto finish;
+ 	}
+ 	sagit_gpu_careful = level >= 3 || gpu_diag;
+@@ -415,6 +414,12 @@ gpu_thread(void *arg, wait_result_t result)
+ 		delay(50);
+ 		printf("SAGIT GPU: memory clock branch enables %u/%u -> %#x/%#x\n",
+ 		    m0_was, m1_was, rd(gcc, 0x010), rd(gcc46, 0x040));
++		/* Linux marks these two branches BRANCH_HALT_SKIP. Verify our
++		 * enable bits without interpreting their halt status. */
++		if (first_only && (!(rd(gcc, 0x010) & 1u) || !(rd(gcc46, 0x040) & 1u))) {
++			status = "GPU memory clock branch inactive";
++			goto finish;
++		}
+ 		jobs = sagit_gpu_jobs(first_only);
+ 		status = jobs ? (first_only ? "FIRST COMMAND PASSED" : "GPU JOBS PASSED") : "GPU TEST FAILED";
+ 	}
+diff --git a/bsd/dev/sagit_thermal.c b/bsd/dev/sagit_thermal.c
+index 6f2ca5b..7da0c3b 100644
+--- a/bsd/dev/sagit_thermal.c
++++ b/bsd/dev/sagit_thermal.c
+@@ -64,6 +64,57 @@ tsens_max(unsigned b, unsigned first, unsigned last)
+ }
+ 
+ int sagit_temp_now(void);
++int sagit_temp_for_gpu(void);
++
++static int
++tsens_hottest(unsigned *block, unsigned *sensor, int *gpu)
++{
++	int hot = NO_TEMP;
++	if (tm[0] && tm[1]) {
++		for (unsigned b = 0; b < 2; b++) {
++			for (unsigned i = 1; i < sagit_tsens_n[b]; i++) {
++				int sample = tsens_read(b, i);
++				if (sample > hot) {
++					hot = sample;
++					*block = b;
++					*sensor = i;
++				}
++				if (b == 0 && i >= 12) {
++					gpu[i - 12] = sample;
++				}
++			}
++		}
++	}
++	return hot;
++}
++
++static void
++tsens_text(char *buf, size_t size, int t)
++{
++	if (t == NO_TEMP) {
++		strlcpy(buf, "unreadable", size);
++		return;
++	}
++	unsigned magnitude = t < 0 ? (unsigned)-t : (unsigned)t;
++	snprintf(buf, size, "%s%u.%u C", t < 0 ? "-" : "", magnitude / 10, magnitude % 10);
++}
++
++/* Read once per sensor. The A540 startup limit is based on the hottest SoC
++ * sensor. The GPU-local pair is reported separately for diagnosis. */
++int
++sagit_temp_for_gpu(void)
++{
++	unsigned block = 0, sensor = 0;
++	int gpu[2] = { NO_TEMP, NO_TEMP };
++	int hot = tsens_hottest(&block, &sensor, gpu);
++	char temp[16], bottom[16], top[16];
++	tsens_text(temp, sizeof(temp), hot);
++	tsens_text(bottom, sizeof(bottom), gpu[0]);
++	tsens_text(top, sizeof(top), gpu[1]);
++	printf("SAGIT GPU: hottest SoC sensor tsens%u/%u %s, GPU bottom %s, GPU top %s\n",
++	    block, sensor, temp, bottom, top);
++	return hot == NO_TEMP ? 0 : MAX(hot, 1);
++}
+ 
+ /* For sagit_cpuclk.c: the hottest sensor now, tenths of a degree. 0: not read, or no sensor answers */
+ int
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 6b4411e..6ace4f5 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -674,6 +674,12 @@ a540_table(uint64_t *entry)
+ 	return (uint64_t *)phystokv(*entry & A540_TABLE_ADDR);
+ }
+ 
++static uint64_t
++a540_dma_leaf(uint64_t pa, bool write)
++{
++	return pa | 3u | (1u << 6) | (write ? 0u : (1u << 7)) | (2u << 8) | (1u << 10);
++}
++
+ static bool
+ a540_map_span(uint64_t *l1, uint64_t base, uint32_t len, bool write)
+ {
+@@ -691,7 +697,7 @@ a540_map_span(uint64_t *l1, uint64_t base, uint32_t len, bool write)
+ 		if (l3[leaf] != 0) {
+ 			return false;
+ 		}
+-		l3[leaf] = pa | 3u | (1u << 6) | (write ? 0u : (1u << 7)) | (2u << 8) | (1u << 10);
++		l3[leaf] = a540_dma_leaf(pa, write);
+ 		CleanPoC_DcacheRegion((vm_offset_t)l3, A540_DMA_PAGE);
+ 		CleanPoC_DcacheRegion((vm_offset_t)l2, A540_DMA_PAGE);
+ 	}
+@@ -699,6 +705,29 @@ a540_map_span(uint64_t *l1, uint64_t base, uint32_t len, bool write)
+ 	return true;
+ }
+ 
++/* Walk the installed identity map as the SMMU will, with no allocation. */
++static bool
++a540_check_span(uint64_t base, uint32_t len, bool write)
++{
++	uint64_t end = base + len;
++	for (uint64_t pa = base; pa < end; pa += A540_DMA_PAGE) {
++		uint64_t l1 = g_l1[pa >> 30];
++		if ((l1 & 3u) != 3u) {
++			return false;
++		}
++		const uint64_t *l2 = (const uint64_t *)phystokv(l1 & A540_TABLE_ADDR);
++		uint64_t entry = l2[(pa >> 21) & 511u];
++		if ((entry & 3u) != 3u) {
++			return false;
++		}
++		const uint64_t *l3 = (const uint64_t *)phystokv(entry & A540_TABLE_ADDR);
++		if (l3[(pa >> 12) & 511u] != a540_dma_leaf(pa, write)) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ static bool
+ a540_fw_match(uint64_t pa, uint32_t len, uint32_t expected_len, const char *sha)
+ {
+@@ -745,10 +774,12 @@ smmu_a540(vm_offset_t smmu, const uint64_t *used, const uint32_t *sizes)
+ 			slot = slot == ~0u ? i : slot;
+ 			continue;
+ 		}
+-		printf("SAGIT GPU: SMMU entry %u as found: %#x -> %#x\n", i, smr, rd(smmu, 0xc00 + 4 * i));
+-		note(" [%u]%x>%x", i, smr, rd(smmu, 0xc00 + 4 * i));
+-		if (((smr & 0xffff) & ~mask) == 0) {            /* matches stream 0 */
+-			printf("SAGIT GPU: inherited SMMU entry already covers stream 0\n");
++		uint32_t route = rd(smmu, 0xc00 + 4 * i);
++		printf("SAGIT GPU: SMMU entry %u as found: %#x -> %#x\n", i, smr, route);
++		note(" [%u]%x>%x", i, smr, route);
++		if (((smr & 0xffff) & ~mask) == 0 ||
++		    (used && (route & 0x300ffu) == 0)) {        /* translating through bank 0 */
++			printf("SAGIT GPU: inherited SMMU entry owns stream 0 or bank 0\n");
+ 			return false;
+ 		}
+ 	}
+@@ -2660,7 +2691,7 @@ a540_reset(vm_offset_t gpu)
+ 	}
+ 	gpu_sleep(1);
+ 	gw(gpu, 0x0043, 1);                             /* RBBM_SW_RESET_CMD */
+-	(void)gr(gpu, 0x0043);
++	uint32_t asserted = gr(gpu, 0x0043);
+ 	delay(1000);
+ 	gw(gpu, 0x0043, 0);
+ 	delay(1000);
+@@ -2668,9 +2699,49 @@ a540_reset(vm_offset_t gpu)
+ 	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0xf);
+ 	idle = poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0xf, 100);
+ 	uint32_t left = gr(gpu, 0x0043);
++	halt = gr(gpu, R_CP_PFP_ME_CNTL);
+ 	printf("\nSAGIT GPU: step 0d, reset done (%#x), engines %#x, bus interface %s, status %#x\n", left,
+-	    gr(gpu, R_CP_PFP_ME_CNTL), idle ? "idle" : "NOT idle", gr(gpu, R_RBBM_STATUS));
+-	return idle && left == 0;
++	    halt, idle ? "idle" : "NOT idle", gr(gpu, R_RBBM_STATUS));
++	return idle && (asserted & 1u) && left == 0 && (halt & 0x303u) == 0x303u;
++}
++
++static bool
++a540_cp_base_matches(vm_offset_t gpu, uint32_t reg, uint64_t addr)
++{
++	uint32_t lo = gr(gpu, reg), hi = gr(gpu, reg + 1);
++	return lo == (uint32_t)addr && hi == (uint32_t)(addr >> 32);
++}
++
++static bool
++a540_preflight(vm_offset_t gpu, vm_offset_t smmu, const uint64_t *used, const uint32_t *sizes)
++{
++	for (unsigned i = 0; i < 4; i++) {
++		if (!a540_check_span(used[i], sizes[i], i == 3)) {
++			printf("SAGIT GPU: DMA preflight refused buffer %u\n", i);
++			return false;
++		}
++	}
++	if ((gr(gpu, R_CP_PFP_ME_CNTL) & 0x303u) != 0x303u ||
++	    (gr(gpu, R_VBIF_XIN_HALT_CTRL0) & 0xfu) != 0xfu ||
++	    (gr(gpu, R_VBIF_XIN_HALT_CTRL1) & 0xfu) != 0xfu ||
++	    gr(gpu, R_CP_RB_RPTR) != 0 || gr(gpu, R_CP_RB_WPTR) != 0 ||
++	    gr(gpu, R_CP_RB_CNTL) != (11u | (2u << 8) | (1u << 27)) ||
++	    !a540_cp_base_matches(gpu, R_CP_ME_INSTR_BASE, used[0]) ||
++	    !a540_cp_base_matches(gpu, R_CP_PFP_INSTR_BASE, used[1]) ||
++	    !a540_cp_base_matches(gpu, R_CP_RB_BASE, used[2])) {
++		printf("SAGIT GPU: CP/VBIF read-back refused before release\n");
++		return false;
++	}
++	if ((rd(smmu, 0) & 0x401u) != 0x400u ||
++	    rd(smmu, 0x800 + 4 * g_slot) != (1u << 31) ||
++	    rd(smmu, 0xc00 + 4 * g_slot) != 0 || rd(smmu, 0x8000) != 0x1107u ||
++	    rd(smmu, 0x8020) != (uint32_t)g_l1_pa || rd(smmu, 0x8024) != (uint32_t)(g_l1_pa >> 32) ||
++	    !smmu_clean(smmu, "DMA preflight")) {
++		printf("SAGIT GPU: SMMU preflight refused before release\n");
++		return false;
++	}
++	printf("SAGIT GPU: preflight passed, CP held, VBIF drained, DMA spans checked\n");
++	return true;
+ }
+ 
+ /* The first start of the command processor, one access at a time. The same commands as without it. */
+@@ -2826,7 +2897,7 @@ sagit_gpu_jobs(bool first_only)
+ 		__atomic_store_n(&sagit_gpu_step2_deadline, deadline, __ATOMIC_RELEASE);
+ 	}
+ 	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);
+-	if (!cp_setup(gpu, pm4, pfp)) {
++	if (!cp_setup(gpu, pm4, pfp) || (first_only && !a540_preflight(gpu, smmu, used, sizes))) {
+ 		goto out;
+ 	}
+ 	printf("\nSAGIT GPU: step 2 of 5, now the firmware (%u and %u bytes) and the first command\n", pm4_len, pfp_len);
+-- 
+2.53.0
+

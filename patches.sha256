@@ -242,3 +242,5 @@ d3e3b9be4b11a8ba8c6eee34cc2734ba0be0af7bf6fcba57aac5d1c7d5a3da20  0238-sagit-gpu
 cc2b9088a388826d7ece7fc3cfd8709637d1ea8a6678aa65c7f7e6510b8c2e4b  0239-sagit-input-overlay.patch
 62a766af422f3fce50b9d4d95dc9d1779f929b722e612ef0307b93ecd281dc22  0240-sagit-gpu-discovery-and-center-observer.patch
 562c1b24689919637bd5088ed1d7aa4c4102657a1e17712a1ca3beb96a6a82a4  0241-sagit-early-gpu-and-fpc-pin-state.patch
+dff6b1bdf7e030c0a041b7aab09cce36d1c675cd476ac2185a3e75f2d0daaa38  0242-sagit-gpu-preflight.patch
+b4867de379386f4e721a202fafa353577f76ceb1f36e3c67328b00ef62893232  0243-sagit-gpu-staged-cp-pixels.patch

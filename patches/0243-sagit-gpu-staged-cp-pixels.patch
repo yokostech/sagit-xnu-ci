@@ -1,0 +1,501 @@
+From e65281e2e6f9da1c5dce1c6188421899bc928c98 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 5 Dec 2026 18:48:33 +0100
+Subject: [PATCH] Add fenced A540 ring, pixel fill and framebuffer probes
+
+---
+ bsd/dev/sagit_gpu.c       |  32 ++++--
+ bsd/dev/sagit_gpu_probe.h | 109 ++++++++++++++++++++
+ bsd/dev/sweet_gpu.c       | 205 +++++++++++++++++++++++++++++++++++---
+ 3 files changed, 322 insertions(+), 24 deletions(-)
+ create mode 100644 bsd/dev/sagit_gpu_probe.h
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index ff5dd7f..f6f4511 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -6,7 +6,8 @@
+  *                19.2 MHz (sagit_gpu_jobs() in sweet_gpu.c).
+  *   sagit_gpu=3  the same jobs, with a core reset first, every register named on the screen before it is used, and a second thread
+  *                that attempts to switch the supply off if the first one hangs.
+- *   sagit_gpu=4  guarded first command only, with no signed shader or picture jobs.
++ *   sagit_gpu=4  guarded command-processor probe, defaults to step 2.
++ *   sagit_gpu_step=3..5  highest diagnostic step, subject to the build's witnessed handset ceiling.
+  *
+  * The supply is PM8005 S1. The only voltage this port can set there is 772 mV, see sagit_gfx_supply() in sweet_keys.c: the highest value the phone's own
+  * table allows for 342 MHz. The GPU's clock stays at the 19.2 MHz crystal here. CX and MX are left as they are and only read.
+@@ -26,12 +27,14 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);
+ bool sagit_gfx_supply(bool on);                 /* sweet_keys.c */
+-bool sagit_gpu_jobs(bool first_only);                      /* sweet_gpu.c */
++bool sagit_gpu_jobs(bool first_only, unsigned max_step);
++unsigned sagit_gpu_probe_limit(uint32_t requested);       /* sweet_gpu.c */
+ extern char sagit_gpu_note[640];
+ extern bool sagit_gpu_careful;
+ extern volatile uint32_t sagit_gpu_beat, sagit_gpu_last;
+ extern volatile bool sagit_gpu_dead;
+-extern uint64_t sagit_gpu_step2_deadline;
++extern uint64_t sagit_gpu_stage_deadline;
++extern unsigned sagit_gpu_stage;
+ extern char sagit_gpu_substep;
+ static bool jobs_over;
+ /* The worker is the normal owner. A timed-out worker relinquishes cleanup
+@@ -286,10 +289,11 @@ guard_thread(void *arg, wait_result_t result)
+ 		uint32_t beat = __atomic_load_n(&sagit_gpu_beat, __ATOMIC_RELAXED);
+ 		quiet = beat == seen ? quiet + 1 : 0;
+ 		seen = beat;
+-		uint64_t until = __atomic_load_n(&sagit_gpu_step2_deadline, __ATOMIC_ACQUIRE);
++		uint64_t until = __atomic_load_n(&sagit_gpu_stage_deadline, __ATOMIC_ACQUIRE);
+ 		bool expired = until && mach_absolute_time() >= until;
+ 		if (expired || (!until && quiet >= 5)) {
+ 			uint32_t last = __atomic_load_n(&sagit_gpu_last, __ATOMIC_RELAXED);
++			unsigned stage = __atomic_load_n(&sagit_gpu_stage, __ATOMIC_RELAXED);
+ 			char step = __atomic_load_n(&sagit_gpu_substep, __ATOMIC_RELAXED);
+ 			__atomic_store_n(&sagit_gpu_dead, true, __ATOMIC_RELEASE);
+ 			unsigned expected = GPU_CLEAN_NONE;
+@@ -308,13 +312,13 @@ guard_thread(void *arg, wait_result_t result)
+ 				sagit_gpu_diag_result("watchdog stall", 0, 0, false,
+ 				    __atomic_load_n(&resources, __ATOMIC_ACQUIRE) != 0, off);
+ 			}
+-			printf("SAGIT GPU: RESULT: WATCHDOG %s 2%c last %c%04x, shutdown %s\n",
+-			    expired ? "deadline" : "stall", step ? step : '-', (char)(last >> 24),
++			printf("SAGIT GPU: RESULT: WATCHDOG %s %u%c last %c%04x, shutdown %s\n",
++			    expired ? "deadline" : "stall", stage, step ? step : '-', (char)(last >> 24),
+ 			    last & 0xffffffu, off ? "verified" : "UNCONFIRMED");
+ 			for (unsigned i = 0; i < 36; ++i) {
+ 				gpu_ms(15000);
+-				printf("SAGIT GPU: SUMMARY: WATCHDOG at 2%c %c%04x, shutdown %s\n",
+-				    step ? step : '-', (char)(last >> 24), last & 0xffffffu, off ? "verified" : "UNCONFIRMED");
++				printf("SAGIT GPU: SUMMARY: WATCHDOG at %u%c %c%04x, shutdown %s\n",
++				    stage, step ? step : '-', (char)(last >> 24), last & 0xffffffu, off ? "verified" : "UNCONFIRMED");
+ 			}
+ 			break;
+ 		}
+@@ -420,8 +424,16 @@ gpu_thread(void *arg, wait_result_t result)
+ 			status = "GPU memory clock branch inactive";
+ 			goto finish;
+ 		}
+-		jobs = sagit_gpu_jobs(first_only);
+-		status = jobs ? (first_only ? "FIRST COMMAND PASSED" : "GPU JOBS PASSED") : "GPU TEST FAILED";
++		uint32_t requested = 2;
++		if (first_only) {
++			(void)PE_parse_boot_argn("sagit_gpu_step", &requested, sizeof(requested));
++		}
++		unsigned max_step = sagit_gpu_probe_limit(requested);
++		if (first_only && requested != max_step) {
++			printf("SAGIT GPU: requested step %u unavailable; stopping at step 2\n", requested);
++		}
++		jobs = sagit_gpu_jobs(first_only, max_step);
++		status = jobs ? (first_only && max_step == 2 ? "FIRST COMMAND PASSED" : "GPU JOBS PASSED") : "GPU TEST FAILED";
+ 	}
+ finish:
+ 	if (sagit_gpu_dead) {
+diff --git a/bsd/dev/sagit_gpu_probe.h b/bsd/dev/sagit_gpu_probe.h
+new file mode 100644
+index 0000000..0b73609
+--- /dev/null
++++ b/bsd/dev/sagit_gpu_probe.h
+@@ -0,0 +1,109 @@
++#ifndef _BSD_DEV_SAGIT_GPU_PROBE_H_
++#define _BSD_DEV_SAGIT_GPU_PROBE_H_
++
++/*
++ * Fixed test jobs only. Their caller must check the DMA aperture, make
++ * the ring and data coherent, submit them, and verify completion.
++ */
++#define A540_PROBE_WIDTH        48u
++#define A540_PROBE_HEIGHT       20u
++#define A540_PROBE_ROW_BYTES    (A540_PROBE_WIDTH * 4u)
++#define A540_PROBE_BYTES        (A540_PROBE_ROW_BYTES * A540_PROBE_HEIGHT)
++#define A540_PROBE_COLOR        0xff20e060u
++#define A540_PROBE_CANARY       0xa53ca53cu
++#define A540_CP_MEM_TO_MEM      0x73u
++#define A540_CP_COPY_64         (1u << 29)
++#define A540_PROBE_MARKER       0x53414733u
++#define A540_PROBE_FRAMEBUFFER  0x9d400000ull
++#define A540_PROBE_FB_WIDTH     1080u
++#define A540_PROBE_FB_HEIGHT    1920u
++#define A540_PROBE_FB_STRIDE    4320u
++#define A540_PROBE_FB_X         516u
++#define A540_PROBE_FB_Y         950u
++
++/* A rebuilt image can raise this ceiling after the owner records g2c's
++ * first command and verified shutdown on the handset. */
++#define A540_HANDSET_MAX_STEP   2u
++
++static unsigned
++a540_probe_max_step(uint32_t requested, unsigned ceiling)
++{
++	return requested >= 3 && requested <= 5 && requested <= ceiling ? requested : 2;
++}
++
++static void
++a540_probe_addr(uint64_t addr)
++{
++	emit((uint32_t)addr);
++	emit((uint32_t)(addr >> 32));
++}
++
++static void
++a540_probe_fence(uint64_t fence, uint32_t seq)
++{
++	emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	emit(pkt7(CP_EVENT_WRITE, 4));
++	emit(CACHE_FLUSH_TS);
++	a540_probe_addr(fence);
++	emit(seq);
++}
++
++static void
++a540_probe_marker(uint64_t dst)
++{
++	emit(pkt7(CP_MEM_WRITE, 3));
++	a540_probe_addr(dst);
++	emit(A540_PROBE_MARKER);
++}
++
++static uint32_t
++a540_probe_color(unsigned x, unsigned y)
++{
++	return A540_PROBE_COLOR ^ ((x ^ y) & 4u ? 0x00003020u : 0u);
++}
++
++static void
++a540_probe_fill(uint64_t dst)
++{
++	for (unsigned y = 0; y < A540_PROBE_HEIGHT; y++) {
++		emit(pkt7(CP_MEM_WRITE, 2 + A540_PROBE_WIDTH));
++		a540_probe_addr(dst + y * A540_PROBE_ROW_BYTES);
++		for (unsigned x = 0; x < A540_PROBE_WIDTH; x++) {
++			emit(a540_probe_color(x, y));
++		}
++	}
++}
++
++/* Blit packed BGRA rows into the padded framebuffer in pairs of pixels.
++ * This uses the CP's memory-copy packet, so it leaves the 2D engine and
++ * the GPU's inherited security mode alone. */
++static void
++a540_probe_blit(uint64_t src, uint64_t dst, unsigned stride)
++{
++	for (unsigned y = 0; y < A540_PROBE_HEIGHT; y++) {
++		for (unsigned x = 0; x < A540_PROBE_ROW_BYTES; x += 8) {
++			emit(pkt7(A540_CP_MEM_TO_MEM, 5));
++			emit(A540_CP_COPY_64);
++			a540_probe_addr(dst + y * stride + x);
++			a540_probe_addr(src + y * A540_PROBE_ROW_BYTES + x);
++		}
++	}
++}
++
++static bool
++a540_probe_pixels(const volatile uint32_t *pixels, unsigned stride, uint32_t *checksum)
++{
++	unsigned wrong = 0;
++	uint32_t hash = 2166136261u;
++	for (unsigned y = 0; y < A540_PROBE_HEIGHT; y++) {
++		for (unsigned x = 0; x < A540_PROBE_WIDTH; x++) {
++			uint32_t word = pixels[y * (stride / 4) + x];
++			wrong += word != a540_probe_color(x, y);
++			hash = (hash ^ word) * 16777619u;
++		}
++	}
++	*checksum = hash;
++	return wrong == 0;
++}
++
++#endif /* _BSD_DEV_SAGIT_GPU_PROBE_H_ */
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 6ace4f5..6b84795 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -233,7 +233,8 @@ static bool a540;       /* MSM8998, set by sagit_gpu_jobs() */
+ /* GPU, its SMMU, zap shader (mainline msm8998-xiaomi-sagit.dts), free memory for its signature. Not const and not static: the VM test changes them. */
+ uint32_t sagit_gpujob_pa[4] = { 0x05000000u, 0x05040000u, 0xf7900000u, 0xf7a00000u };
+ uint32_t sagit_gpuscm_fake_pa;  /* VM only: a page where a simulator answers instead of TrustZone */
+-bool sagit_gpu_jobs(bool first_only);
++bool sagit_gpu_jobs(bool first_only, unsigned max_step);
++unsigned sagit_gpu_probe_limit(uint32_t requested);
+ /*
+  * A540, sagit_gpu=3: every access is counted, and named on the screen before it happens. "w832" writes GPU register 0x832, "r" reads
+  * one, "s" is a register of the SMMU and "p" waits for one, both with the byte offset. sagit_gpu.c watches the counter. When it stands
+@@ -242,7 +243,8 @@ bool sagit_gpu_jobs(bool first_only);
+ bool sagit_gpu_careful;
+ volatile uint32_t sagit_gpu_beat, sagit_gpu_last;
+ volatile bool sagit_gpu_dead;
+-uint64_t sagit_gpu_step2_deadline;
++uint64_t sagit_gpu_stage_deadline;
++unsigned sagit_gpu_stage = 2;
+ char sagit_gpu_substep;
+ static bool g_trace, g_each_access;
+ static vm_offset_t g_trace_smmu;
+@@ -270,7 +272,8 @@ a540_access(vm_offset_t base, uint32_t off, bool write)
+ 		char kind = base == g_trace_smmu ? (write ? 'S' : 's') : (write ? 'w' : 'r');
+ 		uint32_t reg = base == g_trace_smmu ? off : off / 4;
+ 		touch(kind, reg);
+-		printf("SAGIT GPU: 2%c %c%04x\n",
++		printf("SAGIT GPU: %u%c %c%04x\n",
++		    __atomic_load_n(&sagit_gpu_stage, __ATOMIC_RELAXED),
+ 		    __atomic_load_n(&sagit_gpu_substep, __ATOMIC_RELAXED), kind, reg);
+ 	}
+ 	return !a540 || !__atomic_load_n(&sagit_gpu_dead, __ATOMIC_ACQUIRE);
+@@ -418,6 +421,14 @@ emit(uint32_t v)
+ 	rb_n = (rb_n + 1) & (RB_DWORDS - 1);
+ }
+ 
++#include "sagit_gpu_probe.h"
++
++unsigned
++sagit_gpu_probe_limit(uint32_t requested)
++{
++	return a540_probe_max_step(requested, A540_HANDSET_MAX_STEP);
++}
++
+ static void
+ gw(vm_offset_t gpu, uint32_t reg, uint32_t v)
+ {
+@@ -2648,11 +2659,12 @@ a540_stop(vm_offset_t gpu, vm_offset_t smmu)
+ 	printf("SAGIT GPU: now stopping the commands\n");
+ 	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);               /* halt and reset of both engines, the A540's bits */
+ 	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0xf);
+-	bool ok = poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0xf, 100);
++	bool idle = poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0xf, 100);
++	bool halted = (gr(gpu, R_CP_PFP_ME_CNTL) & 0x303u) == 0x303u;
+ 	bool fenced = a540_smmu_off(smmu);
+ 	g_trace = false;
+ 	printf("\n");
+-	return ok && fenced;
++	return idle && halted && fenced;
+ }
+ 
+ /* Nothing touches the GPU for two seconds. If the phone stops here, the GPU itself did it, and not an access of the CPU. */
+@@ -2820,12 +2832,178 @@ a540_first(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32_
+ 	return gr(gpu, R_CP_RB_RPTR) == rb_n;
+ }
+ 
++static void
++a540_stage_begin(unsigned stage, unsigned seconds)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
++	a540_substep('a');
++	__atomic_store_n(&sagit_gpu_stage, stage, __ATOMIC_RELAXED);
++	__atomic_store_n(&sagit_gpu_stage_deadline, deadline, __ATOMIC_RELEASE);
++}
++
++static bool
++a540_submit_stage(vm_offset_t gpu, vm_offset_t smmu, uint64_t fence,
++    volatile uint32_t *fv, uint32_t seq)
++{
++	a540_probe_fence(fence, seq);
++	flush_dcache64((addr64_t)(fence & ~(uint64_t)63u), 64, TRUE);
++	flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
++	a540_substep('b');
++	gw(gpu, R_CP_RB_WPTR, rb_n);
++
++	uint64_t deadline;
++	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++	a540_substep('c');
++	do {
++		uint32_t at = gr(gpu, R_CP_RB_RPTR);
++		flush_dcache64((addr64_t)(fence & ~(uint64_t)63u), 64, TRUE);
++		if (at == rb_n && *fv == seq) {
++			return smmu_clean(smmu, "stage completion") && gr(gpu, R_CP_HW_FAULT) == 0;
++		}
++		delay(20000);
++	} while (!sagit_gpu_dead && mach_absolute_time() < deadline);
++
++	printf("SAGIT GPU: stage fence %#x expected %#x, WPTR %u\n", *fv, seq, rb_n);
++	(void)smmu_clean(smmu, "stage timeout");
++	return false;
++}
++
++/* Reconfigure the same bank only with the ring caught up and VBIF drained. */
++static bool
++a540_hold_dma(vm_offset_t gpu)
++{
++	if (gr(gpu, R_CP_RB_RPTR) != rb_n || gr(gpu, R_CP_RB_WPTR) != rb_n) {
++		return false;
++	}
++	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0xf);
++	return poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0xf, 100);
++}
++
++static bool
++a540_resume_dma(vm_offset_t gpu, vm_offset_t smmu)
++{
++	CleanPoC_DcacheRegion((vm_offset_t)g_l1, A540_DMA_PAGE);
++	if (!smmu_tlb_cb0(smmu) || !smmu_clean(smmu, "DMA extension")) {
++		return false;
++	}
++	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0);
++	return poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0, 100);
++}
++
++static bool
++a540_stage_framebuffer(vm_offset_t gpu, vm_offset_t smmu, uint64_t source,
++    uint64_t fence, volatile uint32_t *fv)
++{
++	PE_Video video;
++	char root[16] = { 0 };
++	if (!PE_parse_boot_argn("rd", root, sizeof(root)) || strcmp(root, "md0") != 0 ||
++	    PE_current_console(&video) != 0 ||
++	    video.v_baseAddr != A540_PROBE_FRAMEBUFFER || video.v_depth != 32 ||
++	    video.v_width != A540_PROBE_FB_WIDTH || video.v_height != A540_PROBE_FB_HEIGHT ||
++	    video.v_rowBytes != A540_PROBE_FB_STRIDE) {
++		printf("SAGIT GPU: step 5 requires the SAGIT inherited console framebuffer and md0\n");
++		return false;
++	}
++
++	uint64_t first = A540_PROBE_FRAMEBUFFER + A540_PROBE_FB_Y * A540_PROBE_FB_STRIDE + A540_PROBE_FB_X * 4u;
++	uint64_t last = first + (A540_PROBE_HEIGHT - 1) * A540_PROBE_FB_STRIDE + A540_PROBE_ROW_BYTES;
++	uint64_t base = first & ~(uint64_t)(A540_DMA_PAGE - 1);
++	vm_offset_t mapped = ml_io_map(base, last - base);
++	if (!mapped || !a540_hold_dma(gpu)) {
++		return false;
++	}
++	for (unsigned y = 0; y < A540_PROBE_HEIGHT; y++) {
++		uint64_t row = first + y * A540_PROBE_FB_STRIDE;
++		uint64_t page = row & ~(uint64_t)(A540_DMA_PAGE - 1);
++		uint32_t len = (uint32_t)(row - page) + A540_PROBE_ROW_BYTES;
++		if (!a540_map_span(g_l1, page, len, true) || !a540_check_span(page, len, true)) {
++			return false;
++		}
++	}
++	if (!a540_resume_dma(gpu, smmu)) {
++		return false;
++	}
++	a540_probe_blit(source, first, A540_PROBE_FB_STRIDE);
++	if (!a540_submit_stage(gpu, smmu, fence, fv, 5)) {
++		return false;
++	}
++	uint32_t hash;
++	bool exact = a540_probe_pixels((volatile uint32_t *)(mapped + first - base), A540_PROBE_FB_STRIDE, &hash);
++	printf("SAGIT GPU: step 5 framebuffer x%u y%u %ux%u checksum %08x %s\n",
++	    A540_PROBE_FB_X, A540_PROBE_FB_Y, A540_PROBE_WIDTH, A540_PROBE_HEIGHT, hash,
++	    exact ? "PASSED" : "FAILED");
++	return exact;
++}
++
++static bool
++a540_followup(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch,
++    volatile uint32_t *sv, unsigned max_step)
++{
++	/* Leave room for all three fences without wrapping this one-shot ring. */
++	_Static_assert(13 + 4 + 3 * 6 + A540_PROBE_HEIGHT * (A540_PROBE_WIDTH + 3) +
++	    A540_PROBE_HEIGHT * A540_PROBE_WIDTH / 2 * 6 < RB_DWORDS, "diagnostic fits in the ring");
++	_Static_assert(A540_PROBE_BYTES + 4 <= A540_DMA_PAGE, "offscreen output and canary fit one DMA page");
++	_Static_assert(A540_PROBE_FB_X + A540_PROBE_WIDTH <= A540_PROBE_FB_WIDTH &&
++	    A540_PROBE_FB_Y + A540_PROBE_HEIGHT <= A540_PROBE_FB_HEIGHT &&
++	    (A540_PROBE_FB_X * 4u) % 8u == 0 && A540_PROBE_FB_STRIDE % 8u == 0 &&
++	    A540_PROBE_ROW_BYTES % 8u == 0 &&
++	    A540_PROBE_FB_STRIDE - A540_PROBE_ROW_BYTES >= A540_DMA_PAGE,
++	    "bounded aligned framebuffer rows with disjoint DMA page spans");
++
++	g_each_access = true;
++	a540_stage_begin(3, 5);
++	printf("SAGIT GPU: step 3 ring submission and fence\n");
++	a540_probe_marker(scratch + 4);
++	if (!a540_submit_stage(gpu, smmu, scratch + 8, &sv[2], 3) || sv[1] != A540_PROBE_MARKER) {
++		return false;
++	}
++	printf("SAGIT GPU: step 3 fence %u marker %08x PASSED\n", sv[2], sv[1]);
++	if (max_step == 3) {
++		return true;
++	}
++
++	a540_stage_begin(4, 5);
++	printf("SAGIT GPU: step 4 offscreen fill and CPU checksum\n");
++	vm_offset_t dest_va;
++	uint64_t dest = gpu_page(&dest_va);
++	if (dest < (4ull << 30) || dest > (6ull << 30) - A540_DMA_PAGE ||
++	    (dest & (A540_DMA_PAGE - 1)) || !a540_hold_dma(gpu) ||
++	    !a540_map_span(g_l1, dest, A540_DMA_PAGE, true) || !a540_check_span(dest, A540_DMA_PAGE, true) ||
++	    !a540_resume_dma(gpu, smmu)) {
++		return false;
++	}
++	volatile uint32_t *pixels = (volatile uint32_t *)dest_va;
++	for (unsigned i = 0; i < A540_DMA_PAGE / 4; i++) {
++		pixels[i] = A540_PROBE_CANARY;
++	}
++	flush_dcache64((addr64_t)dest, A540_DMA_PAGE, TRUE);
++	a540_probe_fill(dest);
++	if (!a540_submit_stage(gpu, smmu, scratch + 12, &sv[3], 4)) {
++		return false;
++	}
++	flush_dcache64((addr64_t)dest, A540_DMA_PAGE, TRUE);
++	uint32_t hash;
++	bool exact = a540_probe_pixels(pixels, A540_PROBE_ROW_BYTES, &hash);
++	for (unsigned i = A540_PROBE_BYTES / 4; i < A540_DMA_PAGE / 4; i++) {
++		exact = exact && pixels[i] == A540_PROBE_CANARY;
++	}
++	printf("SAGIT GPU: step 4 offscreen checksum %08x %s\n", hash, exact ? "PASSED" : "FAILED");
++	if (!exact || max_step == 4) {
++		return exact;
++	}
++
++	a540_stage_begin(5, 5);
++	printf("SAGIT GPU: step 5 bounded framebuffer blit\n");
++	return a540_stage_framebuffer(gpu, smmu, dest, scratch + 16, &sv[4]);
++}
++
+ /*
+  * SAGIT: the first jobs of the Adreno 540. Called by sagit_gpu.c while the GPU has power and runs at 19.2 MHz, and it takes the
+  * power away again afterwards. Order as in Linux (a5xx_hw_init): SMMU, command processor, signed shader, normal mode, jobs.
+  */
+ bool
+-sagit_gpu_jobs(bool first_only)
++sagit_gpu_jobs(bool first_only, unsigned max_step)
+ {
+ 	uint64_t pm4, pfp, x;
+ 	uint32_t pm4_len, pfp_len, n;
+@@ -2889,12 +3067,9 @@ sagit_gpu_jobs(bool first_only)
+ 		return false;
+ 	}
+ 	if (sagit_gpu_careful) {
+-		uint64_t deadline;
+-		clock_interval_to_deadline(24, NSEC_PER_SEC, &deadline);
+-		a540_substep('a');
++		a540_stage_begin(2, 24);
+ 		g_trace_smmu = smmu;
+ 		g_each_access = true;
+-		__atomic_store_n(&sagit_gpu_step2_deadline, deadline, __ATOMIC_RELEASE);
+ 	}
+ 	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);
+ 	if (!cp_setup(gpu, pm4, pfp) || (first_only && !a540_preflight(gpu, smmu, used, sizes))) {
+@@ -2923,17 +3098,19 @@ sagit_gpu_jobs(bool first_only)
+ 	fence_wait(scratch, sv, 0xc0ffee01);
+ 	bool clean = smmu_clean(smmu, "first command");
+ 	g_each_access = false;
+-	__atomic_store_n(&sagit_gpu_step2_deadline, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_gpu_stage_deadline, 0, __ATOMIC_RELEASE);
+ 	note(" cp %s %x", read ? "read" : "UNREAD", sv[0]);
+ 	g_trace = false;
+ 	printf("\nSAGIT GPU: the GPU %s its commands and wrote %08x: %s\n", read ? "read" : "did NOT read", sv[0], sv[0] == 0xc0ffee01 ? "THE GPU WORKS WITH ITS FIRMWARE" : "FAILED");
+ 	if (!read || !clean || sv[0] != 0xc0ffee01) {
+-		cp_state(gpu, "after the first command:");
++		if (!first_only) {
++			cp_state(gpu, "after the first command:");
++		}
+ 		goto out;
+ 	}
+ 
+ 	if (first_only) {
+-		ok = true;
++		ok = max_step == 2 || a540_followup(gpu, smmu, scratch, sv, max_step);
+ 		goto out;
+ 	}
+ 
+@@ -2974,7 +3151,7 @@ sagit_gpu_jobs(bool first_only)
+ 	ok = (blits & 3) == 3 && shaders == 3;
+ out:
+ 	g_each_access = false;
+-	__atomic_store_n(&sagit_gpu_step2_deadline, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_gpu_stage_deadline, 0, __ATOMIC_RELEASE);
+ 	if (sagit_gpu_dead) {
+ 		return false;
+ 	}
+-- 
+2.53.0
+
