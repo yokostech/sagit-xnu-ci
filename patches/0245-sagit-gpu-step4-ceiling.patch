@@ -1,0 +1,29 @@
+From 0ed637f1a890ef6bb64cb73621a41766391cb9d8 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sun, 6 Dec 2026 00:01:34 +0100
+Subject: [PATCH] Enable the offscreen fill after the handset ring test
+
+---
+ bsd/dev/sagit_gpu_probe.h | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu_probe.h b/bsd/dev/sagit_gpu_probe.h
+index 716aeab..095e23c 100644
+--- a/bsd/dev/sagit_gpu_probe.h
++++ b/bsd/dev/sagit_gpu_probe.h
+@@ -21,9 +21,9 @@
+ #define A540_PROBE_FB_X         516u
+ #define A540_PROBE_FB_Y         950u
+ 
+-/* The owner reported that g2c passed on the handset. Keep the two
+- * pixel stages locked pending a verified step 3 result and shutdown. */
+-#define A540_HANDSET_MAX_STEP   3u
++/* The owner reported that g3 step 3 passed on the handset. Keep the
++ * framebuffer stage locked pending a verified step 4 result and shutdown. */
++#define A540_HANDSET_MAX_STEP   4u
+ 
+ static unsigned
+ a540_probe_max_step(uint32_t requested, unsigned ceiling)
+-- 
+2.53.0
+

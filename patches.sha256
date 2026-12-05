@@ -245,3 +245,4 @@ cc2b9088a388826d7ece7fc3cfd8709637d1ea8a6678aa65c7f7e6510b8c2e4b  0239-sagit-inp
 dff6b1bdf7e030c0a041b7aab09cce36d1c675cd476ac2185a3e75f2d0daaa38  0242-sagit-gpu-preflight.patch
 b4867de379386f4e721a202fafa353577f76ceb1f36e3c67328b00ef62893232  0243-sagit-gpu-staged-cp-pixels.patch
 7144206c93aa352401e0374ca77a0f2e20f3b8c85c1b9a36dcfc637bbb679b43  0244-sagit-gpu-step3-ceiling.patch
+33fbedef96b077978d441ac99d40e83391e726eeb89b64d4ab8cb699d189a5ae  0245-sagit-gpu-step4-ceiling.patch
