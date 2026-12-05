@@ -1,0 +1,207 @@
+SAGIT: sagit_gpu=3, the GPU jobs of sagit_gpu=2 with a core reset first and with the command processor started in small steps, so that the last line names the access that stops the phone.
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 14f33b2..2939a55 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -25,6 +25,7 @@ bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);
+ bool sagit_gfx_supply(bool on);                 /* sweet_keys.c */
+ bool sagit_gpu_jobs(void);                      /* sweet_gpu.c */
+ extern char sagit_gpu_note[640];
++extern bool sagit_gpu_careful;
+ int sagit_temp_now(void);                       /* sagit_thermal.c: tenths of a degree, 0 = unknown */
+ void sagit_gpu_init(void);
+ 
+@@ -223,7 +224,8 @@ gpu_thread(void *arg, wait_result_t result)
+ 	uint32_t khz = (uint32_t)((uint64_t)(b - a) * 1000000ull / ns);
+ 	printf("SAGIT GPU: status %#x, bus interface version %#x, its own counter %u -> %u: %u kHz\n", status, vbif, a, b, khz);
+ 	bool ok = vbif != 0 && vbif != 0xffffffffu && khz > 19000 && khz < 19400;
+-	if (level == 2) {
++	if (level >= 2) {
++		sagit_gpu_careful = level == 3;
+ 		bool jobs = false;
+ 		if (ok) {
+ 			uint32_t m0 = rd(gcc, 0x010), m1 = rd(gcc46, 0x040);
+@@ -269,7 +271,7 @@ sagit_gpu_init(void)
+ 	uint32_t on = 0;
+ 	thread_t thread;
+ 
+-	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && (on == 1 || on == 2) && (level = on) &&
++	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && on >= 1 && on <= 3 && (level = on) &&
+ 	    kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 6419875..7aba7e3 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -497,6 +497,7 @@ cp_state(vm_offset_t gpu, const char *when)
+ 
+ static uint64_t *g_l1, g_l1_pa;  /* context bank 0 L1 table (64 x 1 GB) */
+ static uint32_t g_slot = ~0u;    /* A540: the SMMU entry of stream 0 */
++bool sagit_gpu_careful;         /* sagit_gpu=3: reset the core first, and start the command processor in small steps */
+ 
+ static bool
+ smmu_identity(vm_offset_t smmu)
+@@ -2457,6 +2458,113 @@ a540_stop(vm_offset_t gpu, vm_offset_t smmu)
+ 	return ok;
+ }
+ 
++/* Nothing touches the GPU for two seconds. If the phone stops here, the GPU itself did it, and not an access of the CPU. */
++static void
++a540_quiet(const char *what)
++{
++	printf("SAGIT GPU: %s. Now 2 s without any access\n", what);
++	gpu_sleep(2);
++	printf("SAGIT GPU: the phone still runs\n");
++}
++
++/*
++ * The core's reset, before its memory access is set up: stop the command processor, let the bus interface finish, reset.
++ * The GPU has just been switched on and has never had a command, so there is nothing to lose.
++ */
++static bool
++a540_reset(vm_offset_t gpu)
++{
++	printf("SAGIT GPU: step 0a, inner blocks on\n");
++	gpu_sleep(1);
++	gw(gpu, R_GPMU_RBCCU_POWER_CNTL, 0x778000);
++	bool on = poll(gpu, R_GPMU_RBCCU_PWR_CLK_STATUS * 4, 1u << 20, 1u << 20, 1);
++	gw(gpu, R_GPMU_SP_POWER_CNTL, 0x778000);
++	on = poll(gpu, R_GPMU_SP_PWR_CLK_STATUS * 4, 1u << 20, 1u << 20, 1) && on;
++	printf("SAGIT GPU: step 0b, as found: engines %#x, bus stop %#x/%#x, status %#x\n", gr(gpu, R_CP_PFP_ME_CNTL),
++	    gr(gpu, R_VBIF_XIN_HALT_CTRL0), gr(gpu, R_VBIF_XIN_HALT_CTRL1), gr(gpu, R_RBBM_STATUS));
++	gw(gpu, 0x0038, 0);                             /* RBBM_INT_0_MASK: no interrupts */
++	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);
++	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0xf);
++	bool idle = poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0xf, 100);
++	uint32_t halt = gr(gpu, R_CP_PFP_ME_CNTL);
++	printf("SAGIT GPU: step 0c, engines %#x, bus interface %s, now the reset\n", halt, idle ? "idle" : "NOT idle");
++	note("reset %x %d", halt, idle);
++	if (!on || !idle || (halt & 0x303) != 0x303) {
++		return false;
++	}
++	gpu_sleep(1);
++	gw(gpu, 0x0043, 1);                             /* RBBM_SW_RESET_CMD */
++	(void)gr(gpu, 0x0043);
++	delay(1000);
++	gw(gpu, 0x0043, 0);
++	delay(1000);
++	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);
++	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0xf);
++	idle = poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0xf, 100);
++	uint32_t left = gr(gpu, 0x0043);
++	printf("SAGIT GPU: step 0d, reset done (%#x), engines %#x, bus interface %s, status %#x\n", left,
++	    gr(gpu, R_CP_PFP_ME_CNTL), idle ? "idle" : "NOT idle", gr(gpu, R_RBBM_STATUS));
++	return idle && left == 0;
++}
++
++/* The first start of the command processor, one access at a time. The same commands as without it. */
++static bool
++a540_first(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32_t *sv)
++{
++	static const uint32_t init[8] = { 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0 };         /* as in sagit_gpu_jobs() */
++	gw(gpu, 0x002f, 0x4000ffff);                    /* RBBM_INTERFACE_HANG_INT_CNTL */
++	gw(gpu, R_CP_RB_WPTR, 0);
++	printf("SAGIT GPU: step 2a, engines %#x status %#x read %u write %u fault %#x\n", gr(gpu, R_CP_PFP_ME_CNTL),
++	    gr(gpu, R_RBBM_STATUS), gr(gpu, R_CP_RB_RPTR), gr(gpu, R_CP_RB_WPTR), gr(gpu, R_CP_HW_FAULT));
++	printf("SAGIT GPU: step 2b, now the bus interface may work\n");
++	gpu_sleep(1);
++	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0);
++	a540_quiet("step 2b done");
++	printf("SAGIT GPU: step 2c, now the engines start, without a command\n");
++	gpu_sleep(1);
++	gw(gpu, R_CP_PFP_ME_CNTL, 0);
++	a540_quiet("step 2c done");
++	printf("SAGIT GPU: step 2d, now reading the SMMU\n");
++	gpu_sleep(1);
++	bool clean = smmu_clean(smmu, "step 2d");
++	printf("SAGIT GPU: step 2e, memory access %s, now reading the GPU\n", clean ? "clean" : "REFUSED");
++	gpu_sleep(1);
++	uint32_t st = gr(gpu, R_RBBM_STATUS), hf = gr(gpu, R_CP_HW_FAULT);
++	printf("SAGIT GPU: step 2f, status %#x fault %#x, now the first packet\n", st, hf);
++	note(" 2f %x %x", st, hf);
++	gpu_sleep(1);
++	if (!clean) {
++		return false;
++	}
++	emit(pkt7(CP_ME_INIT, 8));
++	for (int i = 0; i < 8; i++) {
++		emit(init[i]);
++	}
++	flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
++	gw(gpu, R_CP_RB_WPTR, rb_n);
++	a540_quiet("step 2f done");
++	clean = smmu_clean(smmu, "step 2g");
++	uint32_t at = gr(gpu, R_CP_RB_RPTR);
++	st = gr(gpu, R_RBBM_STATUS);
++	hf = gr(gpu, R_CP_HW_FAULT);
++	printf("SAGIT GPU: step 2g, read %u of %u, status %#x fault %#x, now a write to memory\n", at, rb_n, st, hf);
++	note(" 2g %u/%u %x %x", at, rb_n, st, hf);
++	gpu_sleep(1);
++	if (!clean || at != rb_n) {
++		return false;
++	}
++	emit(pkt7(CP_MEM_WRITE, 3));
++	emit((uint32_t)scratch);
++	emit((uint32_t)(scratch >> 32));
++	emit(0xc0ffee01);
++	flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
++	gw(gpu, R_CP_RB_WPTR, rb_n);
++	a540_quiet("step 2g done");
++	flush_dcache64((addr64_t)scratch, 64, TRUE);
++	printf("SAGIT GPU: step 2h, memory has %08x\n", sv[0]);
++	return gr(gpu, R_CP_RB_RPTR) == rb_n;
++}
++
+ /*
+  * SAGIT: the first jobs of the Adreno 540. Called by sagit_gpu.c while the GPU has power and runs at 19.2 MHz, and it takes the
+  * power away again afterwards. Order as in Linux (a5xx_hw_init): SMMU, command processor, signed shader, normal mode, jobs.
+@@ -2496,6 +2604,10 @@ sagit_gpu_jobs(void)
+ 	flush_dcache64((addr64_t)pfp, pfp_len, TRUE);
+ 	flush_dcache64((addr64_t)scratch, PAGE_SIZE, TRUE);
+ 
++	if (sagit_gpu_careful && !a540_reset(gpu)) {
++		printf("SAGIT GPU: the reset did NOT work, no job is started\n");
++		return false;
++	}
+ 	printf("SAGIT GPU: step 1 of 5, now the GPU's memory access (SMMU)\n");
+ 	gpu_sleep(2);
+ 	if (!smmu_a540(smmu)) {
+@@ -2508,19 +2620,24 @@ sagit_gpu_jobs(void)
+ 	}
+ 	printf("SAGIT GPU: step 2 of 5, now the firmware (%u and %u bytes) and the first command\n", pm4_len, pfp_len);
+ 	gpu_sleep(3);
+-	emit(pkt7(CP_ME_INIT, 8));
+-	static const uint32_t init[8] = { 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0 };         /* no workarounds on the A540 */
+-	for (int i = 0; i < 8; i++) {
+-		emit(init[i]);
+-	}
+-	emit(pkt7(CP_MEM_WRITE, 3));
+-	emit((uint32_t)scratch);
+-	emit((uint32_t)(scratch >> 32));
+-	emit(0xc0ffee01);
+-	flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);       /* complete in memory before the engine starts */
+-	gw(gpu, R_CP_PFP_ME_CNTL, 0);
+-	bool read = kick(gpu);
+ 	volatile uint32_t *sv = (volatile uint32_t *)scratch_va;
++	bool read;
++	if (sagit_gpu_careful) {
++		read = a540_first(gpu, smmu, scratch, sv);
++	} else {
++		static const uint32_t init[8] = { 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0 };         /* no workarounds on the A540 */
++		emit(pkt7(CP_ME_INIT, 8));
++		for (int i = 0; i < 8; i++) {
++			emit(init[i]);
++		}
++		emit(pkt7(CP_MEM_WRITE, 3));
++		emit((uint32_t)scratch);
++		emit((uint32_t)(scratch >> 32));
++		emit(0xc0ffee01);
++		flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);       /* complete in memory before the engine starts */
++		gw(gpu, R_CP_PFP_ME_CNTL, 0);
++		read = kick(gpu);
++	}
+ 	fence_wait(scratch, sv, 0xc0ffee01);
+ 	bool clean = smmu_clean(smmu, "first command");
+ 	note(" cp %s %x", read ? "read" : "UNREAD", sv[0]);
