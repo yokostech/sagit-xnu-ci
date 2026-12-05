@@ -1,0 +1,356 @@
+From 6344ba5d78ed785e0112ba352782eaecf92c199d Mon Sep 17 00:00:00 2001
+From: agent <agent@localhost>
+Date: Sat, 5 Dec 2026 12:52:18 +0100
+Subject: [PATCH] Expose opt-in SAGIT GPU discovery and center sensor
+ diagnostics
+
+---
+ bsd/dev/sagit_gpu.c                   | 38 ++++++++++++--
+ bsd/dev/sweet_perf.c                  | 29 +++++++++--
+ bsd/dev/sweet_touch.c                 | 35 +++++++++++++
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 75 ++++++++++++++++++++++++++-
+ 4 files changed, 167 insertions(+), 10 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 79f5d45..5c2d45f 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -45,6 +45,9 @@ static unsigned resources;
+ static uint32_t xo_was, cx_was, m0_was, m1_was;
+ int sagit_temp_now(void);                       /* sagit_thermal.c: tenths of a degree, 0 = unknown */
+ void sagit_gpu_init(void);
++bool sagit_gpu_diag_ready(void);
++void sagit_gpu_diag_result(uint32_t vbif, uint32_t khz, bool answers, bool off);
++static bool gpu_diag;
+ 
+ /* GCC 0x71000, GPUCC 0, GPUCC 0x1000, GPU 0, GPU 0xc000, GCC 0x46000, GPU memory timing. Not const and not static: the VM test points them at plain memory. */
+ uint32_t sagit_gpupwr_pa[7] = { 0x00171000u, 0x05065000u, 0x05066000u, 0x05000000u, 0x0500c000u, 0x00146000u, 0x01fcf000u };
+@@ -284,6 +287,9 @@ guard_thread(void *arg, wait_result_t result)
+ 				    rail_off ? "off" : "UNCONFIRMED");
+ 				off = false;
+ 			}
++			if (gpu_diag) {
++				sagit_gpu_diag_result(0, 0, false, off);
++			}
+ 			printf("SAGIT GPU: RESULT: WATCHDOG %s 2%c last %c%04x, shutdown %s\n",
+ 			    expired ? "deadline" : "stall", step ? step : '-', (char)(last >> 24),
+ 			    last & 0xffffffu, off ? "verified" : "UNCONFIRMED");
+@@ -309,12 +315,32 @@ gpu_thread(void *arg, wait_result_t result)
+ 	const bool first_only = level == 4;
+ 	const char *status = "probe refused";
+ 	bool ok = false, jobs = false, off = false;
++	uint32_t vbif = 0, khz = 0;
+ 	gpu_ms(15000);                                  /* after the other boot messages */
+ 	uint32_t rw = 0;
+ 	if (PE_parse_boot_argn("ufsrw", &rw, sizeof(rw)) && rw) {
+ 		status = "refused storage-write mode";
+ 		goto finish;
+ 	}
++	if (gpu_diag) {
++		if (level != 1) {
++			status = "combined image requires register-only GPU mode";
++			goto finish;
++		}
++		bool ready = false;
++		for (unsigned i = 0; i < 420; ++i) {
++			if (sagit_gpu_diag_ready()) {
++				ready = true;
++				break;
++			}
++			gpu_ms(1000);
++		}
++		if (!ready) {
++			status = "IOKit match or framebuffer unavailable";
++			goto finish;
++		}
++		gpu_ms(3000);
++	}
+ 	gcc = ml_io_map(sagit_gpupwr_pa[0], 0x1000);
+ 	cc0 = ml_io_map(sagit_gpupwr_pa[1], 0x1000);
+ 	cc1 = ml_io_map(sagit_gpupwr_pa[2], 0x1000);
+@@ -333,7 +359,7 @@ gpu_thread(void *arg, wait_result_t result)
+ 		status = "temperature outside allowed range";
+ 		goto finish;
+ 	}
+-	sagit_gpu_careful = level >= 3;
++	sagit_gpu_careful = level >= 3 || gpu_diag;
+ 	if (sagit_gpu_careful) {
+ 		thread_t guard;
+ 		if (kernel_thread_start(guard_thread, NULL, &guard) != KERN_SUCCESS) {
+@@ -353,7 +379,7 @@ gpu_thread(void *arg, wait_result_t result)
+ 		goto finish;
+ 	}
+ 	uint32_t rbbm = rd(gpu0, 0x4f5 * 4);
+-	uint32_t vbif = rd(gpu3, 0);
++	vbif = rd(gpu3, 0);
+ 	uint32_t counter = rd(gpu0, 0x4d2 * 4);
+ 	uint64_t t0 = mach_absolute_time(), ns;
+ 	gpu_ms(100);
+@@ -362,7 +388,7 @@ gpu_thread(void *arg, wait_result_t result)
+ 	}
+ 	uint32_t b = rd(gpu0, 0x4d2 * 4);
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	uint32_t khz = ns ? (uint32_t)((uint64_t)(b - counter) * 1000000ull / ns) : 0;
++	khz = ns ? (uint32_t)((uint64_t)(b - counter) * 1000000ull / ns) : 0;
+ 	printf("SAGIT GPU: status %#x, bus interface version %#x, its own counter %u -> %u: %u kHz\n",
+ 	    rbbm, vbif, counter, b, khz);
+ 	ok = vbif != 0 && vbif != 0xffffffffu && khz > 19000 && khz < 19400;
+@@ -392,6 +418,9 @@ finish:
+ 	__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
+ 	off = gpu_off(false);
+ 	__atomic_store_n(&jobs_over, true, __ATOMIC_RELEASE);
++	if (gpu_diag) {
++		sagit_gpu_diag_result(vbif, khz, ok, off);
++	}
+ 	printf("SAGIT GPU: RESULT: %s; shutdown %s\n", status, off ? "verified" : "UNCONFIRMED");
+ 	if (level >= 2) {
+ 		for (unsigned i = 0; i < 36; ++i) {
+@@ -408,9 +437,10 @@ out:
+ void
+ sagit_gpu_init(void)
+ {
+-	uint32_t on = 0;
++	uint32_t on = 0, diag = 0;
+ 	thread_t thread;
+ 
++	gpu_diag = PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1;
+ 	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && on >= 1 && on <= 4) {
+ 		level = on;
+ 		if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index b6659aa..54dc750 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -631,6 +631,9 @@ static LCK_MTX_DECLARE(sagit_input_trace_lock, &sagit_input_trace_group);
+ static char input_trace[INPUT_ROWS][OV_COLS + 1];
+ static uint32_t input_seq;
+ static int sagit_input_trace_on;
++static bool sagit_hwdiag;
++uint32_t sagit_center_snapshot(void);
++const char *sagit_gpu_diag_line(void);
+ 
+ void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
+ 
+@@ -655,7 +658,21 @@ static void
+ sagit_input_overlay(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+-	const char *rows[INPUT_ROWS + 1] = {"SAGIT INPUT  F12 touch / F1A front keys / PMIC keys"};
++	const char *rows[INPUT_ROWS + 3];
++	char center[OV_COLS + 1];
++	uint32_t offset = 1;
++	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
++	if (sagit_hwdiag) {
++		uint32_t state = sagit_center_snapshot();
++		rows[offset++] = sagit_gpu_diag_line();
++		if (state >> 31) {
++			snprintf(center, sizeof(center), "Center FPC IRQ121 %u | edges %u | observer only",
++			    state & 1u, (state & 0x7fffffffu) >> 1);
++		} else {
++			strlcpy(center, "Center FPC IRQ121 unavailable | observer only", sizeof(center));
++		}
++		rows[offset++] = center;
++	}
+ 	lck_mtx_lock(&sagit_input_trace_lock);
+ 	uint32_t n = MIN(input_seq, INPUT_ROWS);
+ 	for (uint32_t i = 0; i < n; ++i) {
+@@ -663,9 +680,9 @@ sagit_input_overlay(void)
+ 	}
+ 	lck_mtx_unlock(&sagit_input_trace_lock);
+ 	for (uint32_t i = 0; i < INPUT_ROWS; ++i) {
+-		rows[i + 1] = text[i];
++		rows[i + offset] = text[i];
+ 	}
+-	sagit_overlay(rows, INPUT_ROWS + 1);
++	sagit_overlay(rows, INPUT_ROWS + offset);
+ }
+ 
+ static void
+@@ -697,7 +714,7 @@ sagit_top_thread(void *arg, wait_result_t result)
+ 	(void)result;
+ 	int overlay = 0;
+ 	(void)PE_parse_boot_argn("sagit_overlay", &overlay, sizeof(overlay));
+-	if (overlay == 2) {
++	if (overlay == 2 || sagit_hwdiag) {
+ 		for (;;) {
+ 			sagit_input_overlay();
+ 			perf_wait(1);
+@@ -751,7 +768,9 @@ sweet_perf_init(void)
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;
+ 	(void)PE_parse_boot_argn("sagit_overlay", &overlay, sizeof(overlay));
+-	sagit_input_trace_on = overlay == 2;
++	uint32_t diag = 0;
++	sagit_hwdiag = PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1;
++	sagit_input_trace_on = overlay == 2 || sagit_hwdiag;
+ 	if (PE_parse_boot_argn("sagit_top", &top, sizeof(top)) && top > 0 &&
+ 	    kernel_thread_start(sagit_top_thread, (void *)(uintptr_t)top, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index f7ce6c6..2dc8441 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -651,6 +651,33 @@ touch_poll(void)
+ 	return 0;
+ }
+ 
++/* Stock GPIO121 is a sensor notification line. Polling its inherited state
++ * must never arm it, clear it or turn an edge into a Home report. */
++uint32_t sagit_center_gpio_pa = 0x03d79000u;
++static uint32_t sagit_center_state;
++uint32_t sagit_center_snapshot(void);
++
++uint32_t
++sagit_center_snapshot(void)
++{
++	return __atomic_load_n(&sagit_center_state, __ATOMIC_ACQUIRE);
++}
++
++static void
++sagit_center_sample(vm_offset_t gpio)
++{
++	if (!gpio) {
++		return;
++	}
++	uint32_t level = touch_rd(gpio, 4) & 1u;
++	uint32_t previous = __atomic_load_n(&sagit_center_state, __ATOMIC_RELAXED);
++	uint32_t state = 0x80000000u | (previous & 0x7ffffffeu) | level;
++	if ((previous >> 31) && ((previous ^ level) & 1u)) {
++		state += 2;
++	}
++	__atomic_store_n(&sagit_center_state, state, __ATOMIC_RELEASE);
++}
++
+ static void
+ touch_thread(void *arg, wait_result_t result)
+ {
+@@ -660,11 +687,18 @@ touch_thread(void *arg, wait_result_t result)
+ 	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
+ 	printf("SWEET TOUCH: starting in %u s\n", delay_s);
+ 	touch_wait(delay_s * 1000u);
++	uint32_t diag = 0;
++	vm_offset_t center = 0;
++	if (sagit_touch && PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1) {
++		center = ml_io_map(sagit_center_gpio_pa, 0x1000);
++		sagit_center_sample(center);
++	}
+ 	int test = 0;
+ 	(void)PE_parse_boot_argn("sagit_touchtest", &test, sizeof(test));
+ 	if (test) {
+ 		printf("SAGIT TOUCH: TEST, no hardware is used\n");
+ 		for (uint32_t seen = sagit_touch_fake[0];;) {
++			sagit_center_sample(center);
+ 			if (sagit_touch_fake[0] != seen) {
+ 				seen = sagit_touch_fake[0];
+ 				int x[TOUCH_MAX] = { (int)sagit_touch_fake[2], (int)sagit_touch_fake[4] };
+@@ -776,6 +810,7 @@ found:
+ 	printf("SWEET TOUCH: running, %s on attention gpio%u\n", touch_irq_on ? "interrupt" : "poll 10 ms", TOUCH_ATTN);
+ 	unsigned errors = 0, ticks = 0;
+ 	for (;;) {
++		sagit_center_sample(center);
+ 		/*
+ 		 * Attention is low while a report is pending. Polling: look every
+ 		 * 10 ms, read anyway every 200 ms. Interrupt: woken by it, or read
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a17bf39..f26ca35 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -388,6 +388,78 @@ static uint32_t sagit_overlay_rows;     /* panel rows at the top that belong to
+ extern "C" unsigned char iso_font[256 * 16];    /* osfmk/console, bit 0 is the left pixel */
+ extern "C" void sagit_overlay(const char *const *lines, uint32_t count);
+ 
++/* A board-specific registry node for discovery and probe status. It offers
++ * no accelerator class, command queues, client or display ownership. */
++static IOService *sagit_gpu_nub;
++static const char *sagit_gpu_diag_status = "Adreno 540 | waiting for IOKit";
++
++static void
++sagit_gpu_publish_nub(IOService *provider)
++{
++	uint32_t diag = 0;
++	if (!sweet_fbcon_inherited() || !PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) || diag != 1) {
++		return;
++	}
++	IOService *nub = OSTypeAlloc(IOService);
++	if (nub == NULL || !nub->init() || !nub->attach(provider)) {
++		OSSafeReleaseNULL(nub);
++		__atomic_store_n(&sagit_gpu_diag_status, "Adreno 540 | IOKit registration failed", __ATOMIC_RELEASE);
++		return;
++	}
++	nub->setName("SagitAdreno540");
++	nub->setProperty("SagitGPUModel", "Qualcomm Adreno 540");
++	nub->setProperty("SagitGPUAccelerated", false);
++	nub->setProperty("SagitGPUProbeStatus", "awaiting register probe");
++	__atomic_store_n(&sagit_gpu_nub, nub, __ATOMIC_RELEASE);
++	nub->registerService();
++}
++
++extern "C" bool
++sagit_gpu_diag_ready(void)
++{
++	IOService *nub = __atomic_load_n(&sagit_gpu_nub, __ATOMIC_ACQUIRE);
++	if (nub == NULL || __atomic_load_n(&sweet_fb_stat_presents, __ATOMIC_RELAXED) == 0) {
++		return false;
++	}
++	OSDictionary *matching = IOService::nameMatching("SagitAdreno540");
++	if (matching == NULL) {
++		return false;
++	}
++	IOService *found = IOService::copyMatchingService(matching);
++	matching->release();
++	bool matched = found == nub;
++	OSSafeReleaseNULL(found);
++	if (!matched) {
++		return false;
++	}
++	IOLog("SAGIT K19: IOKit name match SagitAdreno540 after framebuffer present\n");
++	__atomic_store_n(&sagit_gpu_diag_status, "Adreno 540 | IOKit matched | probe pending", __ATOMIC_RELEASE);
++	return true;
++}
++
++extern "C" const char *
++sagit_gpu_diag_line(void)
++{
++	return __atomic_load_n(&sagit_gpu_diag_status, __ATOMIC_ACQUIRE);
++}
++
++extern "C" void
++sagit_gpu_diag_result(uint32_t vbif, uint32_t khz, bool answers, bool off)
++{
++	IOService *nub = __atomic_load_n(&sagit_gpu_nub, __ATOMIC_ACQUIRE);
++	if (nub != NULL) {
++		nub->setProperty("SagitGPUVBIFVersion", vbif, 32);
++		nub->setProperty("SagitGPUCounterKHz", khz, 32);
++		nub->setProperty("SagitGPUProbeStatus", answers ? "registers answered" : "no verified answer");
++		nub->setProperty("SagitGPUShutdownVerified", off);
++	}
++	const char *status = !off ? "Adreno 540 | shutdown UNCONFIRMED" :
++	    answers ? "Adreno 540 | IOKit matched | answered | off" :
++	    "Adreno 540 | no GPU answer | shutdown complete";
++	__atomic_store_n(&sagit_gpu_diag_status, status, __ATOMIC_RELEASE);
++	IOLog("SAGIT K19: %s\n", status);
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -466,6 +538,7 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
++	sagit_gpu_publish_nub(this);
+ 	int accel = 1;
+ 	PE_parse_boot_argn("sweetaccel", &accel, sizeof(accel));
+ 	IOAcceleratorES *es = accel ? OSTypeAlloc(IOAcceleratorES) : NULL;
+@@ -883,7 +956,7 @@ AppleCLCD::presentPending(void)
+ 	present(rec);
+ 	fLastPresent = t0;
+ 	sweet_fb_stat_present_abs += mach_absolute_time() - t0;
+-	sweet_fb_stat_presents++;
++	__atomic_add_fetch(&sweet_fb_stat_presents, 1, __ATOMIC_RELAXED);
+ }
+ 
+ void
+-- 
+2.53.0
+
