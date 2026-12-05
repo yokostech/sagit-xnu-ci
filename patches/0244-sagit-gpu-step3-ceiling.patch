@@ -1,0 +1,29 @@
+From 1637f15bdab1bb5f949120a383af50a9216d6beb Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 5 Dec 2026 19:10:40 +0100
+Subject: [PATCH] Enable the stage 3 ring test after the handset report
+
+---
+ bsd/dev/sagit_gpu_probe.h | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu_probe.h b/bsd/dev/sagit_gpu_probe.h
+index 0b73609..716aeab 100644
+--- a/bsd/dev/sagit_gpu_probe.h
++++ b/bsd/dev/sagit_gpu_probe.h
+@@ -21,9 +21,9 @@
+ #define A540_PROBE_FB_X         516u
+ #define A540_PROBE_FB_Y         950u
+ 
+-/* A rebuilt image can raise this ceiling after the owner records g2c's
+- * first command and verified shutdown on the handset. */
+-#define A540_HANDSET_MAX_STEP   2u
++/* The owner reported that g2c passed on the handset. Keep the two
++ * pixel stages locked pending a verified step 3 result and shutdown. */
++#define A540_HANDSET_MAX_STEP   3u
+ 
+ static unsigned
+ a540_probe_max_step(uint32_t requested, unsigned ceiling)
+-- 
+2.53.0
+
