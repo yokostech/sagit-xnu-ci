@@ -1,0 +1,184 @@
+From 1df58d29f01fa15f82420caf28e2d6a8b45e5985 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sun, 6 Dec 2026 14:37:34 +0100
+Subject: [PATCH] Select the compositor adapter and attribute presented
+ surfaces to completed writes
+
+---
+ bsd/dev/sweet_gpu.c                   |  4 +++-
+ bsd/kern/kern_exec.c                  |  9 ++++---
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 34 +++++++++++++++++++++++++++
+ iokit/Kernel/arm/SweetGPU.cpp         | 19 +++++----------
+ 4 files changed, 49 insertions(+), 17 deletions(-)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 5376369..25c3998 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -3130,7 +3130,9 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 		return false;
+ 	}
+ 	static const struct { uint32_t base, log_words; } deny[] = {
+-		{0, 13}, {0x3000, 12}, {0x4000, 14}, {0xf000, 12}, {0x10000, 16}
++		{0, 11}, {0x800, 9}, {0xa00, 8}, {0xb00, 6}, {0xb40, 5},
++		{0xcc0, 1}, {0xcf0, 1}, {0xe68, 3}, {0xe70, 4}, {0xe80, 4},
++		{0x3000, 12}, {0x4000, 14}, {0x8000, 14}, {0xf000, 12}, {0x10000, 16}
+ 	};
+ 	if (!a540_hold_dma(gpu)) {
+ 		sagit_renderer_retire("VBIF drain failed");
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index bdfc887..1cf3151 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -504,16 +504,19 @@ sweet_exec_env(struct image_params *imgp, int ptr_size)
+ 	if (state == 0) {
+ 		state = PE_parse_boot_argn("sweetenv", spec, sizeof(spec)) && spec[0] ? 2 : 1;
+ 	}
+-	if (state != 2) {
+-		return 0;
+-	}
+ 	const char *path = imgp->ip_strings + strlen("executable_path="), *base = path;
+ 	for (const char *c = path; *c; c++) {
+ 		if (*c == '/') {
+ 			base = c + 1;
+ 		}
+ 	}
++	extern bool sagit_renderer;
+ 	const char *entry = spec;
++	if (sagit_renderer && !strcmp(path, "/usr/libexec/backboardd")) {
++		entry = "backboardd:DYLD_INSERT_LIBRARIES=/usr/lib/sagit-gles.dylib";
++	} else if (state != 2) {
++		return 0;
++	}
+ 	for (;;) {
+ 		size_t n = 0;
+ 		while (entry[n] && entry[n] != ':' && entry[n] != ';') {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 28a8345..4e8a9c6 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -399,6 +399,9 @@ static struct {
+ 	bool answers, attempted, off;
+ } sagit_gpu_result;
+ 
++static uint64_t renderer_frames, renderer_last, renderer_ms;
++static bool last_frame_gpu;
++
+ static void
+ sagit_gpu_publish_nub(IOService *provider)
+ {
+@@ -447,6 +450,24 @@ sagit_gpu_diag_lines(char *registry, char *probe, size_t size)
+ 	}
+ 	const char *match = sagit_gpu_nub_matched ? "matched" :
+ 	    __atomic_load_n(&sagit_gpu_nub_failed, __ATOMIC_ACQUIRE) ? "publish failed" : "pending";
++	if (sagit_renderer) {
++		uint64_t frames = __atomic_load_n(&renderer_frames, __ATOMIC_ACQUIRE);
++		snprintf(registry, size, "renderer %s | frames %llu | %llu ms/frame | faults %u",
++		    __atomic_load_n(&last_frame_gpu, __ATOMIC_RELAXED) ? "GPU" : "CPU", frames,
++		    __atomic_load_n(&renderer_ms, __ATOMIC_RELAXED), __atomic_load_n(&sagit_renderer_faults, __ATOMIC_RELAXED));
++		const char *reason = __atomic_load_n(&sagit_renderer_reason, __ATOMIC_ACQUIRE);
++		const char *power = "";
++		if (__atomic_load_n(&sagit_gpu_result_state, __ATOMIC_ACQUIRE) == 2) {
++			power = !sagit_gpu_result.attempted ? " | never powered" : sagit_gpu_result.off ? " | off verified" : " | off unverified";
++			if (nub && !sagit_gpu_result_published) {
++				nub->setProperty("SagitGPUProbeStatus", reason);
++				sagit_gpu_result_published = true;
++			}
++		}
++		snprintf(probe, size, "%s%s", sagit_renderer_live() && frames &&
++		    __atomic_load_n(&last_frame_gpu, __ATOMIC_RELAXED) ? "Mesa A540" : reason, power);
++		return;
++	}
+ 	if (__atomic_load_n(&sagit_gpu_result_state, __ATOMIC_ACQUIRE) != 2) {
+ 		snprintf(registry, size, "Adreno 540 | IOKit %s", match);
+ 		strlcpy(probe, "GPU probe | waiting for early diagnostic", size);
+@@ -1067,6 +1088,7 @@ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	bool copied = false, rendered = false;
+ 
+ 	if (fScaled && !fGpuTried && sweet_gpu_ready()) {
+ 		fGpuTried = true;
+@@ -1182,6 +1204,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 				}
+ 			}
+ 		} else if (src != 0 && bpe == 4 && fScaled) {
++			copied = true;
++			if (sagit_renderer && __atomic_exchange_n(&s->rendererFence, 0, __ATOMIC_ACQ_REL)) {
++				rendered = true;
++			}
+ 			blitScaled(src + s->offset, s->bytesPerRow, sx, sy, dx, dy, w, h);
+ 		} else if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+@@ -1192,6 +1218,14 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		s->release();
+ 	}
++	if (sagit_renderer && copied) {
++		uint64_t now = mach_absolute_time(), ns = 0;
++		if (renderer_last) { absolutetime_to_nanoseconds(now - renderer_last, &ns); }
++		renderer_last = now;
++		__atomic_store_n(&renderer_ms, ns / NSEC_PER_MSEC, __ATOMIC_RELAXED);
++		__atomic_store_n(&last_frame_gpu, rendered && sagit_renderer_live(), __ATOMIC_RELAXED);
++		__atomic_add_fetch(&renderer_frames, 1, __ATOMIC_RELEASE);
++	}
+ 	if (fGpu && !fGpuTest) {
+ 		static uint32_t flips;
+ 		if (flips++ < 3) {
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 5b001e9..43d60ae 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -499,7 +499,7 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 		for (uint32_t j = 0; j < h.nr_ibs; ++j) {
+ 			bool found = false;
+ 			for (uint32_t k = 0; k < h.nr_bos && !found; ++k) {
+-				struct sweet_gpu_bo *b = bo(handles[k]);
++				struct sweet_gpu_bo *b = bo(fRenderer ? handles[k] & 0x7fffffffu : handles[k]);
+ 				uint64_t bytes = (uint64_t)ib[j].dwords * 4;
+ 				found = b && !b->surface && bytes && bytes <= b->size && ib[j].iova >= b->iova &&
+ 				    ib[j].iova - b->iova <= b->size - bytes;
+@@ -508,7 +508,7 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 		}
+ 	}
+ 	for (uint32_t i = 0; i < h.nr_bos; i++) {
+-		struct sweet_gpu_bo *b = bo(handles[i]);
++		struct sweet_gpu_bo *b = bo(fRenderer ? handles[i] & 0x7fffffffu : handles[i]);
+ 		if (b == NULL) {
+ 			return kIOReturnBadArgument;
+ 		}
+@@ -528,9 +528,12 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 		       e == ETIMEDOUT ? kIOReturnTimeout : kIOReturnNotReady;
+ 	}
+ 	for (uint32_t i = 0; i < h.nr_bos; i++) {
+-		struct sweet_gpu_bo *b = bo(handles[i]);
++		struct sweet_gpu_bo *b = bo(fRenderer ? handles[i] & 0x7fffffffu : handles[i]);
+ 		b->last_seq = seq;
+ 		b->used = true;
++		if (fRenderer && b->surface && (handles[i] >> 31)) {
++			__atomic_store_n(&b->surface->rendererFence, seq, __ATOMIC_RELEASE);
++		}
+ 	}
+ 	*seqOut = seq;
+ 	return kIOReturnSuccess;
+@@ -562,16 +565,6 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			ret = kIOReturnSuccess;
+ 		}
+ 		break;
+-	case 17:
+-		if (fRenderer && args->scalarInputCount == 2) {
+-			struct sweet_gpu_bo *b = bo(args->scalarInput[0]);
+-			if (b && b->surface && b->used && b->last_seq == args->scalarInput[1] &&
+-			    sweet_gpu_wait(b->last_seq, 0) == 0) {
+-				__atomic_store_n(&b->surface->rendererFence, b->last_seq, __ATOMIC_RELEASE);
+-				ret = kIOReturnSuccess;
+-			}
+-		}
+-		break;
+ 	case 10:                /* bo new */
+ 		if (args->scalarInputCount >= 1 && args->scalarOutputCount >= 3) {
+ 			ret = boNew(args->scalarInput[0], args->scalarOutput);
+-- 
+2.53.0
+

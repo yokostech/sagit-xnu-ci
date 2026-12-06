@@ -1,0 +1,600 @@
+From defcd40fb387bc94cc79e21ee7ad7ddf5be8da4e Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sun, 6 Dec 2026 14:35:52 +0100
+Subject: [PATCH] Keep the isolated A540 queue available to the system
+ compositor
+
+---
+ bsd/dev/sagit_gpu.c             |  11 +-
+ bsd/dev/sweet_gpu.c             | 204 ++++++++++++++++++++++++++++++--
+ bsd/dev/sweet_gpu.h             |  10 ++
+ iokit/Kernel/arm/SweetGPU.cpp   |  67 ++++++++++-
+ iokit/Kernel/arm/SweetSurface.h |   1 +
+ 5 files changed, 273 insertions(+), 20 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 6b26fa1..e40b513 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -36,6 +36,7 @@ extern volatile bool sagit_gpu_dead;
+ extern uint64_t sagit_gpu_stage_deadline;
+ extern unsigned sagit_gpu_stage;
+ extern char sagit_gpu_substep;
++#include "sweet_gpu.h"
+ static bool jobs_over;
+ /* The worker is the normal owner. A timed-out worker relinquishes cleanup
+  * to the guard, which accesses only the clock controllers and PMIC. */
+@@ -296,6 +297,7 @@ guard_thread(void *arg, wait_result_t result)
+ 			unsigned stage = __atomic_load_n(&sagit_gpu_stage, __ATOMIC_RELAXED);
+ 			char step = __atomic_load_n(&sagit_gpu_substep, __ATOMIC_RELAXED);
+ 			__atomic_store_n(&sagit_gpu_dead, true, __ATOMIC_RELEASE);
++			if (sagit_renderer) { sagit_renderer_retire("watchdog stall"); }
+ 			unsigned expected = GPU_CLEAN_NONE;
+ 			bool off;
+ 			if (__atomic_compare_exchange_n(&cleanup_owner, &expected, GPU_CLEAN_GUARD, false,
+@@ -334,7 +336,7 @@ gpu_thread(void *arg, wait_result_t result)
+ 	(void)arg;
+ 	(void)result;
+ 	probe_worker = current_thread();
+-	const bool first_only = level == 4;
++	const bool first_only = level == 4 || sagit_renderer;
+ 	const char *status = "probe refused";
+ 	bool ok = false, jobs = false, off = false;
+ 	uint32_t vbif = 0, khz = 0;
+@@ -438,6 +440,10 @@ gpu_thread(void *arg, wait_result_t result)
+ 		status = jobs ? (first_only && max_step == 2 ? "FIRST COMMAND PASSED" : "GPU JOBS PASSED") : "GPU TEST FAILED";
+ 	}
+ finish:
++	if (sagit_renderer && !sagit_gpu_dead) {
++		sagit_renderer_retire(status);
++		status = __atomic_load_n(&sagit_renderer_reason, __ATOMIC_ACQUIRE);
++	}
+ 	if (sagit_gpu_dead) {
+ 		goto out;                                  /* the guard reports its cleanup */
+ 	}
+@@ -473,8 +479,9 @@ sagit_gpu_init(void)
+ 	thread_t thread;
+ 
+ 	gpu_diag = PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1;
+-	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && on >= 1 && on <= 4) {
++	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && on >= 1 && on <= 5) {
+ 		level = on;
++		sagit_renderer = on == 5;
+ 		if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
+ 			thread_deallocate(thread);
+ 		} else {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index cb6507b..5376369 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -229,6 +229,45 @@ void sweet_gpu_init(void);
+ #define CACHE_FLUSH_TS          0x04
+ #define PC_CCU_FLUSH_COLOR_TS   0x1d
+ 
++bool sagit_renderer;
++const char *sagit_renderer_reason = "waiting for startup";
++unsigned sagit_renderer_faults;
++uint32_t sagit_completed_seq;
++static bool render_live, render_claimed;
++static const char *render_error;
++extern int sagit_temp_now(void);
++
++bool
++sagit_renderer_live(void)
++{
++	return __atomic_load_n(&render_live, __ATOMIC_ACQUIRE) &&
++	    !__atomic_load_n(&render_error, __ATOMIC_ACQUIRE);
++}
++
++void
++sagit_renderer_retire(const char *reason)
++{
++	const char *expected = NULL;
++	if (__atomic_compare_exchange_n(&render_error, &expected, reason, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		__atomic_store_n(&sagit_renderer_reason, reason, __ATOMIC_RELEASE);
++		__atomic_add_fetch(&sagit_renderer_faults, 1, __ATOMIC_RELAXED);
++	}
++}
++
++bool
++sagit_renderer_claim(void)
++{
++	bool expected = false;
++	return sagit_renderer_live() && __atomic_compare_exchange_n(&render_claimed, &expected, true,
++	           false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++}
++
++void
++sagit_renderer_release(void)
++{
++	sagit_renderer_retire("compositor disconnected");
++}
++
+ static bool a540;       /* MSM8998, set by sagit_gpu_jobs() */
+ /* GPU, its SMMU, zap shader (mainline msm8998-xiaomi-sagit.dts), free memory for its signature. Not const and not static: the VM test changes them. */
+ uint32_t sagit_gpujob_pa[4] = { 0x05000000u, 0x05040000u, 0xf7900000u, 0xf7a00000u };
+@@ -1318,9 +1357,14 @@ vm_init(vm_offset_t smmu)
+ 		if (g_l2[gb] == NULL) {
+ 			return false;
+ 		}
++		bzero(g_l2[gb], 4096);
++		CleanPoC_DcacheRegion((vm_offset_t)g_l2[gb], 4096);
+ 		g_l1[8 + gb] = pa | 3u;                 /* table */
+ 	}
+ 	flush_dcache64((addr64_t)g_l1_pa, 4096, TRUE);
++	if (sagit_renderer) {
++		return smmu_tlb_cb0(smmu);
++	}
+ 	smmu_tlb_flush();
+ 	return true;
+ }
+@@ -1390,12 +1434,25 @@ sweet_gpu_vm_map(const uint64_t *pa, uint32_t npages, bool readonly)
+ 	if (g_maps == NULL || npages == 0 || npages >= GVA_PAGES) {
+ 		return 0;
+ 	}
++	if (sagit_renderer) {
++		for (uint32_t i = 0; i < npages; i++) {
++			if ((pa[i] & PAGE_MASK) || pa[i] < (4ull << 30) || pa[i] >= (6ull << 30) ||
++			    !pmap_valid_page((ppnum_t)(pa[i] >> PAGE_SHIFT))) {
++				return 0;
++			}
++		}
++	}
+ 	uint64_t *pages = kalloc_data(npages * sizeof(uint64_t), Z_WAITOK);
+ 	if (pages == NULL) {
+ 		return 0;
+ 	}
+ 	memcpy(pages, pa, npages * sizeof(uint64_t));
+ 	lck_mtx_lock(&sweet_gpu_vm_lock);
++	if (sagit_renderer && !sagit_renderer_live()) {
++		lck_mtx_unlock(&sweet_gpu_vm_lock);
++		kfree_data(pages, npages * sizeof(uint64_t));
++		return 0;
++	}
+ 	uint32_t m = 0;
+ 	for (uint32_t k = 0; k < VM_MAPS - 1 && m == 0; k++) {
+ 		uint32_t i = 1 + (g_map_rover - 1 + k) % (VM_MAPS - 1);
+@@ -1418,35 +1475,61 @@ sweet_gpu_vm_map(const uint64_t *pa, uint32_t npages, bool readonly)
+ 	uint64_t va = GVA_BASE + (uint64_t)first * PAGE_SIZE;
+ 	g_maps[m] = (struct vm_mapping){ .va = va, .pa = pages, .npages = npages, .ro = readonly };
+ 	vm_ptes((uint32_t)first, npages, pages, readonly);
+-	vm_ptes((uint32_t)first + npages, VM_PAD, g_pad_pa, false);
+-	smmu_tlb_flush();
++	if (sagit_renderer) {
++		if (!smmu_tlb_cb0(g_smmu)) {
++			sagit_renderer_retire("mapping TLB timeout");
++			va = 0;
++		}
++	} else {
++		vm_ptes((uint32_t)first + npages, VM_PAD, g_pad_pa, false);
++		smmu_tlb_flush();
++	}
+ 	lck_mtx_unlock(&sweet_gpu_vm_lock);
+ 	return va;
+ }
+ 
+-void
+-sweet_gpu_vm_unmap(uint64_t va)
++bool
++sagit_renderer_unmap(uint64_t va)
+ {
+ 	if (g_maps == NULL || va < GVA_BASE || va - GVA_BASE >= (uint64_t)GVA_PAGES * PAGE_SIZE || (va & PAGE_MASK)) {
+-		return;
++		return false;
+ 	}
+ 	uint32_t first = (uint32_t)((va - GVA_BASE) / PAGE_SIZE);
+ 	lck_mtx_lock(&sweet_gpu_vm_lock);
++	if (sagit_renderer && !sagit_renderer_live()) {
++		lck_mtx_unlock(&sweet_gpu_vm_lock);
++		return false;
++	}
+ 	uint32_t m = g_owner[first];
+ 	if (m == 0 || m == VM_GUARD || g_maps[m].va != va) {
+ 		lck_mtx_unlock(&sweet_gpu_vm_lock);
+-		return;
++		return false;
+ 	}
+ 	uint32_t n = g_maps[m].npages;
+ 	uint64_t *pages = g_maps[m].pa;
+ 	vm_ptes(first, n + VM_PAD, NULL, false);
+-	smmu_tlb_flush();
++	if (sagit_renderer) {
++		if (!smmu_tlb_cb0(g_smmu)) {
++			sagit_renderer_retire("unmap TLB timeout");
++			lck_mtx_unlock(&sweet_gpu_vm_lock);
++			return false;
++		}
++	} else {
++		smmu_tlb_flush();
++	}
+ 	for (uint32_t p = 0; p < n + VM_PAD; p++) {
+ 		g_owner[first + p] = 0;
+ 	}
+ 	g_maps[m] = (struct vm_mapping){ 0 };
+ 	lck_mtx_unlock(&sweet_gpu_vm_lock);
+ 	kfree_data(pages, n * sizeof(uint64_t));
++	return true;
++}
++
++void
++sweet_gpu_vm_unmap(uint64_t va)
++{
++	(void)sagit_renderer_unmap(va);
+ }
+ 
+ /* VM lock held: the index of the one mapping holding [va, va + len), or -1. */
+@@ -2109,7 +2192,7 @@ smmu_report(void)
+ int
+ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ {
+-	if (!g_ready || g_fence_va == 0) {
++	if (!(sagit_renderer ? sagit_renderer_live() : g_ready) || g_fence_va == 0) {
+ 		return ENXIO;
+ 	}
+ 	if (n == 0 || n > SWEET_GPU_MAX_IBS) {
+@@ -2124,7 +2207,16 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 			ret = EFAULT;
+ 		}
+ 	}
+-	smmu_report();
++	if (sagit_renderer) {
++		if (!sagit_renderer_live()) {
++			ret = ENXIO;
++		} else if (!smmu_clean(g_smmu, "submit")) {
++			sagit_renderer_retire("submit SMMU fault");
++			ret = EIO;
++		}
++	} else {
++		smmu_report();
++	}
+ 	uint32_t need = 4 * n + 6 + 5;
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
+@@ -2134,7 +2226,7 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 			ret = ETIMEDOUT;
+ 		}
+ 	}
+-	if (ret == 0 && !g_ready) {
++	if (ret == 0 && !(sagit_renderer ? sagit_renderer_live() : g_ready)) {
+ 		ret = ENXIO;
+ 	}
+ 	if (ret == 0) {
+@@ -2150,6 +2242,21 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 		emit((uint32_t)g_fence_pa); emit((uint32_t)(g_fence_pa >> 32)); emit(seq);
+ 		flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
+ 		gw(g_gpu, R_CP_RB_WPTR, rb_n);
++		if (sagit_renderer) {
++			clock_interval_to_deadline(4, NSEC_PER_SEC, &deadline);
++			while (sagit_renderer_live() && !sagit_gpu_dead && mach_absolute_time() < deadline &&
++			    fence_now() != seq) {
++				delay(50);
++			}
++			if (!sagit_renderer_live() || sagit_gpu_dead || fence_now() != seq ||
++			    !smmu_clean(g_smmu, "completion") || gr(g_gpu, R_CP_HW_FAULT) ||
++			    gr(g_gpu, R_CP_RB_RPTR) != rb_n) {
++				sagit_renderer_retire("submit fence or GPU fault");
++				ret = EIO;
++			} else {
++				__atomic_store_n(&sagit_completed_seq, seq, __ATOMIC_RELEASE);
++			}
++		}
+ 		*seqno = seq;
+ 	}
+ 	lck_mtx_unlock(&sweet_gpu_vm_lock);
+@@ -2159,6 +2266,12 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ int
+ sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
+ {
++	if (sagit_renderer) {
++		if (!sagit_renderer_live()) {
++			return ENXIO;
++		}
++		return (int32_t)(__atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) - seqno) >= 0 ? 0 : ETIMEDOUT;
++	}
+ 	if (g_fence_va == 0) {
+ 		return ENXIO;
+ 	}
+@@ -2194,6 +2307,9 @@ sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
+ void
+ sweet_gpu_set_fence_page(uintptr_t kva, uint64_t pa)
+ {
++	if (sagit_renderer) {
++		return;
++	}
+ 	g_fence_pa = pa;
+ 	g_fence_va = (vm_offset_t)kva;
+ }
+@@ -2202,10 +2318,10 @@ void
+ sweet_gpu_get_info(struct sweet_gpu_info *info)
+ {
+ 	*info = (struct sweet_gpu_info){
+-		.chip_id = 0x05030002u,         /* A530 v2 (MSM8996 Pro) */
++		.chip_id = sagit_renderer ? 0x05040001u : 0x05030002u,         /* A530 v2 (MSM8996 Pro) */
+ 		.gmem_size = 0x100000u,
+ 		.gmem_base = 0x100000u,
+-		.max_freq = (uint64_t)g_max_mhz * 1000000u,
++		.max_freq = sagit_renderer ? 19200000ull : (uint64_t)g_max_mhz * 1000000u,
+ 		.fence_pa = g_fence_pa,
+ 	};
+ }
+@@ -3003,6 +3119,65 @@ a540_followup(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch,
+ 	return a540_stage_framebuffer(gpu, smmu, dest, scratch + 16, &sv[4]);
+ }
+ 
++/* Keep a single nonsecure compositor address space until the first fault.
++ * Only drawing registers and context state are accessible from client IBs.
++ * Trap the complete control, bus, trust and MMU apertures. */
++static bool
++a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offset_t kva)
++{
++	if (gr(gpu, R_SECVID_TRUST_CNTL) != 0) {
++		sagit_renderer_retire("first cmd passed; normal mode unavailable");
++		return false;
++	}
++	static const struct { uint32_t base, log_words; } deny[] = {
++		{0, 13}, {0x3000, 12}, {0x4000, 14}, {0xf000, 12}, {0x10000, 16}
++	};
++	if (!a540_hold_dma(gpu)) {
++		sagit_renderer_retire("VBIF drain failed");
++		return false;
++	}
++	for (unsigned i = 0; i < sizeof(deny)/sizeof(deny[0]); ++i) {
++		uint32_t rule = (3u << 29) | (deny[i].log_words << 24) | (deny[i].base << 2);
++		gw(gpu, 0x880 + i, rule);
++		if (gr(gpu, 0x880 + i) != rule) {
++			sagit_renderer_retire("CP register protection refused");
++			return false;
++		}
++	}
++	gw(gpu, 0x8a0, 7);
++	if (gr(gpu, 0x8a0) != 7 || !vm_init(smmu) || !a540_resume_dma(gpu, smmu)) {
++		sagit_renderer_retire("protected queue setup failed");
++		return false;
++	}
++	g_gpu = gpu;
++	g_fence_va = kva + 64;
++	g_fence_pa = scratch + 64;
++	__atomic_store_n(&sagit_renderer_reason, "awaiting compositor", __ATOMIC_RELEASE);
++	__atomic_store_n(&render_live, true, __ATOMIC_RELEASE);
++	uint64_t claim_by;
++	clock_interval_to_deadline(180, NSEC_PER_SEC, &claim_by);
++	while (sagit_renderer_live() && !sagit_gpu_dead) {
++		gpu_sleep(1);
++		lck_mtx_lock(&sweet_gpu_vm_lock);
++		if (sagit_renderer_live() && !sagit_gpu_dead) {
++			int t = sagit_temp_now();
++			if (t <= 0 || t > 550) {
++				sagit_renderer_retire("thermal limit or lost sensor");
++			} else if (!smmu_clean(smmu, "renderer") || gr(gpu, R_CP_HW_FAULT)) {
++				sagit_renderer_retire("GPU or SMMU fault");
++			} else if (!__atomic_load_n(&render_claimed, __ATOMIC_ACQUIRE) && mach_absolute_time() > claim_by) {
++				sagit_renderer_retire("compositor did not connect");
++			}
++		}
++		lck_mtx_unlock(&sweet_gpu_vm_lock);
++	}
++	__atomic_store_n(&render_live, false, __ATOMIC_RELEASE);
++	/* Serialize teardown with the last IOKit operation. */
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	return false;
++}
++
+ /*
+  * SAGIT: the first jobs of the Adreno 540. Called by sagit_gpu.c while the GPU has power and runs at 19.2 MHz, and it takes the
+  * power away again afterwards. Order as in Linux (a5xx_hw_init): SMMU, command processor, signed shader, normal mode, jobs.
+@@ -3058,6 +3233,7 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+ 
+ 	g_trace = sagit_gpu_careful;
+ 	if (sagit_gpu_careful && !a540_reset(gpu)) {
++		if (sagit_renderer) { sagit_renderer_retire("step 0d reset failed; no command"); }
+ 		g_trace = false;
+ 		printf("SAGIT GPU: the reset did NOT work, no job is started\n");
+ 		return false;
+@@ -3114,6 +3290,10 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+ 		goto out;
+ 	}
+ 
++	if (sagit_renderer && first_only) {
++		ok = a540_render_service(gpu, smmu, scratch, scratch_va);
++		goto out;
++	}
+ 	if (first_only) {
+ 		ok = max_step == 2 || a540_followup(gpu, smmu, scratch, sv, max_step);
+ 		goto out;
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 74eeae6..d74bd90 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -51,6 +51,16 @@ struct sweet_gpu_quad {
+ 
+ /* True once the GPU is up (sweetgpu=8) and accepts work. */
+ bool sweet_gpu_ready(void);
++extern bool sagit_renderer;
++extern const char *sagit_renderer_reason;
++bool sagit_renderer_live(void);
++void sagit_renderer_retire(const char *reason);
++bool sagit_renderer_claim(void);
++void sagit_renderer_release(void);
++bool sagit_renderer_unmap(uint64_t va);
++extern unsigned sagit_renderer_faults;
++extern uint32_t sagit_completed_seq;
++
+ 
+ /*
+  * Map npages pages (PAGE_SIZE each) at a new GPU VA; 0 on failure. A
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index c815a5c..5b001e9 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -45,6 +45,11 @@
+ #include <sys/errno.h>
+ #include "../../../bsd/dev/sweet_gpu.h"
+ 
++extern "C" struct proc *current_proc(void);
++extern "C" int csproc_get_platform_binary(struct proc *);
++extern "C" const char *csproc_get_identity(struct proc *);
++extern "C" pmap_t get_task_pmap(task_t);
++extern "C" ppnum_t pmap_find_phys(pmap_t, addr64_t);
+ extern "C" void proc_selfname(char *buf, int size);
+ 
+ #define SWEET_GPU_MAX_MAPS      128
+@@ -136,6 +141,7 @@ class SweetGPUUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(SweetGPUUserClient);
+ 
+ 	task_t fTask;
++	bool fRenderer;
+ 	IOLock *fLock;
+ 	struct sweet_gpu_map fMaps[SWEET_GPU_MAX_MAPS];
+ 	struct sweet_gpu_bo *fBos;
+@@ -150,7 +156,7 @@ class SweetGPUUserClient : public IOUserClient {
+ 	struct sweet_gpu_bo *bo(uint64_t handle);
+ 	void freeBo(struct sweet_gpu_bo *b);
+ 	IOReturn boNew(uint64_t size, uint64_t *out);
+-	IOReturn boImport(uint32_t id, uint64_t *out);
++	IOReturn boImport(uint32_t id, uint64_t userVA, uint64_t *out);
+ 	IOReturn submit(const void *in, size_t len, uint64_t *seq);
+ 
+ public:
+@@ -170,6 +176,14 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ 		return false;
+ 	}
+ 	fTask = owningTask;
++	if (sagit_renderer) {
++		const char *identity = csproc_get_identity(current_proc());
++		if (current_task() != owningTask || !csproc_get_platform_binary(current_proc()) ||
++		    !identity || strcmp(identity, "com.apple.backboardd") != 0 || !sagit_renderer_claim()) {
++			return false;
++		}
++		fRenderer = true;
++	}
+ 	bzero(fMaps, sizeof(fMaps));
+ 	fLock = IOLockAlloc();
+ 	char name[32];
+@@ -181,6 +195,7 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ void
+ SweetGPUUserClient::free()
+ {
++	if (fRenderer) { sagit_renderer_release(); }
+ 	if (fLock != NULL) {
+ 		for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS; i++) {
+ 			unmapSlot(i);
+@@ -339,7 +354,11 @@ SweetGPUUserClient::freeBo(struct sweet_gpu_bo *b)
+ 		bzero(b, sizeof(*b));
+ 		return;
+ 	}
+-	sweet_gpu_vm_unmap(b->iova);
++	if (!sagit_renderer_unmap(b->iova)) {
++		/* Preserve all wired references until reboot when isolation cannot be verified. */
++		bzero(b, sizeof(*b));
++		return;
++	}
+ 	OSSafeReleaseNULL(b->umap);
+ 	IOFreeData(b->pa, b->npages * sizeof(uint64_t));
+ 	if (b->surface != NULL) {
+@@ -409,7 +428,7 @@ SweetGPUUserClient::boNew(uint64_t size, uint64_t *out)
+ 
+ /* out: handle, GPU VA, size. */
+ IOReturn
+-SweetGPUUserClient::boImport(uint32_t id, uint64_t *out)
++SweetGPUUserClient::boImport(uint32_t id, uint64_t userVA, uint64_t *out)
+ {
+ 	SweetSurface *s = sweet_surface_copy(id);
+ 	if (s == NULL || s->memory == NULL) {
+@@ -431,6 +450,11 @@ SweetGPUUserClient::boImport(uint32_t id, uint64_t *out)
+ 		IOByteCount seg = 0;
+ 		pa[p] = md->getPhysicalSegment((IOByteCount)p * PAGE_SIZE, &seg, kIOMemoryMapperNone);
+ 		ok = pa[p] != 0 && (pa[p] & PAGE_MASK) == 0 && seg >= PAGE_SIZE;
++		if (ok && fRenderer) {
++			ok = userVA && !(userVA & PAGE_MASK) && userVA <= UINT64_MAX - size && !s->readOnly &&
++			    pmap_valid_page((ppnum_t)(pa[p] >> PAGE_SHIFT)) &&
++			    pmap_find_phys(get_task_pmap(fTask), userVA + (uint64_t)p * PAGE_SIZE) == (pa[p] >> PAGE_SHIFT);
++		}
+ 		if (ok) {
+ 			/* lines left by the zero-fill or earlier CPU use; submits flush only written pages */
+ 			if (pmap_valid_page((ppnum_t)(pa[p] >> PAGE_SHIFT))) {
+@@ -471,6 +495,18 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 	}
+ 	const struct sweet_gpu_ib *ib = (const struct sweet_gpu_ib *)((const char *)in + sizeof(h));
+ 	const uint32_t *handles = (const uint32_t *)(ib + h.nr_ibs);
++	if (fRenderer) {
++		for (uint32_t j = 0; j < h.nr_ibs; ++j) {
++			bool found = false;
++			for (uint32_t k = 0; k < h.nr_bos && !found; ++k) {
++				struct sweet_gpu_bo *b = bo(handles[k]);
++				uint64_t bytes = (uint64_t)ib[j].dwords * 4;
++				found = b && !b->surface && bytes && bytes <= b->size && ib[j].iova >= b->iova &&
++				    ib[j].iova - b->iova <= b->size - bytes;
++			}
++			if (!found) { return kIOReturnBadArgument; }
++		}
++	}
+ 	for (uint32_t i = 0; i < h.nr_bos; i++) {
+ 		struct sweet_gpu_bo *b = bo(handles[i]);
+ 		if (b == NULL) {
+@@ -504,6 +540,9 @@ IOReturn
+ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
+ {
++	if (sagit_renderer && (!fRenderer || current_task() != fTask || selector < 10 || selector > 18)) {
++		return kIOReturnNotPermitted;
++	}
+ 	if (selector == 14) {           /* wait: without the client lock (other threads submit) */
+ 		if (args->scalarInputCount != 2) {
+ 			return kIOReturnBadArgument;
+@@ -511,12 +550,28 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		int e = sweet_gpu_wait((uint32_t)args->scalarInput[0], (uint32_t)(args->scalarInput[1] < 60000 ? args->scalarInput[1] : 60000));
+ 		return e == 0 ? kIOReturnSuccess : e == ETIMEDOUT ? kIOReturnTimeout : kIOReturnNotReady;
+ 	}
+-	if (!sweet_gpu_ready()) {
++	if (fRenderer ? !sagit_renderer_live() : !sweet_gpu_ready()) {
+ 		return kIOReturnNotReady;
+ 	}
+ 	IOReturn ret = kIOReturnBadArgument;
+ 	IOLockLock(fLock);
+ 	switch (selector) {
++	case 18:
++		if (fRenderer) {
++			sagit_renderer_retire("Mesa renderer failed");
++			ret = kIOReturnSuccess;
++		}
++		break;
++	case 17:
++		if (fRenderer && args->scalarInputCount == 2) {
++			struct sweet_gpu_bo *b = bo(args->scalarInput[0]);
++			if (b && b->surface && b->used && b->last_seq == args->scalarInput[1] &&
++			    sweet_gpu_wait(b->last_seq, 0) == 0) {
++				__atomic_store_n(&b->surface->rendererFence, b->last_seq, __ATOMIC_RELEASE);
++				ret = kIOReturnSuccess;
++			}
++		}
++		break;
+ 	case 10:                /* bo new */
+ 		if (args->scalarInputCount >= 1 && args->scalarOutputCount >= 3) {
+ 			ret = boNew(args->scalarInput[0], args->scalarOutput);
+@@ -533,8 +588,8 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		}
+ 		break;
+ 	case 12:                /* bo import */
+-		if (args->scalarInputCount == 1 && args->scalarOutputCount >= 3) {
+-			ret = boImport((uint32_t)args->scalarInput[0], args->scalarOutput);
++		if (args->scalarInputCount == (fRenderer ? 2u : 1u) && args->scalarOutputCount >= 3) {
++			ret = boImport((uint32_t)args->scalarInput[0], fRenderer ? args->scalarInput[1] : 0, args->scalarOutput);
+ 			args->scalarOutputCount = ret == kIOReturnSuccess ? 3 : 0;
+ 		}
+ 		break;
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 41be9ea..4610f4a 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -29,6 +29,7 @@ class SweetSurface : public OSObject {
+ 
+ public:
+ 	uint32_t id;
++	uint32_t rendererFence;
+ 	uint32_t width, height, bytesPerRow, offset, pixelFormat, allocSize;
+ 	uint16_t bytesPerElement;
+ 	uint8_t  elementWidth, elementHeight;
+-- 
+2.53.0
+
