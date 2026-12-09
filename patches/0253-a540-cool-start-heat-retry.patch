@@ -1,0 +1,496 @@
+From 4b772f94f4278d26e561a07997ece18873767ce2 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 13:31:07 +0100
+Subject: [PATCH] Keep the SoC cool for the A540 startup and retry V0 once
+ after heat
+
+With sagit_gpu=5 the CPU speed steps no longer run their four-core
+calculation test, whose heat ran the SoC past the GPU's 55 C gate
+during the zap and renderer startup; the steps, their measurements, the
+heat-limit test and the periodic single-core check stay.
+
+Thermal stops name the hottest sensor by its mainline msm8998 zone and
+its temperature ("too hot: cpu6 56.3 C, over 55 C"), or say that the
+sensor read failed.
+
+If V0 stops on heat after the zap shader loaded, the GPU stays off
+(verified) while the worker waits, beating for the guard, until the
+hottest sensor reads below 45 C, at most three minutes, and then runs
+V0 once more (shown as V0r) with Linux's later-start call for PAS 13,
+set remote state 0, instead of a new load. The retry follows an offered
+service only if no client claimed it. The 55 C gate and the 50 C limit
+for 342 MHz are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_cpuclk.c  |  12 +++-
+ bsd/dev/sagit_gpu.c     |  96 +++++++++++++++++++++----
+ bsd/dev/sagit_thermal.c |  28 ++++++++
+ bsd/dev/sweet_gpu.c     | 151 ++++++++++++++++++++++++++++------------
+ bsd/dev/sweet_gpu.h     |  10 +++
+ 5 files changed, 237 insertions(+), 60 deletions(-)
+
+diff --git a/bsd/dev/sagit_cpuclk.c b/bsd/dev/sagit_cpuclk.c
+index c500d77..0e4598d 100644
+--- a/bsd/dev/sagit_cpuclk.c
++++ b/bsd/dev/sagit_cpuclk.c
+@@ -536,7 +536,7 @@ end(const char *why)
+ static void
+ cpuclk_thread(void *arg, __unused wait_result_t wr)
+ {
+-	uint32_t max = (uint32_t)(uintptr_t)arg, hash = 0, test = 0, mv, calm = 0, again = 0, said = 0;
++	uint32_t max = (uint32_t)(uintptr_t)arg, hash = 0, test = 0, mv, calm = 0, again = 0, said = 0, gpu = 0;
+ 	uint8_t out[32];
+ 	int top = 0, want;
+ 	const char *why;
+@@ -545,6 +545,12 @@ cpuclk_thread(void *arg, __unused wait_result_t wr)
+ 	(void)PE_parse_boot_argn("sagit_cputest", &test, sizeof(test));
+ 	(void)PE_parse_boot_argn("sagit_cputemp", &limit_c, sizeof(limit_c));
+ 	limit_c = MIN(MAX(limit_c, 40u), 70u);
++	/*
++	 * gpu.img (sagit_gpu=5, owner, 2026-12-09): no four-core calculation test at the speed steps,
++	 * whose heat ran the SoC past the GPU's 55 C gate during its startup. The steps, their
++	 * measurements, the heat-limit test and the single-core check every 10 s stay.
++	 */
++	const bool cool_steps = PE_parse_boot_argn("sagit_gpu", &gpu, sizeof(gpu)) && gpu == 5 && !test;
+ 	cpuclk_wait(test ? 10000 : 500);
+ 	for (int i = 0; i < PAGES; i++) {
+ 		map[i] = ml_io_map(sagit_cpuclk_pa[i], 0x1000);
+@@ -622,7 +628,9 @@ cpuclk_thread(void *arg, __unused wait_result_t wr)
+ 		if (test) {
+ 			printf("SAGIT SPEED: copying memory: %u MB/s before, %u MB/s now\n", c0, copy_speed());
+ 		}
+-		if (!stress(i, test ? test : 1, mv)) {
++		if (cool_steps) {
++			printf("SAGIT SPEED: %u MHz without the calculation test (gpu.img: the SoC stays cool for the GPU)\n", speeds[i].mhz);
++		} else if (!stress(i, test ? test : 1, mv)) {
+ 			end("the calculation test failed");
+ 		}
+ 		if (i == 1) {                   /* the heat limit itself must lower the speed: pretend that it is 2 degrees below the temperature now */
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index a8aae5a..86a8049 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -89,6 +89,51 @@ static struct {
+ 	bool off, run;
+ } ladder[GPU_VARIANTS];
+ static unsigned ladder_at;                      /* variant being run, or the last one */
++static bool v0_again;                           /* V0 ran a second time, after cooling (shown as V0r) */
++static volatile bool v0_cooling;                /* the worker waits below 45 C before that */
++static char heat_status[64];                    /* a named thermal refusal before or between attempts */
++static void gpu_ms(uint32_t ms);
++
++/* "too hot: cpu6 56.3 C, over 55 C" or the failed read, for the ladder's own thermal checks. */
++static const char *
++gpu_heat_text(int t, const char *where)
++{
++	if (t <= 0) {
++		return "temperature sensor read failed";
++	}
++	snprintf(heat_status, sizeof(heat_status), "too hot: %s, over 55 C", where);
++	return heat_status;
++}
++
++/*
++ * V0 stopped on heat after the zap loaded (owner, 2026-12-09): with the GPU off and verified
++ * off, wait until the hottest sensor reads below 45 C, at most 3 minutes, beating every second
++ * so the guard stays on. True: cool enough for one more V0 with the resume call.
++ */
++static bool
++gpu_cool_for_retry(void)
++{
++	char where[32];
++	__atomic_store_n(&v0_cooling, true, __ATOMIC_RELEASE);
++	for (unsigned s = 0;; s++) {
++		int t = sagit_temp_named(where, sizeof(where));
++		if (t > 0 && t < 450) {
++			printf("SAGIT GPU: LADDER V0 cooled to %s after %u s, GPU off; V0 again with the resume call\n", where, s);
++			__atomic_store_n(&v0_cooling, false, __ATOMIC_RELEASE);
++			return true;
++		}
++		if (s >= 180 || __atomic_load_n(&sagit_gpu_dead, __ATOMIC_ACQUIRE)) {
++			printf("SAGIT GPU: LADDER V0: %s after %u s; no retry\n", where, s);
++			__atomic_store_n(&v0_cooling, false, __ATOMIC_RELEASE);
++			return false;
++		}
++		if (s % 15 == 0) {
++			printf("SAGIT GPU: LADDER V0 cooling, GPU off: %s, waiting for 45 C (%u of 180 s)\n", where, s);
++		}
++		__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
++		gpu_ms(1000);
++	}
++}
+ static const char *rail_note = "";              /* how the attempt found the supply */
+ static const char *rail_first;                  /* how the first attempt of this boot found it */
+ 
+@@ -598,9 +643,11 @@ gpu_thread(void *arg, wait_result_t result)
+ 	}
+ 	rail("CX, PM8998 S1", 0x114);
+ 	rail("MX, PM8998 S9", 0x12c);
+-	int t = sagit_temp_for_gpu();
++	char where[32];
++	(void)sagit_temp_for_gpu();             /* the diagnostic line with the GPU pair */
++	int t = sagit_temp_named(where, sizeof(where));
+ 	if (t <= 0 || t > 550) {
+-		status = t <= 0 ? "SoC temperature unreadable" : "hottest SoC sensor exceeds 55 C";
++		status = gpu_heat_text(t, where);
+ 		goto refused;
+ 	}
+ 	sagit_gpu_careful = level >= 3 || gpu_diag;
+@@ -612,7 +659,8 @@ gpu_thread(void *arg, wait_result_t result)
+ 		}
+ 		thread_deallocate(guard);
+ 	}
+-	for (unsigned v = 0;; ++v) {
++	bool v0_retried = false;
++	for (unsigned v = 0, next = 1;; v = next, next = v + 1) {
+ 		const struct gpu_variant *variant = sagit_renderer ? &gpu_variants[v] : NULL;
+ 		if (variant) {
+ 			ladder_at = v;
+@@ -620,10 +668,14 @@ gpu_thread(void *arg, wait_result_t result)
+ 			sagit_ladder_soft_reset = variant->soft_reset;
+ 			sagit_ladder_pause_ms = variant->pause_ms;
+ 			sagit_ladder_zap = variant->zap;
+-			printf("SAGIT GPU: LADDER %s: %s, %s soft reset, %u ms pauses%s\n", variant->name,
++			sagit_zap_resume = variant->zap && v0_retried;
++			printf("SAGIT GPU: LADDER %s%s: %s, %s soft reset, %u ms pauses%s\n", variant->name,
++			    sagit_zap_resume ? "r (after cooling)" : "",
+ 			    variant->adopt ? "adopt or cycle an inherited supply" : "cycle an inherited supply",
+ 			    variant->soft_reset ? "with" : "without", variant->pause_ms,
++			    sagit_zap_resume ? ", then Linux's zap resume call (no new load)" :
+ 			    variant->zap ? ", then the signed zap shader through TrustZone" : "");
++			__atomic_store_n(&sagit_gpu_heat_stop, false, __ATOMIC_RELEASE);
+ 		}
+ 		status = gpu_attempt(variant, first_only, &vbif, &khz, &ok);
+ 		if (sagit_renderer && !sagit_gpu_dead) {
+@@ -647,17 +699,31 @@ gpu_thread(void *arg, wait_result_t result)
+ 		}
+ 		ladder[v].died = status;
+ 		ladder[v].off = off;
+-		printf("SAGIT GPU: LADDER %s ended: %s%s%s; shutdown %s\n", variant->name, status,
+-		    *rail_note ? "; " : "", rail_note, off ? "verified" : "UNCONFIRMED");
++		printf("SAGIT GPU: LADDER %s%s ended: %s%s%s; shutdown %s\n", variant->name, sagit_zap_resume ? "r" : "",
++		    status, *rail_note ? "; " : "", rail_note, off ? "verified" : "UNCONFIRMED");
++		/* Heat after the zap loaded (owner, 2026-12-09): cool down, then V0 once more, resumed. */
++		if (off && variant->zap && !v0_retried && sagit_zap_loaded() &&
++		    __atomic_load_n(&sagit_gpu_heat_stop, __ATOMIC_ACQUIRE)) {
++			v0_retried = true;
++			if (gpu_cool_for_retry() && sagit_renderer_rearm_unclaimed()) {
++				__atomic_store_n(&v0_again, true, __ATOMIC_RELEASE);
++				ladder[v].died = NULL;
++				ladder[v].off = false;
++				next = v;
++				__atomic_store_n(&resources, 0, __ATOMIC_RELEASE);
++				__atomic_store_n(&cleanup_owner, GPU_CLEAN_NONE, __ATOMIC_RELEASE);
++				continue;
++			}
++		}
+ 		if (!off || sagit_ladder_stop || sagit_renderer_published() || v + 1 >= GPU_VARIANTS) {
+ 			break;
+ 		}
+ 		/* Everything this attempt owned is off and read back: the next variant starts clean. */
+ 		gpu_ms(1000);
+-		t = sagit_temp_for_gpu();
++		(void)sagit_temp_for_gpu();
++		t = sagit_temp_named(where, sizeof(where));
+ 		if (t <= 0 || t > 550) {
+-			printf("SAGIT GPU: LADDER stops before %s: %s\n", gpu_variants[v + 1].name,
+-			    t <= 0 ? "SoC temperature unreadable" : "hottest SoC sensor exceeds 55 C");
++			printf("SAGIT GPU: LADDER stops before %s: %s\n", gpu_variants[v + 1].name, gpu_heat_text(t, where));
+ 			break;
+ 		}
+ 		__atomic_store_n(&resources, 0, __ATOMIC_RELEASE);
+@@ -726,7 +792,8 @@ ladder_tag(const char *why, char *buf, size_t size)
+ 		{ "GPU TEST", "jobs fail" }, { "zap firmware", "zap fw" }, { "zap memory", "zap memory" },
+ 		{ "zap metadata", "zap memory" }, { "zap shader region", "zap memory" }, { "zap init", "zap init" },
+ 		{ "zap mem", "zap mem" }, { "zap auth", "zap auth" }, { "zap: CP_SET", "zap mode" },
+-		{ "zap ok; still secure", "zap secure" },
++		{ "zap ok; still secure", "zap secure" }, { "too hot", "too hot" },
++		{ "temperature sensor", "no sensor" }, { "zap resume", "zap resume" },
+ 	};
+ 	if (!why) {
+ 		return "-";
+@@ -752,8 +819,10 @@ sagit_ladder_lines(char *big, size_t big_size, char *line, size_t size)
+ 		/* The banner's short state: the variant being run or the last one, and why it ended. */
+ 		char buf[16];
+ 		unsigned v = ladder_at;
+-		const char *why = !ladder[v].run ? "waiting" : !ladder[v].died ? "running" : ladder_tag(ladder[v].died, buf, sizeof(buf));
+-		snprintf(big, big_size, "%s %s", gpu_variants[v].name, why);
++		const char *why = __atomic_load_n(&v0_cooling, __ATOMIC_ACQUIRE) ? "cooling" :
++		    !ladder[v].run ? "waiting" : !ladder[v].died ? "running" : ladder_tag(ladder[v].died, buf, sizeof(buf));
++		snprintf(big, big_size, "%s%s %s", gpu_variants[v].name,
++		    v == 0 && __atomic_load_n(&v0_again, __ATOMIC_ACQUIRE) ? "r" : "", why);
+ 	}
+ 	if (line == NULL || size == 0) {
+ 		return;
+@@ -764,7 +833,8 @@ sagit_ladder_lines(char *big, size_t big_size, char *line, size_t size)
+ 		char buf[16];
+ 		const char *why = !ladder[v].run ? "-" : v == ladder_at && __atomic_load_n(&sagit_ladder_running, __ATOMIC_ACQUIRE) &&
+ 		    !ladder[v].died ? "running" : ladder_tag(ladder[v].died, buf, sizeof(buf));
+-		int w = snprintf(line + n, size - n, "%s%s %s%s", v ? " | " : "", gpu_variants[v].name, why,
++		int w = snprintf(line + n, size - n, "%s%s%s %s%s", v ? " | " : "", gpu_variants[v].name,
++		    v == 0 && __atomic_load_n(&v0_again, __ATOMIC_ACQUIRE) ? "r" : "", why,
+ 		    ladder[v].run && ladder[v].died && !ladder[v].off ? "!" : "");
+ 		n += w > 0 ? (size_t)w : 0;
+ 	}
+diff --git a/bsd/dev/sagit_thermal.c b/bsd/dev/sagit_thermal.c
+index 7da0c3b..8d69da0 100644
+--- a/bsd/dev/sagit_thermal.c
++++ b/bsd/dev/sagit_thermal.c
+@@ -116,6 +116,34 @@ sagit_temp_for_gpu(void)
+ 	return hot == NO_TEMP ? 0 : MAX(hot, 1);
+ }
+ 
++/*
++ * For the GPU's thermal stops (sweet_gpu.c, sagit_gpu.c; owner, 2026-12-09): one read of every
++ * sensor, the hottest by the name of its zone in mainline msm8998.dtsi, e.g. "cpu6 56.3 C", or
++ * "sensor read failed". Returns that temperature in tenths of a degree, 0 if no sensor answered.
++ */
++int sagit_temp_named(char *where, size_t size);
++int
++sagit_temp_named(char *where, size_t size)
++{
++	static const char *const names[2][14] = {
++		{ "tsens0/0", "cpu0", "cpu1", "cpu2", "cpu3", "cluster0", "cluster1", "cpu4", "cpu5", "cpu6", "cpu7",
++		  "gold L2", "GPU bottom", "GPU top" },
++		{ "tsens1/0", "modem", "memory", "wlan", "DSP", "camera", "multimedia", "tsens1/7" },
++	};
++	unsigned block = 0, sensor = 0;
++	int gpu[2] = { NO_TEMP, NO_TEMP };
++	int hot = tsens_hottest(&block, &sensor, gpu);
++	if (hot == NO_TEMP) {
++		strlcpy(where, "sensor read failed", size);
++		return 0;
++	}
++	char temp[16];
++	tsens_text(temp, sizeof(temp), hot);
++	const char *name = block < 2 && sensor < 14 && names[block][sensor] ? names[block][sensor] : "tsens?";
++	snprintf(where, size, "%s %s", name, temp);
++	return MAX(hot, 1);
++}
++
+ /* For sagit_cpuclk.c: the hottest sensor now, tenths of a degree. 0: not read, or no sensor answers */
+ int
+ sagit_temp_now(void)
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 2b34070..b722551 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -250,6 +250,10 @@ const char *sagit_open_reason = "no open yet";
+ static char trust_reason[48];
+ static int open_chan;
+ bool sagit_ladder_zap;                  /* V0: set per attempt by the worker */
++bool sagit_zap_resume;                  /* the V0 retry after a heat stop: Linux's resume call only */
++volatile bool sagit_gpu_heat_stop;      /* the renderer's last stop was the 55 C gate or a dead sensor */
++static bool zap_loaded;                 /* auth and reset accepted on this boot */
++static char heat_reason[64];
+ static uint32_t render_gpu_frames;      /* presented surfaces written by a completed GPU submission */
+ 
+ /* The overlay's ZAP row: double-buffered, written by the worker, copied once a second. */
+@@ -336,6 +340,29 @@ sagit_renderer_rearm(void)
+ 	__atomic_store_n(&sagit_renderer_reason, "next startup attempt", __ATOMIC_RELEASE);
+ }
+ 
++/*
++ * The V0 retry after a heat stop (owner, 2026-12-09) follows an offered service, but only if no
++ * client claimed it: an open that was refused mapped nothing, so nothing outside the kernel used
++ * the GPU. The service is not live (the renderer loop has ended), so no claim can race this.
++ */
++bool
++sagit_renderer_rearm_unclaimed(void)
++{
++	if (__atomic_load_n(&render_claimed, __ATOMIC_ACQUIRE) || __atomic_load_n(&render_live, __ATOMIC_ACQUIRE)) {
++		return false;
++	}
++	__atomic_store_n(&render_published, false, __ATOMIC_RELEASE);
++	__atomic_store_n(&render_error, NULL, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_renderer_reason, "V0 retry after cooling", __ATOMIC_RELEASE);
++	return true;
++}
++
++bool
++sagit_zap_loaded(void)
++{
++	return __atomic_load_n(&zap_loaded, __ATOMIC_ACQUIRE);
++}
++
+ /*
+  * The compositor's open (SweetGPU.cpp) waits here until the ladder offers
+  * the service, ends without it, or the shared deadline passes, so an open
+@@ -3314,9 +3341,18 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 		gpu_sleep(1);
+ 		lck_mtx_lock(&sweet_gpu_vm_lock);
+ 		if (sagit_renderer_live() && !sagit_gpu_dead) {
+-			int t = sagit_temp_now();
++			char where[32];
++			int t = sagit_temp_named(where, sizeof(where));
+ 			if (t <= 0 || t > 550) {
+-				sagit_renderer_retire("thermal limit or lost sensor");
++				/* Name it (owner, 2026-12-09): the sensor and its temperature, or the failed read. */
++				if (t <= 0) {
++					strlcpy(heat_reason, "temperature sensor read failed", sizeof(heat_reason));
++				} else {
++					snprintf(heat_reason, sizeof(heat_reason), "too hot: %s, over 55 C", where);
++				}
++				printf("SAGIT GPU: renderer stops: %s\n", heat_reason);
++				__atomic_store_n(&sagit_gpu_heat_stop, true, __ATOMIC_RELEASE);
++				sagit_renderer_retire(heat_reason);
+ 			} else if (!smmu_clean(smmu, "renderer") || gr(gpu, R_CP_HW_FAULT) ||
+ 			    (gr(gpu, R_CP_INTERRUPT_STATUS) & 0x3fu)) {
+ 				sagit_renderer_retire("GPU or SMMU fault");
+@@ -3435,6 +3471,56 @@ zap_refused(const char *row, const char *reason)
+ 	return false;
+ }
+ 
++/* a5xx_hw_init after the zap (loaded or resumed): CP_SET_SECURE_MODE 0, a fence, then TRUST. */
++static bool
++zap_leave_secure(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32_t *sv)
++{
++	uint32_t trust;
++	/* a5xx_hw_init: CP_SET_SECURE_MODE 0, then the flush and idle wait. A fence proves the CP went on. */
++	a540_stage_begin(7, 10);
++	zap_status("ZAP%s | CP_SET_SECURE_MODE 0", zap_done);
++	printf("ZAP: TrustZone accepted the %s; now CP_SET_SECURE_MODE 0\n", sagit_zap_resume ? "resume" : "shader");
++	sv[6] = 0;
++	flush_dcache64((addr64_t)(scratch + 24), 4, TRUE);
++	emit(pkt7(CP_SET_SECURE_MODE, 1));
++	emit(0);
++	emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	emit(pkt7(CP_MEM_WRITE, 3));
++	emit((uint32_t)(scratch + 24));
++	emit((uint32_t)((scratch + 24) >> 32));
++	emit(ZAP_FENCE);
++	flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
++	gw(gpu, R_CP_RB_WPTR, rb_n);
++	uint64_t deadline;
++	clock_interval_to_deadline(3, NSEC_PER_SEC, &deadline);
++	bool read = false;
++	do {
++		delay(20000);
++		flush_dcache64((addr64_t)(scratch + 24), 4, TRUE);
++		read = gr(gpu, R_CP_RB_RPTR) == rb_n && sv[6] == ZAP_FENCE;
++	} while (!read && !sagit_gpu_dead && mach_absolute_time() < deadline);
++	if (sagit_gpu_dead) {
++		return false;
++	}
++	trust = gr(gpu, R_SECVID_TRUST_CNTL);
++	__atomic_store_n(&sagit_gpu_trust, trust, __ATOMIC_RELEASE);
++	bool clean = smmu_clean(smmu, "secure-mode exit") && gr(gpu, R_CP_HW_FAULT) == 0;
++	note(" zapmode %x %x", sv[6], trust);
++	printf("ZAP: CP_SET_SECURE_MODE 0 %s, memory has %08x, RBBM_SECVID_TRUST_CNTL = %#x: %s\n",
++	    read ? "read" : "NOT read", sv[6], trust, read && clean && trust == 0 ? "NORMAL MODE" : "FAILED");
++	if (!read || !clean) {
++		cp_state(gpu, "after CP_SET_SECURE_MODE 0:");
++		return zap_refused("mode switch not completed", "zap: CP_SET_SECURE_MODE 0 not completed");
++	}
++	if (trust != 0) {
++		snprintf(trust_reason, sizeof(trust_reason), "zap ok; still secure, TRUST %#x", trust);
++		return zap_refused("still secure", trust_reason);
++	}
++	zap_status("ZAP%s | TRUST %#x normal", zap_done, trust);
++	__atomic_store_n(&sagit_gpu_stage_deadline, 0, __ATOMIC_RELEASE);
++	return true;
++}
++
+ static bool
+ a540_zap_v0(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32_t *sv)
+ {
+@@ -3442,6 +3528,22 @@ a540_zap_v0(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32
+ 	uint32_t mdt_len, seg_len;
+ 	uint32_t trust = gr(gpu, R_SECVID_TRUST_CNTL);
+ 	__atomic_store_n(&sagit_gpu_trust, trust, __ATOMIC_RELEASE);
++	if (sagit_zap_resume) {
++		/*
++		 * The V0 retry (owner, 2026-12-09): a5xx_zap_shader_init's "loaded" case, the only call
++		 * Linux makes on later starts, qcom_scm_pas_set_remote_state(0, GPU_PAS_ID): SVC_BOOT
++		 * (1), SET_REMOTE_STATE (0x0a), two value arguments. No new load, nothing else.
++		 */
++		printf("\nZAP: V0 retry, RBBM_SECVID_TRUST_CNTL = %#x; the zap shader is loaded, so only Linux's resume call for PAS %u\n",
++		    trust, GPU_PAS_ID);
++		if (!__atomic_load_n(&zap_loaded, __ATOMIC_ACQUIRE)) {
++			return zap_refused("resume: none loaded", "zap resume without a loaded shader; no TrustZone call");
++		}
++		if (!zap_call('r', "resume", "PAS set remote state 0 (resume)", 1, 0x0a, 2, 0, GPU_PAS_ID, 0)) {
++			return zap_refused("resume REFUSED", "zap resume refused");
++		}
++		return zap_leave_secure(gpu, smmu, scratch, sv);
++	}
+ 	zap_done[0] = 0;
+ 	printf("\nZAP: V0, RBBM_SECVID_TRUST_CNTL = %#x; now the signed zap shader through TrustZone, PAS %u\n",
+ 	    trust, GPU_PAS_ID);
+@@ -3494,49 +3596,8 @@ a540_zap_v0(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32
+ 		return zap_refused("auth REFUSED", "zap auth and reset refused");
+ 	}
+ 
+-	/* a5xx_hw_init: CP_SET_SECURE_MODE 0, then the flush and idle wait. A fence proves the CP went on. */
+-	a540_stage_begin(7, 10);
+-	zap_status("ZAP%s | CP_SET_SECURE_MODE 0", zap_done);
+-	printf("ZAP: TrustZone accepted the shader; now CP_SET_SECURE_MODE 0\n");
+-	sv[6] = 0;
+-	flush_dcache64((addr64_t)(scratch + 24), 4, TRUE);
+-	emit(pkt7(CP_SET_SECURE_MODE, 1));
+-	emit(0);
+-	emit(pkt7(CP_WAIT_FOR_IDLE, 0));
+-	emit(pkt7(CP_MEM_WRITE, 3));
+-	emit((uint32_t)(scratch + 24));
+-	emit((uint32_t)((scratch + 24) >> 32));
+-	emit(ZAP_FENCE);
+-	flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
+-	gw(gpu, R_CP_RB_WPTR, rb_n);
+-	uint64_t deadline;
+-	clock_interval_to_deadline(3, NSEC_PER_SEC, &deadline);
+-	bool read = false;
+-	do {
+-		delay(20000);
+-		flush_dcache64((addr64_t)(scratch + 24), 4, TRUE);
+-		read = gr(gpu, R_CP_RB_RPTR) == rb_n && sv[6] == ZAP_FENCE;
+-	} while (!read && !sagit_gpu_dead && mach_absolute_time() < deadline);
+-	if (sagit_gpu_dead) {
+-		return false;
+-	}
+-	trust = gr(gpu, R_SECVID_TRUST_CNTL);
+-	__atomic_store_n(&sagit_gpu_trust, trust, __ATOMIC_RELEASE);
+-	bool clean = smmu_clean(smmu, "secure-mode exit") && gr(gpu, R_CP_HW_FAULT) == 0;
+-	note(" zapmode %x %x", sv[6], trust);
+-	printf("ZAP: CP_SET_SECURE_MODE 0 %s, memory has %08x, RBBM_SECVID_TRUST_CNTL = %#x: %s\n",
+-	    read ? "read" : "NOT read", sv[6], trust, read && clean && trust == 0 ? "NORMAL MODE" : "FAILED");
+-	if (!read || !clean) {
+-		cp_state(gpu, "after CP_SET_SECURE_MODE 0:");
+-		return zap_refused("mode switch not completed", "zap: CP_SET_SECURE_MODE 0 not completed");
+-	}
+-	if (trust != 0) {
+-		snprintf(trust_reason, sizeof(trust_reason), "zap ok; still secure, TRUST %#x", trust);
+-		return zap_refused("still secure", trust_reason);
+-	}
+-	zap_status("ZAP%s | TRUST %#x normal", zap_done, trust);
+-	__atomic_store_n(&sagit_gpu_stage_deadline, 0, __ATOMIC_RELEASE);
+-	return true;
++	__atomic_store_n(&zap_loaded, true, __ATOMIC_RELEASE);
++	return zap_leave_secure(gpu, smmu, scratch, sv);
+ }
+ 
+ /* GPU core clock from its own cycle counter (RBBM counter 0, always count) against the 19.2 MHz always-on counter. */
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 08b0e4e..64387cf 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -107,6 +107,16 @@ bool sagit_gpu_clock_342(char *why, size_t size);
+ void sagit_gpu_clock_xo(void);
+ extern volatile bool sagit_gpu_clock_high;
+ void sagit_gpu_clock_line(char *line, size_t size);    /* sweet_gpu.c: speed and why */
++/*
++ * Heat (owner, 2026-12-09): thermal stops name the hottest sensor (sagit_thermal.c). If V0
++ * stops on heat after the zap loaded, the worker waits below 45 C (GPU off, at most 3 min)
++ * and runs V0 once more with Linux's resume call for PAS 13 instead of a new load.
++ */
++int sagit_temp_named(char *where, size_t size);
++bool sagit_zap_loaded(void);
++extern bool sagit_zap_resume;                  /* the V0 retry: resume, no load */
++extern volatile bool sagit_gpu_heat_stop;      /* the renderer stopped on heat */
++bool sagit_renderer_rearm_unclaimed(void);
+ 
+ 
+ /*
+-- 
+2.53.0
+
