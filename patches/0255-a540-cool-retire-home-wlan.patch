@@ -1,0 +1,1050 @@
+From 7abb3fb538ffa40e154c316d9ae209baf866ddff Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 18:15:32 +0100
+Subject: [PATCH] Cool A540 startup, clean retire and reconnect, center pad and
+ modem rows
+
+GPU gate on the GPU sensors (75 C) and a 70 C SoC ceiling; Gold cores at
+1132 MHz until the renderer is stable; a retired service's buffers are
+freed once the GPU is verified off; the claim is given back on close and a
+status selector lets the compositor reconnect after the V0 retry. The
+center pad is powered and reset as stock does and IRQ121 rising edges are
+sent as Home. Read-only WLAN row from GCC and SMEM.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_cpuclk.c        |  29 +++++-
+ bsd/dev/sagit_gpu.c           |  65 +++++++-----
+ bsd/dev/sagit_info.c          |  53 ++++++++++
+ bsd/dev/sagit_thermal.c       |  62 ++++++++++-
+ bsd/dev/sweet_gpu.c           | 188 ++++++++++++++++++++++++++++++----
+ bsd/dev/sweet_gpu.h           |  30 ++++++
+ bsd/dev/sweet_perf.c          |  28 +++--
+ bsd/dev/sweet_touch.c         | 127 ++++++++++++++++++++++-
+ iokit/Kernel/arm/SweetGPU.cpp |  49 ++++++++-
+ 9 files changed, 568 insertions(+), 63 deletions(-)
+
+diff --git a/bsd/dev/sagit_cpuclk.c b/bsd/dev/sagit_cpuclk.c
+index 0e4598d..59cb742 100644
+--- a/bsd/dev/sagit_cpuclk.c
++++ b/bsd/dev/sagit_cpuclk.c
+@@ -34,6 +34,8 @@ bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);
+ extern uint32_t sweet_pmic_stat[3];     /* reads, repeated attempts, failed for good */
+ int sagit_temp_now(void);               /* sagit_thermal.c: hottest sensor, tenths of a degree, 0 = unknown */
+ void sagit_cpuclk_init(void);
++bool sagit_gpu_cpu_cool(void);          /* sweet_gpu.c: gpu.img keeps the Gold cores at 1132 MHz for the GPU's startup */
++#define COOL_TOP        2               /* speeds[2]: 1132 MHz, proven on the phone (s2c, 2026-12-04) */
+ 
+ /* 4 KiB pages. Not const and not static: the VM test points them at plain memory. */
+ enum { FUSE, GCC48, RCG, PLL, OSM, SPLL, PAGES };
+@@ -165,6 +167,15 @@ set_speed(int i)
+ 	return ok;
+ }
+ 
++/* For the overlay (sweet_perf.c): the Gold speed now in MHz (0: not set by this file) and the GPU-startup cap. */
++uint32_t sagit_cpu_mhz(bool *capped);
++uint32_t
++sagit_cpu_mhz(bool *capped)
++{
++	*capped = sagit_gpu_cpu_cool();
++	return map[0] ? speeds[now_at].mhz : 0;
++}
++
+ /* MHz of the core this runs on: each addition needs the one before, so it takes one cycle. Best of 5. */
+ static uint32_t
+ core_mhz(void)
+@@ -616,8 +627,11 @@ cpuclk_thread(void *arg, __unused wait_result_t wr)
+ 		end("lowering the speed doesn't work");
+ 	}
+ 
+-	/* 3. up, one speed after the other, each one measured and tested before the next */
+-	for (int i = 1; i <= top; i++) {
++	/* 3. up, one speed after the other, each one measured and tested before the next.
++	 * gpu.img (owner, 2026-12-09 evening): only up to 1132 MHz while the GPU starts; the stay loop
++	 * goes on to `top` once sagit_gpu_cpu_cool() says so. */
++	const int ramp = cool_steps && sagit_gpu_cpu_cool() ? MIN(top, COOL_TOP) : top;
++	for (int i = 1; i <= ramp; i++) {
+ 		char name[24];
+ 		uint32_t c0 = test ? copy_speed() : 0;
+ 		snprintf(name, sizeof(name), "%u MHz", speeds[i].mhz);
+@@ -649,12 +663,19 @@ cpuclk_thread(void *arg, __unused wait_result_t wr)
+ 		printf("SAGIT SPEED: RESULT: %s up to %u MHz. Photograph all lines with SAGIT SPEED\n", ok ? "everything PASSED" : "the long test FAILED", speeds[top].mhz);
+ 		end(NULL);
+ 	}
+-	printf("SAGIT SPEED: RESULT: the Gold cores stay at %u MHz, lower from %u C\n", speeds[now_at].mhz, limit_c);
++	printf("SAGIT SPEED: RESULT: the Gold cores stay at %u MHz, lower from %u C%s\n", speeds[now_at].mhz, limit_c,
++	    ramp < top ? "; 1132 MHz until the GPU renderer is live and stable" : "");
++	bool capped = ramp < top;
+ 
+ 	/* 4. stay: temperature four times a second, voltage every second, a calculation on another core every 10 seconds */
+ 	for (uint32_t n = 1;; n++) {
+ 		cpuclk_wait(250);
+-		want = throttle(now_at, top, (int)limit_c * 10, &calm, 250);
++		bool cool = cool_steps && sagit_gpu_cpu_cool();
++		if (cool != capped) {
++			capped = cool;
++			printf("SAGIT SPEED: %s\n", cool ? "1132 MHz cap for the GPU's startup" : "GPU startup over: up to the full speed again");
++		}
++		want = throttle(now_at, cool ? MIN(top, COOL_TOP) : top, (int)limit_c * 10, &calm, 250);
+ 		why = want < 0 ? "no temperature" : n % 4 == 0 ? supply_check(mv) : NULL;
+ 		if (!why && n % 40 == 0) {
+ 			(void)thread_bind(cpu_to_processor((int)(again++ & 3)));
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 956104d..bcda348 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -90,45 +90,53 @@ static struct {
+ } ladder[GPU_VARIANTS];
+ static unsigned ladder_at;                      /* variant being run, or the last one */
+ static bool v0_again;                           /* V0 ran a second time, after cooling (shown as V0r) */
+-static volatile bool v0_cooling;                /* the worker waits below 45 C before that */
++static volatile bool v0_cooling;                /* the worker waits for SAGIT_GPU_COOL_C and SAGIT_SOC_COOL_C before that */
++volatile bool sagit_gpu_cooling;                /* the same, for sweet_gpu.c's status selector */
++volatile bool sagit_gpu_ladder_over;            /* the worker is done: no GPU service will follow on this boot */
++void sagit_renderer_gpu_off(bool verified);     /* sweet_gpu.c */
+ static char heat_status[64];                    /* a named thermal refusal before or between attempts */
+ static void gpu_ms(uint32_t ms);
+ 
+-/* "too hot: cpu6 56.3 C, over 55 C" or the failed read, for the ladder's own thermal checks. */
++/*
++ * The ladder's own thermal checks (owner, 2026-12-09 evening): the GPU pair over SAGIT_GPU_HOT_C or
++ * any sensor over SAGIT_SOC_HOT_C (sweet_gpu.h), named, e.g. "too hot: GPU top 76.1 C, GPU over 75 C",
++ * or the failed read. NULL: cool enough.
++ */
+ static const char *
+-gpu_heat_text(int t, const char *where)
++gpu_heat_check(void)
+ {
+-	if (t <= 0) {
+-		return "temperature sensor read failed";
+-	}
+-	snprintf(heat_status, sizeof(heat_status), "too hot: %s, over 55 C", where);
+-	return heat_status;
++	return sagit_gpu_heat(heat_status, sizeof(heat_status), SAGIT_GPU_HOT_C * 10, SAGIT_SOC_HOT_C * 10) ? heat_status : NULL;
+ }
+ 
+ /*
+  * V0 stopped on heat after the zap loaded (owner, 2026-12-09): with the GPU off and verified
+- * off, wait until the hottest sensor reads below 45 C, at most 3 minutes, beating every second
+- * so the guard stays on. True: cool enough for one more V0 with the resume call.
++ * off, wait until the GPU pair reads at most SAGIT_GPU_COOL_C and every sensor at most
++ * SAGIT_SOC_COOL_C (sweet_gpu.h), at most 3 minutes, beating every second so the guard stays on.
++ * True: cool enough for one more V0 with the resume call.
+  */
+ static bool
+ gpu_cool_for_retry(void)
+ {
+-	char where[32];
++	char where[64];
+ 	__atomic_store_n(&v0_cooling, true, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_gpu_cooling, true, __ATOMIC_RELEASE);
+ 	for (unsigned s = 0;; s++) {
+-		int t = sagit_temp_named(where, sizeof(where));
+-		if (t > 0 && t < 450) {
++		int t = sagit_gpu_heat(where, sizeof(where), SAGIT_GPU_COOL_C * 10, SAGIT_SOC_COOL_C * 10);
++		if (t == 0) {
+ 			printf("SAGIT GPU: LADDER V0 cooled to %s after %u s, GPU off; V0 again with the resume call\n", where, s);
+ 			__atomic_store_n(&v0_cooling, false, __ATOMIC_RELEASE);
++			__atomic_store_n(&sagit_gpu_cooling, false, __ATOMIC_RELEASE);
+ 			return true;
+ 		}
+ 		if (s >= 180 || __atomic_load_n(&sagit_gpu_dead, __ATOMIC_ACQUIRE)) {
+ 			printf("SAGIT GPU: LADDER V0: %s after %u s; no retry\n", where, s);
+ 			__atomic_store_n(&v0_cooling, false, __ATOMIC_RELEASE);
++			__atomic_store_n(&sagit_gpu_cooling, false, __ATOMIC_RELEASE);
+ 			return false;
+ 		}
+ 		if (s % 15 == 0) {
+-			printf("SAGIT GPU: LADDER V0 cooling, GPU off: %s, waiting for 45 C (%u of 180 s)\n", where, s);
++			printf("SAGIT GPU: LADDER V0 cooling, GPU off: %s, waiting for GPU %d C, SoC %d C (%u of 180 s)\n", where,
++			    SAGIT_GPU_COOL_C, SAGIT_SOC_COOL_C, s);
+ 		}
+ 		__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
+ 		gpu_ms(1000);
+@@ -643,11 +651,8 @@ gpu_thread(void *arg, wait_result_t result)
+ 	}
+ 	rail("CX, PM8998 S1", 0x114);
+ 	rail("MX, PM8998 S9", 0x12c);
+-	char where[32];
+ 	(void)sagit_temp_for_gpu();             /* the diagnostic line with the GPU pair */
+-	int t = sagit_temp_named(where, sizeof(where));
+-	if (t <= 0 || t > 550) {
+-		status = gpu_heat_text(t, where);
++	if ((status = gpu_heat_check()) != NULL) {
+ 		goto refused;
+ 	}
+ 	sagit_gpu_careful = level >= 3 || gpu_diag;
+@@ -693,7 +698,7 @@ gpu_thread(void *arg, wait_result_t result)
+ 		__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
+ 		attempted = attempted || __atomic_load_n(&resources, __ATOMIC_ACQUIRE) != 0;
+ 		off = gpu_off(false);
+-		if (sagit_renderer) { off = off && sagit_dma_closed; }
++		if (sagit_renderer) { off = off && sagit_dma_closed; sagit_renderer_gpu_off(off); }
+ 		if (!variant) {
+ 			break;
+ 		}
+@@ -705,7 +710,17 @@ gpu_thread(void *arg, wait_result_t result)
+ 		if (off && variant->zap && !v0_retried && sagit_zap_loaded() &&
+ 		    __atomic_load_n(&sagit_gpu_heat_stop, __ATOMIC_ACQUIRE)) {
+ 			v0_retried = true;
+-			if (gpu_cool_for_retry() && sagit_renderer_rearm_unclaimed()) {
++			bool cool = gpu_cool_for_retry(), rearmed = false;
++			/* The compositor that held the retired service gives its claim back when it closes
++			 * (its dylib exits on "GPU retired"): up to 20 s for that, beating for the guard. */
++			for (unsigned w = 0; cool && w < 20 && !(rearmed = sagit_renderer_rearm_unclaimed()); w++) {
++				__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
++				gpu_ms(1000);
++			}
++			if (cool && !rearmed) {
++				printf("SAGIT GPU: LADDER V0: the compositor still holds the retired service; no retry\n");
++			}
++			if (rearmed) {
+ 				__atomic_store_n(&v0_again, true, __ATOMIC_RELEASE);
+ 				ladder[v].died = NULL;
+ 				ladder[v].off = false;
+@@ -721,9 +736,9 @@ gpu_thread(void *arg, wait_result_t result)
+ 		/* Everything this attempt owned is off and read back: the next variant starts clean. */
+ 		gpu_ms(1000);
+ 		(void)sagit_temp_for_gpu();
+-		t = sagit_temp_named(where, sizeof(where));
+-		if (t <= 0 || t > 550) {
+-			printf("SAGIT GPU: LADDER stops before %s: %s\n", gpu_variants[v + 1].name, gpu_heat_text(t, where));
++		const char *hot = gpu_heat_check();
++		if (hot != NULL) {
++			printf("SAGIT GPU: LADDER stops before %s: %s\n", gpu_variants[v + 1].name, hot);
+ 			break;
+ 		}
+ 		__atomic_store_n(&resources, 0, __ATOMIC_RELEASE);
+@@ -747,9 +762,10 @@ refused:
+ 	}
+ 	__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
+ 	off = gpu_off(false);
+-	if (sagit_renderer) { off = off && sagit_dma_closed; }
++	if (sagit_renderer) { off = off && sagit_dma_closed; sagit_renderer_gpu_off(off); }
+ report:
+ 	__atomic_store_n(&jobs_over, true, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_gpu_ladder_over, true, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&sagit_ladder_running, false, __ATOMIC_RELEASE);
+ 	if (gpu_diag) {
+ 		sagit_gpu_diag_result(status, vbif, khz, ok, attempted, off);
+@@ -769,6 +785,7 @@ report:
+ 	}
+ out:
+ 	__atomic_store_n(&sagit_ladder_running, false, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_gpu_ladder_over, true, __ATOMIC_RELEASE);
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+diff --git a/bsd/dev/sagit_info.c b/bsd/dev/sagit_info.c
+index 8a816b0..888f2eb 100644
+--- a/bsd/dev/sagit_info.c
++++ b/bsd/dev/sagit_info.c
+@@ -202,4 +202,57 @@ sagit_info_init(void)
+ 		thread_deallocate(thread);
+ 	}
+ }
++/*
++ * The overlay's WLAN row (owner, 2026-12-09 evening: modem and Wi-Fi state, read only, no PAS call,
++ * no write). Only registers that are always readable: GCC (GCC_MSS_RESTART 0x79000 and the MSS
++ * clock branches of Linux gcc-msm8998.c, bit 31 = off) and SMEM in DRAM (Linux qcom_smem.c: header
++ * version word 7, the "$TOC" partition table in the last 4 KiB, the "$PRT" partition of hosts
++ * 0 (apps) and 1 (modem), whose used size says whether anything was ever exchanged). The modem
++ * subsystem's own registers (QDSP6SS 0x4080000) are not read: unpowered, they can stall the bus.
++ * Mapped once; read again at every call.
++ */
++uint32_t sagit_smem_pa = 0x86000000u;   /* not static: a VM test may point it at plain memory */
++void sagit_wlan_line(char *line, size_t size);
++void
++sagit_wlan_line(char *line, size_t size)
++{
++	static vm_offset_t gcc79, gcc8a, smem, toc;
++	if (!gcc79) {
++		gcc79 = ml_io_map(0x00179000u, 0x1000);
++		gcc8a = ml_io_map(0x0018a000u, 0x1000);
++		smem = ml_io_map(sagit_smem_pa, 0x1000);
++		toc = ml_io_map(sagit_smem_pa + 0x200000u - 0x1000u, 0x1000);
++	}
++	if (!gcc79 || !gcc8a || !smem || !toc) {
++		strlcpy(line, "WLAN registers could not be mapped", size);
++		return;
++	}
++	uint32_t restart = *(volatile uint32_t *)gcc79;
++	uint32_t ahb = *(volatile uint32_t *)gcc8a, q6 = *(volatile uint32_t *)(gcc8a + 0x40);
++	uint32_t snoc = *(volatile uint32_t *)(gcc8a + 0x3c);
++	uint32_t ver = *(volatile uint32_t *)(smem + 64 + 4 * 7), init = *(volatile uint32_t *)(smem + 192);
++	char part[24] = "no $TOC";
++	if (*(volatile uint32_t *)toc == 0x434f5424u) {         /* "$TOC" */
++		uint32_t n = MIN(*(volatile uint32_t *)(toc + 8), 64u), used = 0, found = 0;
++		for (uint32_t i = 0; i < n; i++) {
++			vm_offset_t e = toc + 32 + 40 * i;
++			uint16_t h0 = *(volatile uint16_t *)(e + 12), h1 = *(volatile uint16_t *)(e + 14);
++			uint32_t off = *(volatile uint32_t *)e;
++			if (((h0 == 0 && h1 == 1) || (h0 == 1 && h1 == 0)) && off && off < 0x200000u - 0x1000u) {
++				vm_offset_t prt = ml_io_map((sagit_smem_pa + off) & ~0xfffu, 0x1000);
++				if (prt) {
++					prt += (sagit_smem_pa + off) & 0xfffu;
++					found = *(volatile uint32_t *)prt == 0x54525024u;      /* "$PRT" */
++					used = found ? *(volatile uint32_t *)(prt + 12) : 0;  /* offset_free_uncached */
++				}
++				break;
++			}
++		}
++		snprintf(part, sizeof(part), found ? "apps-modem %u B" : "no apps-modem", used);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	snprintf(line, size, "WLAN MSS %s bus %c%c%c | SMEM v%u%s | %s | no PAS",
++	    (restart & 1u) ? "held" : "free", (ahb >> 31) ? '0' : '1', (q6 >> 31) ? '0' : '1', (snoc >> 31) ? '0' : '1',
++	    ver >> 16, init == 1 ? " ok" : " uninit", part);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sagit_thermal.c b/bsd/dev/sagit_thermal.c
+index 8d69da0..3336fe1 100644
+--- a/bsd/dev/sagit_thermal.c
++++ b/bsd/dev/sagit_thermal.c
+@@ -121,15 +121,17 @@ sagit_temp_for_gpu(void)
+  * sensor, the hottest by the name of its zone in mainline msm8998.dtsi, e.g. "cpu6 56.3 C", or
+  * "sensor read failed". Returns that temperature in tenths of a degree, 0 if no sensor answered.
+  */
++static const char *const tsens_names[2][14] = {
++	{ "tsens0/0", "cpu0", "cpu1", "cpu2", "cpu3", "cluster0", "cluster1", "cpu4", "cpu5", "cpu6", "cpu7",
++	  "gold L2", "GPU bottom", "GPU top" },
++	{ "tsens1/0", "modem", "memory", "wlan", "DSP", "camera", "multimedia", "tsens1/7" },
++};
++
+ int sagit_temp_named(char *where, size_t size);
+ int
+ sagit_temp_named(char *where, size_t size)
+ {
+-	static const char *const names[2][14] = {
+-		{ "tsens0/0", "cpu0", "cpu1", "cpu2", "cpu3", "cluster0", "cluster1", "cpu4", "cpu5", "cpu6", "cpu7",
+-		  "gold L2", "GPU bottom", "GPU top" },
+-		{ "tsens1/0", "modem", "memory", "wlan", "DSP", "camera", "multimedia", "tsens1/7" },
+-	};
++	const char *const (*names)[14] = tsens_names;
+ 	unsigned block = 0, sensor = 0;
+ 	int gpu[2] = { NO_TEMP, NO_TEMP };
+ 	int hot = tsens_hottest(&block, &sensor, gpu);
+@@ -144,6 +146,56 @@ sagit_temp_named(char *where, size_t size)
+ 	return MAX(hot, 1);
+ }
+ 
++/*
++ * The GPU's thermal gate (owner, 2026-12-09 evening: gates up to Xiaomi's own limits, the GPU's
++ * sensors for GPU decisions and a higher ceiling for the whole SoC). One read of every sensor.
++ * gpu10 applies to the GPU pair (tsens0/12 "GPU bottom", tsens0/13 "GPU top"), soc10 to every
++ * other sensor; both in tenths of a degree (sweet_gpu.h: SAGIT_GPU_HOT_C and the others).
++ * 0: below both, why = "GPU 41.2 C, SoC cluster1 48.0 C". -1: a sensor read failed. Otherwise the
++ * temperature that crossed, why = "too hot: GPU top 76.1 C, GPU over 75 C" or
++ * "too hot: cluster1 71.0 C, SoC over 70 C".
++ */
++int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);
++int
++sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10)
++{
++	unsigned block = 0, sensor = 0;
++	int gpu[2] = { NO_TEMP, NO_TEMP }, hot = NO_TEMP;
++	if (tm[0] && tm[1]) {
++		for (unsigned b = 0; b < 2; b++) {
++			for (unsigned i = 1; i < sagit_tsens_n[b]; i++) {
++				int sample = tsens_read(b, i);          /* once per sensor */
++				if (b == 0 && i >= 12) {
++					gpu[i - 12] = sample;           /* the GPU pair: judged by gpu10 only */
++				} else if (sample > hot) {
++					hot = sample;
++					block = b;
++					sensor = i;
++				}
++			}
++		}
++	}
++	if (hot == NO_TEMP || gpu[0] == NO_TEMP || gpu[1] == NO_TEMP) {
++		strlcpy(why, "temperature sensor read failed", size);
++		return -1;
++	}
++	char g[16], h[16];
++	int gmax = MAX(gpu[0], gpu[1]);
++	const char *name = block < 2 && sensor < 14 && tsens_names[block][sensor] ? tsens_names[block][sensor] : "tsens?";
++	tsens_text(g, sizeof(g), gmax);
++	tsens_text(h, sizeof(h), hot);
++	if (gmax > gpu10) {
++		snprintf(why, size, "too hot: %s %s, GPU over %d C", gpu[1] >= gpu[0] ? "GPU top" : "GPU bottom", g, gpu10 / 10);
++		return MAX(gmax, 1);
++	}
++	if (hot > soc10) {
++		snprintf(why, size, "too hot: %s %s, SoC over %d C", name, h, soc10 / 10);
++		return MAX(hot, 1);
++	}
++	snprintf(why, size, "GPU %s, SoC %s %s", g, name, h);
++	return 0;
++}
++
+ /* For sagit_cpuclk.c: the hottest sensor now, tenths of a degree. 0: not read, or no sensor answers */
+ int
+ sagit_temp_now(void)
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 23fae28..38d9634 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -259,6 +259,14 @@ static bool mesa_reason_set;
+ static uint32_t smmu_last_gf, smmu_last_fsr;    /* the last fault smmu_clean() saw, before it cleared it */
+ static uint64_t smmu_last_far;
+ static uint32_t render_gpu_frames;      /* presented surfaces written by a completed GPU submission */
++/*
++ * Generations (owner, 2026-12-09 evening: no leaked buffers, reconnect after the V0 retry): +1 each
++ * time the service is offered. off_gen: the last generation whose GPU was verified off afterwards
++ * (clocks, GX, supply and DMA read back off): nothing of it can reach memory any more.
++ */
++static uint32_t service_gen, off_gen;
++static uint64_t frames_since;           /* the first GPU frame of the live service, 0 before */
++static uint64_t wait_end;               /* the compositor's open waits until then; 0: not set */
+ 
+ /* The overlay's ZAP row: double-buffered, written by the worker, copied once a second. */
+ static char zap_rows[2][68];
+@@ -309,6 +317,98 @@ sagit_renderer_retire(const char *reason)
+ 	}
+ }
+ 
++uint32_t
++sagit_renderer_gen(void)
++{
++	return __atomic_load_n(&service_gen, __ATOMIC_ACQUIRE);
++}
++
++/* The service of generation gen is live: its claimed client may use the GPU. */
++bool
++sagit_renderer_live_gen(uint32_t gen)
++{
++	return sagit_renderer_live() && __atomic_load_n(&service_gen, __ATOMIC_ACQUIRE) == gen;
++}
++
++/*
++ * sagit_gpu.c, after each attempt's shutdown. Verified: the services offered so far can no longer
++ * read or write memory, so their clients' buffers are freed without waiting for submissions that
++ * will never complete (before: "bo ... busy at free, leaked", 2026-12-09 17:30).
++ */
++void
++sagit_renderer_gpu_off(bool verified)
++{
++	if (verified && !__atomic_load_n(&render_live, __ATOMIC_ACQUIRE)) {
++		__atomic_store_n(&off_gen, __atomic_load_n(&service_gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
++		thread_wakeup(&off_gen);
++	}
++}
++
++/* Up to ms for the GPU of generation gen to be verified off. */
++bool
++sagit_renderer_wait_off(uint32_t gen, unsigned ms)
++{
++	uint64_t end;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &end);
++	while ((int32_t)(__atomic_load_n(&off_gen, __ATOMIC_ACQUIRE) - gen) < 0) {
++		if (mach_absolute_time() >= end) {
++			return false;
++		}
++		uint64_t deadline;
++		clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
++		if (assert_wait_deadline(&off_gen, THREAD_UNINT, deadline) == THREAD_WAITING) {
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++	return true;
++}
++
++/*
++ * gpu.img's CPU speed (owner, 2026-12-09 evening): the Gold cores stay at 1132 MHz while the ladder
++ * runs and until the renderer has shown GPU frames for 60 s; 1728 MHz after that, or once the
++ * ladder is over without a GPU (the CPU then draws everything and nothing is left to keep cool).
++ */
++bool
++sagit_gpu_cpu_cool(void)
++{
++	extern volatile bool sagit_gpu_ladder_over;
++	if (!sagit_renderer || __atomic_load_n(&sagit_gpu_ladder_over, __ATOMIC_ACQUIRE)) {
++		return false;
++	}
++	uint64_t since = __atomic_load_n(&frames_since, __ATOMIC_ACQUIRE), ns = 0;
++	if (!sagit_renderer_live() || since == 0) {
++		return true;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
++	return ns < 60ull * NSEC_PER_SEC;
++}
++
++/*
++ * SweetGPU selector 19 (both kinds of client): 0 starting, 1 live, 2 retired, 3 cooling for the
++ * V0 retry, 4 over (no GPU on this boot), with the generation, whether a client holds it, and the
++ * reason, so the dylib reports "GPU retired: <reason>" instead of a bare kIOReturnNotReady.
++ */
++uint32_t
++sagit_renderer_status(char *reason, size_t size, uint32_t *gen, bool *claimed)
++{
++	extern volatile bool sagit_gpu_ladder_over, sagit_gpu_cooling;
++	const char *err = __atomic_load_n(&render_error, __ATOMIC_ACQUIRE);
++	const char *why = __atomic_load_n(&sagit_renderer_reason, __ATOMIC_ACQUIRE);
++	*gen = __atomic_load_n(&service_gen, __ATOMIC_ACQUIRE);
++	*claimed = __atomic_load_n(&render_claimed, __ATOMIC_ACQUIRE);
++	strlcpy(reason, err ? err : why ? why : "", size);
++	if (__atomic_load_n(&sagit_gpu_ladder_over, __ATOMIC_ACQUIRE)) {
++		return 4;
++	}
++	if (__atomic_load_n(&sagit_gpu_cooling, __ATOMIC_ACQUIRE)) {
++		return 3;
++	}
++	if (sagit_renderer_live()) {
++		return 1;
++	}
++	return err && __atomic_load_n(&render_published, __ATOMIC_ACQUIRE) ? 2 : 0;
++}
++
+ /* A stop with its numbers, in its own buffer: written only while nothing retired the renderer. */
+ static void __printflike(2, 3)
+ retire_with(char *buf, const char *fmt, ...)
+@@ -382,8 +482,11 @@ sagit_gles_note(const char *text, size_t len)
+ 		len--;
+ 	}
+ 	lck_mtx_lock(&sagit_gles_lock);
+-	if (!(__atomic_load_n(&render_error, __ATOMIC_ACQUIRE) && __atomic_load_n(&render_published, __ATOMIC_ACQUIRE) &&
+-	    gles_after_stop++ >= 2)) {
++	bool stopped = __atomic_load_n(&render_error, __ATOMIC_ACQUIRE) && __atomic_load_n(&render_published, __ATOMIC_ACQUIRE);
++	if (!stopped) {
++		gles_after_stop = 0;            /* a later service (the V0 retry) shows its lines again */
++	}
++	if (!stopped || gles_after_stop++ < 2) {
+ 		uint32_t seq = gles_seq++;
+ 		snprintf(gles_ring[seq % GLES_ROWS], sizeof(gles_ring[0]), "GL%u %.*s", seq + 1, (int)MIN(len, 64u), text);
+ 	}
+@@ -410,10 +513,22 @@ sagit_renderer_claim(void)
+ 	           false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+ }
+ 
++/*
++ * The claimed client is gone (SweetGPU.cpp, after its buffers were freed or left wired). Its
++ * service ends with it as before; the claim is given back once that service is no longer live,
++ * so that the next compositor may claim a later service (the V0 retry after cooling).
++ */
+ void
+ sagit_renderer_release(void)
+ {
+ 	sagit_renderer_retire("compositor disconnected");
++	for (unsigned i = 0; i < 100 && __atomic_load_n(&render_live, __ATOMIC_ACQUIRE); i++) {
++		delay(100 * 1000);              /* the service loop ends within a second of the retire */
++	}
++	if (!__atomic_load_n(&render_live, __ATOMIC_ACQUIRE)) {
++		__atomic_store_n(&render_claimed, false, __ATOMIC_RELEASE);
++		printf("SAGIT GPU: the compositor's claim is given back (service ended)\n");
++	}
+ }
+ 
+ /* True once the service was offered to a client on this boot. */
+@@ -451,6 +566,7 @@ sagit_renderer_rearm_unclaimed(void)
+ 	__atomic_store_n(&render_published, false, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&render_error, NULL, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&sagit_renderer_reason, "V0 retry after cooling", __ATOMIC_RELEASE);
++	__atomic_store_n(&wait_end, 0, __ATOMIC_RELEASE);     /* the next compositor's open waits anew */
+ 	return true;
+ }
+ 
+@@ -469,7 +585,6 @@ sagit_zap_loaded(void)
+ const char *
+ sagit_renderer_wait_claim(unsigned max_seconds)
+ {
+-	static uint64_t wait_end;
+ 	uint64_t expected = 0, candidate;
+ 	clock_interval_to_deadline(max_seconds, NSEC_PER_SEC, &candidate);
+ 	(void)__atomic_compare_exchange_n(&wait_end, &expected, candidate, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+@@ -1596,6 +1711,10 @@ static bool
+ vm_init(vm_offset_t smmu)
+ {
+ 	g_smmu = smmu;
++	/* A later start (the V0 retry) gets new, empty L2 tables below: the L3 tables of the previous
++	 * service are not linked into them, so they must not be found again by vm_tables(). The GPU
++	 * that used them is verified off; their pages stay allocated (a few, once per boot). */
++	bzero(g_l3, sizeof(g_l3));
+ 	g_maps = kalloc_data(VM_MAPS * sizeof(g_maps[0]), Z_WAITOK | Z_ZERO);
+ 	g_owner = kalloc_data(GVA_PAGES * sizeof(g_owner[0]), Z_WAITOK | Z_ZERO);
+ 	vm_offset_t pad_va;
+@@ -1781,6 +1900,40 @@ sagit_renderer_unmap(uint64_t va)
+ 	return true;
+ }
+ 
++/*
++ * A buffer of a retired service whose GPU was verified off (SweetGPU.cpp freeBo): nothing can
++ * use its mapping any more, so it is removed without TLB maintenance (the SMMU may be off).
++ * If a later start already replaced the tables (vm_init), there is nothing left to remove.
++ * True: the pages may be freed.
++ */
++bool
++sagit_renderer_forget(uint64_t va, uint32_t gen)
++{
++	if ((int32_t)(__atomic_load_n(&off_gen, __ATOMIC_ACQUIRE) - gen) < 0) {
++		return false;
++	}
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	if (g_maps != NULL && !__atomic_load_n(&render_live, __ATOMIC_ACQUIRE) &&
++	    __atomic_load_n(&service_gen, __ATOMIC_ACQUIRE) == gen &&
++	    va >= GVA_BASE && va - GVA_BASE < (uint64_t)GVA_PAGES * PAGE_SIZE && !(va & PAGE_MASK)) {
++		uint32_t first = (uint32_t)((va - GVA_BASE) / PAGE_SIZE), m = g_owner[first];
++		if (m != 0 && m != VM_GUARD && g_maps[m].va == va) {
++			uint32_t n = g_maps[m].npages;
++			uint64_t *pages = g_maps[m].pa;
++			vm_ptes(first, n + VM_PAD, NULL, false);
++			for (uint32_t p = 0; p < n + VM_PAD; p++) {
++				g_owner[first + p] = 0;
++			}
++			g_maps[m] = (struct vm_mapping){ 0 };
++			lck_mtx_unlock(&sweet_gpu_vm_lock);
++			kfree_data(pages, n * sizeof(uint64_t));
++			return true;
++		}
++	}
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	return true;
++}
++
+ void
+ sweet_gpu_vm_unmap(uint64_t va)
+ {
+@@ -3398,7 +3551,7 @@ a540_followup(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch,
+ 
+ /* The 342 MHz step and its overlay note, defined after the zap path below. */
+ static void clock_status(const char *fmt, ...) __printflike(1, 2);
+-static void a540_raise_clock(vm_offset_t gpu, int temp);
++static void a540_raise_clock(vm_offset_t gpu);
+ 
+ /* Keep a single nonsecure compositor address space until the first fault.
+  * Only drawing registers and context state are accessible from client IBs.
+@@ -3444,6 +3597,8 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 	g_fence_va = kva + 64;
+ 	g_fence_pa = scratch + 64;
+ 	__atomic_store_n(&sagit_renderer_reason, "awaiting compositor", __ATOMIC_RELEASE);
++	__atomic_store_n(&frames_since, 0, __ATOMIC_RELEASE);
++	__atomic_add_fetch(&service_gen, 1, __ATOMIC_ACQ_REL);
+ 	__atomic_store_n(&render_published, true, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&render_live, true, __ATOMIC_RELEASE);
+ 	uint64_t claim_by;
+@@ -3454,15 +3609,11 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 		gpu_sleep(1);
+ 		lck_mtx_lock(&sweet_gpu_vm_lock);
+ 		if (sagit_renderer_live() && !sagit_gpu_dead) {
+-			char where[32];
+-			int t = sagit_temp_named(where, sizeof(where));
+-			if (t <= 0 || t > 550) {
+-				/* Name it (owner, 2026-12-09): the sensor and its temperature, or the failed read. */
+-				if (t <= 0) {
+-					strlcpy(heat_reason, "temperature sensor read failed", sizeof(heat_reason));
+-				} else {
+-					snprintf(heat_reason, sizeof(heat_reason), "too hot: %s, over 55 C", where);
+-				}
++			char where[64];
++			int t = sagit_gpu_heat(where, sizeof(where), SAGIT_GPU_HOT_C * 10, SAGIT_SOC_HOT_C * 10);
++			if (t != 0) {
++				/* Named (owner, 2026-12-09): the sensor and its temperature, or the failed read. */
++				strlcpy(heat_reason, where, sizeof(heat_reason));
+ 				printf("SAGIT GPU: renderer stops: %s\n", heat_reason);
+ 				__atomic_store_n(&sagit_gpu_heat_stop, true, __ATOMIC_RELEASE);
+ 				sagit_renderer_retire(heat_reason);
+@@ -3476,10 +3627,11 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 				sagit_renderer_retire("compositor did not submit");
+ 			} else if (frame_seen && !clock_tried) {
+ 				clock_tried = true;     /* one clean check after the frame: the only attempt */
+-				a540_raise_clock(gpu, t);
++				a540_raise_clock(gpu);
+ 			} else if (!frame_seen && __atomic_load_n(&render_gpu_frames, __ATOMIC_ACQUIRE) &&
+ 			    __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE)) {
+ 				frame_seen = true;
++				__atomic_store_n(&frames_since, mach_absolute_time(), __ATOMIC_RELEASE);
+ 			}
+ 		}
+ 		lck_mtx_unlock(&sweet_gpu_vm_lock);
+@@ -3760,11 +3912,11 @@ sagit_gpu_clock_line(char *line, size_t size)
+  * leaves the loop before this.
+  */
+ static void
+-a540_raise_clock(vm_offset_t gpu, int temp)
++a540_raise_clock(vm_offset_t gpu)
+ {
+-	char why[48] = "";
+-	if (temp > 500) {
+-		clock_status("stays, %d.%d C above 50 C", temp / 10, temp % 10);
++	char why[64] = "";
++	if (sagit_gpu_heat(why, sizeof(why), SAGIT_GPU_342_C * 10, SAGIT_SOC_342_C * 10) != 0) {
++		clock_status("stays, %.40s", why);
+ 		return;
+ 	}
+ 	uint32_t before = a540_core_khz(gpu);
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 27120af..e024921 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -124,6 +124,20 @@ bool sagit_renderer_rearm_unclaimed(void);
+  * by mem.c) fill the overlay's GL rows. Two lines after a stop, the rows freeze.
+  */
+ void sagit_renderer_mesa_failed(const void *text, size_t len);
++/*
++ * Retire and reconnect (owner, 2026-12-09 evening). gen: +1 each time the service is offered; a
++ * client's claim belongs to one. gpu_off: sagit_gpu.c after each attempt's shutdown. wait_off and
++ * forget: a retired service's buffers are freed once its GPU is verified off (no TLB maintenance).
++ * status: SweetGPU selector 19 (0 starting, 1 live, 2 retired, 3 cooling for the V0 retry, 4 over).
++ * cpu_cool: sagit_cpuclk.c keeps 1132 MHz while it is true.
++ */
++uint32_t sagit_renderer_gen(void);
++bool sagit_renderer_live_gen(uint32_t gen);
++void sagit_renderer_gpu_off(bool verified);
++bool sagit_renderer_wait_off(uint32_t gen, unsigned ms);
++bool sagit_renderer_forget(uint64_t va, uint32_t gen);
++uint32_t sagit_renderer_status(char *reason, size_t size, uint32_t *gen, bool *claimed);
++bool sagit_gpu_cpu_cool(void);
+ void sagit_gles_note(const char *text, size_t len);
+ unsigned sagit_gles_rows(char rows[][68], unsigned max);
+ 
+@@ -180,6 +194,22 @@ void sweet_gpu_get_info(struct sweet_gpu_info *info);
+ /* The fence page (SweetGPU allocates it so that it can map it into clients). */
+ void sweet_gpu_set_fence_page(uintptr_t kva, uint64_t pa);
+ 
++/*
++ * The GPU's thermal gates in degrees C (owner, 2026-12-09 evening, up to Xiaomi's own limits).
++ * GPU: the two GPU sensors, 15 C below the "hot" trip (90 C) of mainline msm8998.dtsi's
++ * gpu-top/gpu-bottom zones. SOC: every sensor, the first CPU limit of Xiaomi's stock kernel
++ * (qcom,msm-thermal core-limit-temp = <70> in the sagit device tree; hotplug 105 C, reset 115 C).
++ * COOL: the V0 retry after a heat stop waits for both. 342: the 342 MHz step.
++ */
++#define SAGIT_GPU_HOT_C         75
++#define SAGIT_SOC_HOT_C         70
++#define SAGIT_GPU_COOL_C        65
++#define SAGIT_SOC_COOL_C        60
++#define SAGIT_GPU_342_C         60
++#define SAGIT_SOC_342_C         65
++int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);      /* sagit_thermal.c */
++
++
+ __END_DECLS
+ 
+ #endif /* _SWEET_GPU_H */
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index a98521d..cc0de25 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -45,6 +45,7 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include "sweet_gpu.h"
+ 
+ extern struct processor *cpu_to_processor(int cpu);
+ extern struct processor *thread_bind(struct processor *processor);
+@@ -637,6 +638,10 @@ uint32_t sagit_center_wiring_snapshot(void);
+ void sagit_gpu_diag_lines(char *registry, char *probe, size_t size);
+ void sagit_gpu_renderer_lines(char *big, char *ladder, char *zap, char *open, size_t size);
+ unsigned sagit_gles_rows(char rows[][68], unsigned max);       /* sweet_gpu.c */
++void sagit_home_line(char *line, size_t size);                  /* sweet_touch.c */
++void sagit_wlan_line(char *line, size_t size);                  /* sagit_info.c */
++int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);       /* sagit_thermal.c */
++uint32_t sagit_cpu_mhz(bool *capped);                           /* sagit_cpuclk.c */
+ extern bool sagit_renderer;
+ 
+ static const char *
+@@ -675,8 +680,8 @@ sagit_input_overlay(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+ 	char gles[4][68];
+-	const char *rows[INPUT_ROWS + 12];
+-	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1];
++	const char *rows[INPUT_ROWS + 14];
++	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1], heat[OV_COLS + 1], wlan[OV_COLS + 1];
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
+@@ -704,11 +709,22 @@ sagit_input_overlay(void)
+ 				rows[offset++] = gles[i];
+ 			}
+ 		}
+-		snprintf(center, sizeof(center), "FPC IRQ121 %s edges %u | EN %s | RESET %s",
+-		    !(state >> 31) ? "?" : (state & 1u) ? "1" : "0",
+-		    (state & 0x7fffffffu) >> 1, sagit_center_pin_mode(wires),
+-		    sagit_center_pin_mode(wires >> 4));
++		(void)state;
++		(void)wires;
++		/* Owner, 2026-12-09 evening: the center pad, the heat and the modem in one photo. */
++		sagit_home_line(center, sizeof(center));
+ 		rows[offset++] = center;
++		if (sagit_renderer) {
++			bool capped = false;
++			char t[64];
++			uint32_t mhz = sagit_cpu_mhz(&capped);
++			(void)sagit_gpu_heat(t, sizeof(t), 1000, 1000);         /* only the reading, no gate */
++			snprintf(heat, sizeof(heat), "HEAT CPU %u%s | %s | gate %d/%d C", mhz,
++			    capped ? " cap" : "", t, SAGIT_GPU_HOT_C, SAGIT_SOC_HOT_C);
++			rows[offset++] = heat;
++		}
++		sagit_wlan_line(wlan, sizeof(wlan));
++		rows[offset++] = wlan;
+ 	}
+ 	lck_mtx_lock(&sagit_input_trace_lock);
+ 	uint32_t n = MIN(input_seq, INPUT_ROWS);
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 9e95887..4cd8236 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -651,13 +651,34 @@ touch_poll(void)
+ 	return 0;
+ }
+ 
+-/* Stock GPIO121 is a sensor notification line. Polling its inherited state
+- * must never arm it, clear it or turn an edge into a Home report. */
++/*
++ * The center pad under the glass (owner, 2026-12-09 evening: power and configure the fingerprint
++ * module the way stock does; never read fingerprints, never touch the secure world).
++ * Stock, CERTAIN from Xiaomi's sagit device tree and sagit-o-oss fpc1268_tee/fpc1020_tee.c:
++ *  - GPIO35 enables fp_vdd_vreg (regulator-fixed, enable-active-high, 4 ms startup, always on;
++ *    the PCIe node that also names it is disabled);
++ *  - GPIO37 is the sensor's reset, active low (msm_gpio_37 output-low / _output_high, 2 mA);
++ *  - GPIO121 its interrupt (msm_gpio_121: input, 2 mA, pull-down; IRQF_TRIGGER_RISING);
++ *  - hw_reset(): reset high 100 us, low 5 ms, high 5 ms, then the IRQ level is read.
++ * The stock kernel never talks to the sensor: Xiaomi's TrustZone app arms finger detection over
++ * SPI (BLSP2 QUP6, not Linux's) and the fingerprint HAL injects Home. Here a rising IRQ121 edge,
++ * if the sensor gives one by itself, is sent as one Home press (iOS makes double press and wake).
++ * GPIO121's edges are latched by the TLMM's raw status (interrupt not enabled, nothing routed).
++ */
+ /* Notification, supply-enable and reset; known W1 TLMM pages. */
+ uint32_t sagit_center_gpio_pa[3] = { 0x03d79000u, 0x03923000u, 0x03925000u };
+ static uint32_t sagit_center_state, sagit_center_wiring;
+ uint32_t sagit_center_snapshot(void);
+ uint32_t sagit_center_wiring_snapshot(void);
++/* The overlay's HOME row (sweet_perf.c). */
++static struct {
++	uint32_t up;            /* 1 supply on, 2 reset released, 4 edge latch armed, 8 could not map */
++	uint32_t after_reset;   /* IRQ121 level 5 ms after the reset, 2: not read */
++	uint32_t rises, falls, homes;
++	uint64_t last;          /* mach time of the last edge */
++	bool storm;             /* more than 6 rising edges in 3 s: no more Home from it */
++} fp = { .after_reset = 2 };
++void sagit_home_line(char *line, size_t size);
+ 
+ uint32_t
+ sagit_center_wiring_snapshot(void)
+@@ -701,6 +722,102 @@ sagit_center_sample(vm_offset_t gpio)
+ 	__atomic_store_n(&sagit_center_state, state, __ATOMIC_RELEASE);
+ }
+ 
++#define FP_CFG_IN_PD     0x001u                         /* gpio, 2 mA, pull-down, input */
++#define FP_CFG_OUT       0x200u                         /* gpio, 2 mA, no pull, output enable */
++#define FP_INTR_BOTH     ((3u << 5) | (1u << 4) | (3u << 2) | (1u << 1))   /* apps, raw status, both edges */
++
++static void
++fp_thread(void *arg, __unused wait_result_t result)
++{
++	vm_offset_t irq = (vm_offset_t)arg;
++	vm_offset_t en = ml_io_map(sagit_center_gpio_pa[1], 0x1000);
++	vm_offset_t rst = ml_io_map(sagit_center_gpio_pa[2], 0x1000);
++	if (!irq || !en || !rst) {
++		fp.up = 8;
++		goto out;
++	}
++	printf("SAGIT HOME: center pad: stock fingerprint power-up: GPIO121 input pull-down, GPIO37 reset low, GPIO35 supply on\n");
++	touch_wr(irq, TLMM_INTR_CFG, 0);                /* nothing latched or routed while it starts */
++	touch_wr(irq, 0, FP_CFG_IN_PD);
++	touch_wr(rst, 4, 0);                            /* latch low first, then drive: no high glitch */
++	touch_wr(rst, 0, FP_CFG_OUT);
++	touch_wr(en, 4, 2);                             /* supply enable high */
++	touch_wr(en, 0, FP_CFG_OUT);
++	fp.up = 1;
++	touch_wait(5);                                  /* fp_vdd_vreg startup-delay-us 4000, then PWR_ON_SLEEP */
++	touch_wr(rst, 4, 2);                            /* hw_reset(): high 100 us */
++	delay(200);
++	touch_wr(rst, 4, 0);                            /* low 5 ms */
++	touch_wait(6);
++	touch_wr(rst, 4, 2);                            /* high 5 ms */
++	touch_wait(6);
++	fp.up = 3;
++	fp.after_reset = touch_rd(irq, 4) & 1u;
++	printf("SAGIT HOME: center pad: supply %s, reset %s, IRQ after reset %u\n",
++	    (touch_rd(en, 4) & 2u) ? "on" : "NOT on", (touch_rd(rst, 4) & 2u) ? "released" : "NOT released", fp.after_reset);
++	touch_wait(200);                                /* the reset's own edge is not a press */
++	touch_wr(irq, TLMM_INTR_CFG, FP_INTR_BOTH);
++	touch_wr(irq, TLMM_INTR_STATUS, 0);
++	fp.up = 7;
++	uint64_t window = 0, up_at = 0;
++	uint32_t in_window = 0;
++	for (;;) {
++		touch_wait(10);
++		uint64_t now = mach_absolute_time(), ns;
++		if (up_at && now >= up_at) {
++			sweet_hid_key(3, 0);
++			up_at = 0;
++		}
++		if (!(touch_rd(irq, TLMM_INTR_STATUS) & 1u)) {
++			continue;
++		}
++		touch_wr(irq, TLMM_INTR_STATUS, 0);
++		uint32_t level = touch_rd(irq, 4) & 1u;
++		fp.last = now;
++		if (!level) {
++			fp.falls++;
++			continue;
++		}
++		fp.rises++;
++		absolutetime_to_nanoseconds(now - window, &ns);
++		if (window == 0 || ns > 3ull * NSEC_PER_SEC) {
++			window = now;
++			in_window = 0;
++		}
++		if (++in_window > 6 && !fp.storm) {
++			fp.storm = true;
++			printf("SAGIT HOME: center pad: more than 6 rising edges in 3 s, no more Home from it\n");
++		}
++		printf("SAGIT HOME: center pad IRQ121 rising edge %u%s\n", fp.rises, fp.storm ? " (storm, ignored)" : ": Home");
++		sagit_input_note("center IRQ121 rise %u%s", fp.rises, fp.storm ? " storm" : " Home");
++		if (!fp.storm && up_at == 0) {
++			fp.homes++;
++			sweet_hid_key(3, 1);
++			clock_interval_to_deadline(80, NSEC_PER_MSEC, &up_at);
++		}
++	}
++out:
++	printf("SAGIT HOME: center pad: TLMM pages could not be mapped\n");
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* "HOME F1A 00 | FP on IRQ121 0 (after reset 1) | edges 0/0 Home 0 | last 12 s" */
++void
++sagit_home_line(char *line, size_t size)
++{
++	char last[20] = "";
++	if (fp.last) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - fp.last, &ns);
++		snprintf(last, sizeof(last), " | last %llu s", ns / NSEC_PER_SEC);
++	}
++	const char *state = fp.up & 8u ? "unmapped" : (fp.up & 3u) == 3u ? "on" : fp.up & 1u ? "starting" : "off";
++	snprintf(line, size, "HOME F1A %02x | FP %s IRQ121 %u rst %c | edge %u/%u Home %u%s%s",
++	    capkeys.down, state, sagit_center_snapshot() & 1u, fp.after_reset == 2 ? '?' : (char)('0' + fp.after_reset),
++	    fp.rises, fp.falls, fp.homes, fp.storm ? " STORM" : "", last);
++}
++
+ static void
+ touch_thread(void *arg, wait_result_t result)
+ {
+@@ -717,7 +834,13 @@ touch_thread(void *arg, wait_result_t result)
+ 		uint32_t supply = sagit_center_wire(1);
+ 		uint32_t reset = sagit_center_wire(2);
+ 		__atomic_store_n(&sagit_center_wiring, supply | (reset << 4), __ATOMIC_RELEASE);
++		printf("SAGIT HOME: center pad before power-up: supply GPIO35 %#x, reset GPIO37 %#x, IRQ121 %u\n",
++		    supply, reset, center ? touch_rd(center, 4) & 1u : 9u);
+ 		sagit_center_sample(center);
++		thread_t fpt;
++		if (center && kernel_thread_start(fp_thread, (void *)center, &fpt) == KERN_SUCCESS) {
++			thread_deallocate(fpt);
++		}
+ 	}
+ 	int test = 0;
+ 	(void)PE_parse_boot_argn("sagit_touchtest", &test, sizeof(test));
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index eb6023f..38be6df 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -144,6 +144,8 @@ class SweetGPUUserClient : public IOUserClient {
+ 
+ 	task_t fTask;
+ 	bool fRenderer;
++	bool fStatusOnly;               /* type 1: backboardd's watcher, selector 19 only, never claims */
++	uint32_t fGen;                  /* the generation of the service this client claimed */
+ 	IOLock *fLock;
+ 	struct sweet_gpu_map fMaps[SWEET_GPU_MAX_MAPS];
+ 	struct sweet_gpu_bo *fBos;
+@@ -194,6 +196,13 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ 			why = "caller is not a platform binary";
+ 		} else if (!identity || strcmp(identity, "com.apple.backboardd") != 0) {
+ 			why = "caller is not com.apple.backboardd";
++		} else if (type == 1) {
++			/* Status only (owner, 2026-12-09 evening): a backboardd that runs on the CPU watches
++			 * for the V0 retry's service with selector 19, then restarts to claim it. */
++			fStatusOnly = true;
++			fTask = owningTask;
++			fLock = IOLockAlloc();
++			return fLock != NULL;
+ 		} else {
+ 			/* The ladder may still be starting the GPU: wait for its verdict. */
+ 			why = sagit_renderer_wait_claim(75);
+@@ -204,7 +213,8 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ 			return false;
+ 		}
+ 		__atomic_store_n(&sagit_open_reason, "backboardd holds the GPU", __ATOMIC_RELEASE);
+-		IOLog("SAGIT GPU: open by %s granted\n", who);
++		fGen = sagit_renderer_gen();
++		IOLog("SAGIT GPU: open by %s granted (service %u)\n", who, fGen);
+ 		fRenderer = true;
+ 	}
+ 	bzero(fMaps, sizeof(fMaps));
+@@ -218,7 +228,7 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ void
+ SweetGPUUserClient::free()
+ {
+-	if (fRenderer) { sagit_renderer_release(); }
++	if (fRenderer) { sagit_renderer_retire("compositor disconnected"); }
+ 	if (fLock != NULL) {
+ 		for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS; i++) {
+ 			unmapSlot(i);
+@@ -229,6 +239,8 @@ SweetGPUUserClient::free()
+ 		IOLockFree(fLock);
+ 		fLock = NULL;
+ 	}
++	/* Every buffer is freed or left wired: the claim may be given back for a later service. */
++	if (fRenderer) { sagit_renderer_release(); }
+ 	if (fBos != NULL) {
+ 		IOFreeData(fBos, fBoCap * sizeof(fBos[0]));
+ 		fBos = NULL;
+@@ -372,12 +384,25 @@ SweetGPUUserClient::freeBo(struct sweet_gpu_bo *b)
+ 	if (b->md == NULL) {
+ 		return;
+ 	}
+-	if (b->used && sweet_gpu_wait(b->last_seq, 2000) != 0) {
++	bool dead = false;
++	if (fRenderer && !sagit_renderer_live_gen(fGen)) {
++		/*
++		 * This client's service was retired (heat, a fault, ...): its submissions will never
++		 * complete, but once the GPU is verified off nothing can reach the buffer any more
++		 * (owner, 2026-12-09 evening: "busy at free, leaked" on the heat stop). Unverified: wired.
++		 */
++		if (!sagit_renderer_wait_off(fGen, 8000)) {
++			printf("SWEET GPU: bo %llx: GPU not verified off, left wired\n", b->iova);
++			bzero(b, sizeof(*b));
++			return;
++		}
++		dead = true;
++	} else if (b->used && sweet_gpu_wait(b->last_seq, 2000) != 0) {
+ 		printf("SWEET GPU: bo %llx busy at free, leaked\n", b->iova);
+ 		bzero(b, sizeof(*b));
+ 		return;
+ 	}
+-	if (!sagit_renderer_unmap(b->iova)) {
++	if (dead ? !sagit_renderer_forget(b->iova, fGen) : !sagit_renderer_unmap(b->iova)) {
+ 		/* Preserve all wired references until reboot when isolation cannot be verified. */
+ 		bzero(b, sizeof(*b));
+ 		return;
+@@ -603,6 +628,22 @@ IOReturn
+ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
+ {
++	if (sagit_renderer && (fRenderer || fStatusOnly) && current_task() == fTask && selector == 19) {
++		/* Renderer status (owner, 2026-12-09 evening): state, generation, claimed, reason. */
++		if (args->scalarOutputCount < 3 || args->structureOutput == NULL || args->structureOutputSize < 2) {
++			return kIOReturnBadArgument;
++		}
++		uint32_t gen = 0;
++		bool claimed = false;
++		char reason[64];
++		args->scalarOutput[0] = sagit_renderer_status(reason, sizeof(reason), &gen, &claimed);
++		args->scalarOutput[1] = gen;
++		args->scalarOutput[2] = claimed;
++		args->scalarOutputCount = 3;
++		strlcpy((char *)args->structureOutput, reason, args->structureOutputSize);
++		args->structureOutputSize = (uint32_t)strlen((char *)args->structureOutput) + 1;
++		return kIOReturnSuccess;
++	}
+ 	if (sagit_renderer && (!fRenderer || current_task() != fTask || selector < 10 || selector > 18)) {
+ 		return kIOReturnNotPermitted;
+ 	}
+-- 
+2.53.0
+
