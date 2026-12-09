@@ -1,0 +1,241 @@
+From d3803a294a50a5cf4b332830d7e809a9baa9d4d1 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 00:39:27 +0100
+Subject: [PATCH] SAGIT: read-only DISP and RPM overlay rows (display pipe,
+ panel refresh, RPM GLINK table), late, clock-gated
+
+---
+ bsd/dev/sagit_info.c | 180 +++++++++++++++++++++++++++++++++++++++++++
+ bsd/dev/sweet_perf.c |  13 +++-
+ 2 files changed, 191 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/dev/sagit_info.c b/bsd/dev/sagit_info.c
+index 8c0f2b1..bbfa2aa 100644
+--- a/bsd/dev/sagit_info.c
++++ b/bsd/dev/sagit_info.c
+@@ -255,4 +255,184 @@ sagit_wlan_line(char *line, size_t size)
+ 	    (restart & 1u) ? "held" : "free", (ahb >> 31) ? '0' : '1', (q6 >> 31) ? '0' : '1', (snoc >> 31) ? '0' : '1',
+ 	    ver >> 16, init == 1 ? " ok" : " uninit", part);
+ }
++
++/*
++ * The overlay's RPM and DISP rows (owner, 2026-12-09 night: "go deeper on Job 4" -- DDR votes, real
++ * vsync, MDP scaling or a zero-copy present). Read only, nothing is written, and only from
++ * sagit_disp_after_s after boot (after the GPU test's main part), so an unexpected stall can't hide it.
++ * Sources (mainline Linux): msm8998.dtsi rpm_msg_ram sram@778000 (0x7000), qcom_glink_rpm.c (TOC
++ * "grt0" in the last 256 bytes: magic, count, {id, offset, size}; ap2r 0x61703272, r2ap
++ * 0x72326170); gcc-msm8998.c gcc_mmss_noc_cfg_ahb_clk 0x9004 and mmcc-msm8998.c mdss_ahb_clk
++ * 0x2308 (bit 31 = clock off: then MDSS is not read at all); msm8998.dtsi mdss 0xc900000 (HW_REV
++ * at 0) with the MDP at +0x1000; dpu_3_0_msm8998.h SSPP VIG0-3 0x4000-0xa000, DMA0-3
++ * 0x24000-0x2a000, INTF_1 (DSI0) 0x6a800; dpu_hw_sspp.c SRC_SIZE 0x00, OUT_SIZE 0x0c, SRC0_ADDR
++ * 0x14, YSTRIDE0 0x24, FORMAT 0x30; dpu_hw_intf.c TIMING_ENGINE_EN 0x000, FRAME_LINE_COUNT_EN
++ * 0xa8, FRAME_COUNT 0xac. The frame counter, read twice a second apart, gives the panel's real
++ * refresh if the bootloader enabled it. Boot-arg sagit_dispdiag=0: neither row reads anything.
++ * Every address is a global so a VM test can point it at plain memory.
++ */
++uint32_t sagit_rpm_msg_pa = 0x00778000u, sagit_gcc_mmss_pa = 0x00109000u, sagit_mmcc_pa = 0x0c8c2000u, sagit_mdss_pa = 0x0c900000u;
++uint32_t sagit_disp_after_s = 240;
++void sagit_rpm_line(char *line, size_t size);
++void sagit_disp_line(char *line, size_t size);
++
++static bool
++disp_due(char *line, size_t size, const char *what)
++{
++	static int on = -1;
++	if (on < 0) {
++		on = 1;
++		(void)PE_parse_boot_argn("sagit_dispdiag", &on, sizeof(on));
++	}
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	if (!on) {
++		snprintf(line, size, "%s off (sagit_dispdiag=0)", what);
++		return false;
++	}
++	if (ns < (uint64_t)sagit_disp_after_s * NSEC_PER_SEC) {
++		snprintf(line, size, "%s read only, from %u s after boot", what, sagit_disp_after_s);
++		return false;
++	}
++	return true;
++}
++
++void
++sagit_rpm_line(char *line, size_t size)
++{
++	static char done[68];
++	if (done[0]) {
++		strlcpy(line, done, size);
++		return;
++	}
++	if (!disp_due(line, size, "RPM")) {
++		return;
++	}
++	uint32_t toc_pa = sagit_rpm_msg_pa + 0x7000u - 256u;
++	vm_offset_t m = ml_io_map(toc_pa & ~0xfffu, 0x1000);
++	if (!m) {
++		strlcpy(line, "RPM message RAM could not be mapped", size);
++		return;
++	}
++	vm_offset_t toc = m + (toc_pa & 0xfffu);
++	uint32_t magic = *(volatile uint32_t *)toc, count = *(volatile uint32_t *)(toc + 4);
++	uint32_t tx_off = 0, tx_size = 0, rx_off = 0, rx_size = 0;
++	if (magic == 0x67727430u && count <= 20) {      /* "grt0", RPM_TOC_MAX_ENTRIES */
++		for (uint32_t i = 0; i < count; i++) {
++			vm_offset_t e = toc + 8 + 12 * i;
++			uint32_t id = *(volatile uint32_t *)e, off = *(volatile uint32_t *)(e + 4), sz = *(volatile uint32_t *)(e + 8);
++			if (off > 0x7000u || sz > 0x7000u - off) {
++				continue;
++			}
++			if (id == 0x61703272u) {                /* ap2r */
++				tx_off = off;
++				tx_size = sz;
++			} else if (id == 0x72326170u) {         /* r2ap */
++				rx_off = off;
++				rx_size = sz;
++			}
++		}
++		snprintf(done, sizeof(done), "RPM %x grt0 %u: ap2r %x/%x r2ap %x/%x | DDR vote none", sagit_rpm_msg_pa, count,
++		    tx_off, tx_size, rx_off, rx_size);
++	} else {
++		snprintf(done, sizeof(done), "RPM %x no grt0 (%08x %08x) | DDR vote none", sagit_rpm_msg_pa, magic, count);
++	}
++	printf("SAGIT RPM: message RAM %#x, TOC magic %#x count %u, ap2r at %#x size %#x, r2ap at %#x size %#x (read only)\n",
++	    sagit_rpm_msg_pa, magic, count, tx_off, tx_size, rx_off, rx_size);
++	strlcpy(line, done, size);
++}
++
++void
++sagit_disp_line(char *line, size_t size)
++{
++	static const struct { char name[5]; uint32_t off; } pipes[] = {
++		{"VIG0", 0x4000}, {"VIG1", 0x6000}, {"VIG2", 0x8000}, {"VIG3", 0xa000},
++		{"DMA0", 0x24000}, {"DMA1", 0x26000}, {"DMA2", 0x28000}, {"DMA3", 0x2a000},
++	};
++	static char head[68], gate[68];
++	static vm_offset_t mdss;
++	static uint32_t fc_last;
++	static uint64_t fc_at;
++	static bool fc_on;
++	if (gate[0]) {
++		strlcpy(line, gate, size);
++		return;
++	}
++	if (!disp_due(line, size, "DISP")) {
++		return;
++	}
++	if (!mdss) {
++		vm_offset_t gcc = ml_io_map(sagit_gcc_mmss_pa, 0x1000), mmcc = ml_io_map(sagit_mmcc_pa, 0x1000);
++		if (!gcc || !mmcc) {
++			strlcpy(gate, "DISP clock registers could not be mapped", sizeof(gate));
++			strlcpy(line, gate, size);
++			return;
++		}
++		uint32_t cfg = *(volatile uint32_t *)(gcc + 0x004), ahb = *(volatile uint32_t *)(mmcc + 0x308);
++		if ((cfg >> 31) || (ahb >> 31)) {
++			snprintf(gate, sizeof(gate), "DISP not read: clock off (noc %08x ahb %08x)", cfg, ahb);
++			printf("SAGIT %s\n", gate);
++			strlcpy(line, gate, size);
++			return;
++		}
++		mdss = ml_io_map(sagit_mdss_pa, 0x70000);
++		if (!mdss) {
++			strlcpy(gate, "DISP MDSS could not be mapped", sizeof(gate));
++			strlcpy(line, gate, size);
++			return;
++		}
++		vm_offset_t mdp = mdss + 0x1000;
++		uint32_t rev = *(volatile uint32_t *)mdss, found = 0;
++		snprintf(head, sizeof(head), "DISP %08x no pipe on the panel buffer", rev);
++		for (unsigned i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) {
++			vm_offset_t sp = mdp + pipes[i].off;
++			uint32_t addr = *(volatile uint32_t *)(sp + 0x14);
++			if (addr == 0) {
++				continue;
++			}
++			uint32_t src = *(volatile uint32_t *)(sp + 0x00), out = *(volatile uint32_t *)(sp + 0x0c);
++			uint32_t stride = *(volatile uint32_t *)(sp + 0x24) & 0xffffu, fmt = *(volatile uint32_t *)(sp + 0x30);
++			printf("SAGIT DISP: MDSS %#x pipe %s src %#x %ux%u stride %u format %#x out %ux%u (read only)\n", rev, pipes[i].name,
++			    addr, src & 0xffffu, src >> 16, stride, fmt, out & 0xffffu, out >> 16);
++			if (found++ == 0) {
++				snprintf(head, sizeof(head), "DISP %08x %s %08x %ux%u/%u", rev, pipes[i].name, addr, src & 0xffffu, src >> 16,
++				    stride);
++			}
++		}
++		if (found > 1) {
++			size_t l = strlen(head);
++			snprintf(head + l, sizeof(head) - l, " +%u", found - 1);
++		}
++		vm_offset_t intf = mdp + 0x6a800;
++		uint32_t en = *(volatile uint32_t *)intf, cnt = *(volatile uint32_t *)(intf + 0xa8);
++		fc_on = (cnt & 1u) != 0;
++		fc_last = *(volatile uint32_t *)(intf + 0xac);
++		fc_at = mach_absolute_time();
++		printf("SAGIT DISP: INTF1 timing engine %#x, frame/line count enable %#x, frame count %u (read only)\n", en, cnt, fc_last);
++		snprintf(line, size, "%s | Hz next", head);
++		return;
++	}
++	char rate[16] = "count off";
++	if (fc_on) {
++		uint32_t fc = *(volatile uint32_t *)(mdss + 0x1000 + 0x6a800 + 0xac);
++		uint64_t now = mach_absolute_time(), ns;
++		absolutetime_to_nanoseconds(now - fc_at, &ns);
++		if (ns >= NSEC_PER_SEC / 2) {
++			static uint32_t hz10;
++			hz10 = (uint32_t)((uint64_t)(fc - fc_last) * 10 * NSEC_PER_SEC / ns);
++			static bool told;
++			if (!told) {
++				told = true;
++				printf("SAGIT DISP: panel refresh %u.%u Hz (INTF1 frame counter, %u frames in %llu ms)\n", hz10 / 10, hz10 % 10,
++				    fc - fc_last, ns / 1000000);
++			}
++			fc_last = fc;
++			fc_at = now;
++			snprintf(rate, sizeof(rate), "%u.%uHz", hz10 / 10, hz10 % 10);
++		} else {
++			strlcpy(rate, "Hz next", sizeof(rate));
++		}
++	}
++	snprintf(line, size, "%s | %s", head, rate);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 55453d2..1c46add 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -641,6 +641,8 @@ unsigned sagit_gles_rows(char rows[][68], unsigned max);       /* sweet_gpu.c */
+ unsigned sagit_fault_rows(char rows[][68], unsigned max);      /* sweet_gpu.c */
+ void sagit_home_line(char *line, size_t size);                  /* sweet_touch.c */
+ void sagit_wlan_line(char *line, size_t size);                  /* sagit_info.c */
++void sagit_rpm_line(char *line, size_t size);                   /* sagit_info.c, read only, late */
++void sagit_disp_line(char *line, size_t size);
+ int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);       /* sagit_thermal.c */
+ uint32_t sagit_cpu_mhz(bool *capped);                           /* sagit_cpuclk.c */
+ extern bool sagit_renderer;
+@@ -680,8 +682,8 @@ static void
+ sagit_input_overlay(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+-	char gles[4][68], faults[3][68], frame_a[68], frame_b[68];
+-	const char *rows[INPUT_ROWS + 20];
++	char gles[4][68], faults[3][68], frame_a[68], frame_b[68], disp[68], rpm[68];
++	const char *rows[INPUT_ROWS + 22];
+ 	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1], heat[OV_COLS + 1], wlan[OV_COLS + 1];
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+@@ -740,6 +742,13 @@ sagit_input_overlay(void)
+ 		}
+ 		sagit_wlan_line(wlan, sizeof(wlan));
+ 		rows[offset++] = wlan;
++		if (sagit_renderer) {
++			/* Owner, 2026-12-09 night (Job 4): the bootloader's display pipe and refresh, the RPM's GLINK table. */
++			sagit_disp_line(disp, sizeof(disp));
++			sagit_rpm_line(rpm, sizeof(rpm));
++			rows[offset++] = disp;
++			rows[offset++] = rpm;
++		}
+ 	}
+ 	lck_mtx_lock(&sagit_input_trace_lock);
+ 	uint32_t n = MIN(input_seq, INPUT_ROWS);
+-- 
+2.53.0
+
