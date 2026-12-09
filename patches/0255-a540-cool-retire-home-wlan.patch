@@ -1,4 +1,4 @@
-From 7abb3fb538ffa40e154c316d9ae209baf866ddff Mon Sep 17 00:00:00 2001
+From 381e62d045761ba32ccbf6bf4b71a480874ff1b5 Mon Sep 17 00:00:00 2001
 From: Claude Code <noreply@anthropic.com>
 Date: Wed, 9 Dec 2026 18:15:32 +0100
 Subject: [PATCH] Cool A540 startup, clean retire and reconnect, center pad and
@@ -21,8 +21,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  bsd/dev/sweet_gpu.h           |  30 ++++++
  bsd/dev/sweet_perf.c          |  28 +++--
  bsd/dev/sweet_touch.c         | 127 ++++++++++++++++++++++-
- iokit/Kernel/arm/SweetGPU.cpp |  49 ++++++++-
- 9 files changed, 568 insertions(+), 63 deletions(-)
+ iokit/Kernel/arm/SweetGPU.cpp |  51 ++++++++-
+ 9 files changed, 570 insertions(+), 63 deletions(-)
 
 diff --git a/bsd/dev/sagit_cpuclk.c b/bsd/dev/sagit_cpuclk.c
 index 0e4598d..59cb742 100644
@@ -236,7 +236,7 @@ index 956104d..bcda348 100644
  	thread_block(THREAD_CONTINUE_NULL);
  }
 diff --git a/bsd/dev/sagit_info.c b/bsd/dev/sagit_info.c
-index 8a816b0..888f2eb 100644
+index 8a816b0..8c0f2b1 100644
 --- a/bsd/dev/sagit_info.c
 +++ b/bsd/dev/sagit_info.c
 @@ -202,4 +202,57 @@ sagit_info_init(void)
@@ -276,7 +276,7 @@ index 8a816b0..888f2eb 100644
 +	if (*(volatile uint32_t *)toc == 0x434f5424u) {         /* "$TOC" */
 +		uint32_t n = MIN(*(volatile uint32_t *)(toc + 8), 64u), used = 0, found = 0;
 +		for (uint32_t i = 0; i < n; i++) {
-+			vm_offset_t e = toc + 32 + 40 * i;
++			vm_offset_t e = toc + 32 + 48 * i;             /* struct smem_ptable_entry: 48 bytes (mainline smem.c) */
 +			uint16_t h0 = *(volatile uint16_t *)(e + 12), h1 = *(volatile uint16_t *)(e + 14);
 +			uint32_t off = *(volatile uint32_t *)e;
 +			if (((h0 == 0 && h1 == 1) || (h0 == 1 && h1 == 0)) && off && off < 0x200000u - 0x1000u) {
@@ -721,7 +721,7 @@ index 27120af..e024921 100644
  
  #endif /* _SWEET_GPU_H */
 diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
-index a98521d..cc0de25 100644
+index a98521d..b607416 100644
 --- a/bsd/dev/sweet_perf.c
 +++ b/bsd/dev/sweet_perf.c
 @@ -45,6 +45,7 @@
@@ -772,7 +772,7 @@ index a98521d..cc0de25 100644
 +			char t[64];
 +			uint32_t mhz = sagit_cpu_mhz(&capped);
 +			(void)sagit_gpu_heat(t, sizeof(t), 1000, 1000);         /* only the reading, no gate */
-+			snprintf(heat, sizeof(heat), "HEAT CPU %u%s | %s | gate %d/%d C", mhz,
++			snprintf(heat, sizeof(heat), "HEAT CPU %u%s | %s | max %d/%d", mhz,
 +			    capped ? " cap" : "", t, SAGIT_GPU_HOT_C, SAGIT_SOC_HOT_C);
 +			rows[offset++] = heat;
 +		}
@@ -782,7 +782,7 @@ index a98521d..cc0de25 100644
  	lck_mtx_lock(&sagit_input_trace_lock);
  	uint32_t n = MIN(input_seq, INPUT_ROWS);
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 9e95887..4cd8236 100644
+index 9e95887..88fdeb9 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
 @@ -651,13 +651,34 @@ touch_poll(void)
@@ -906,7 +906,7 @@ index 9e95887..4cd8236 100644
 +	thread_block(THREAD_CONTINUE_NULL);
 +}
 +
-+/* "HOME F1A 00 | FP on IRQ121 0 (after reset 1) | edges 0/0 Home 0 | last 12 s" */
++/* "HOME F1A 00 | FP on IRQ121 0 rst 1 | edge 1/1 Home 1 | 12s": fits the overlay's 67 columns */
 +void
 +sagit_home_line(char *line, size_t size)
 +{
@@ -914,7 +914,7 @@ index 9e95887..4cd8236 100644
 +	if (fp.last) {
 +		uint64_t ns;
 +		absolutetime_to_nanoseconds(mach_absolute_time() - fp.last, &ns);
-+		snprintf(last, sizeof(last), " | last %llu s", ns / NSEC_PER_SEC);
++		snprintf(last, sizeof(last), " | %llus", ns / NSEC_PER_SEC);
 +	}
 +	const char *state = fp.up & 8u ? "unmapped" : (fp.up & 3u) == 3u ? "on" : fp.up & 1u ? "starting" : "off";
 +	snprintf(line, size, "HOME F1A %02x | FP %s IRQ121 %u rst %c | edge %u/%u Home %u%s%s",
@@ -940,19 +940,20 @@ index 9e95887..4cd8236 100644
  	int test = 0;
  	(void)PE_parse_boot_argn("sagit_touchtest", &test, sizeof(test));
 diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
-index eb6023f..38be6df 100644
+index eb6023f..c59b5c3 100644
 --- a/iokit/Kernel/arm/SweetGPU.cpp
 +++ b/iokit/Kernel/arm/SweetGPU.cpp
-@@ -144,6 +144,8 @@ class SweetGPUUserClient : public IOUserClient {
+@@ -144,6 +144,9 @@ class SweetGPUUserClient : public IOUserClient {
  
  	task_t fTask;
  	bool fRenderer;
 +	bool fStatusOnly;               /* type 1: backboardd's watcher, selector 19 only, never claims */
 +	uint32_t fGen;                  /* the generation of the service this client claimed */
++	bool fNotOff;                   /* waited once for the verified shutdown, in vain: the rest stay wired */
  	IOLock *fLock;
  	struct sweet_gpu_map fMaps[SWEET_GPU_MAX_MAPS];
  	struct sweet_gpu_bo *fBos;
-@@ -194,6 +196,13 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+@@ -194,6 +197,13 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
  			why = "caller is not a platform binary";
  		} else if (!identity || strcmp(identity, "com.apple.backboardd") != 0) {
  			why = "caller is not com.apple.backboardd";
@@ -966,7 +967,7 @@ index eb6023f..38be6df 100644
  		} else {
  			/* The ladder may still be starting the GPU: wait for its verdict. */
  			why = sagit_renderer_wait_claim(75);
-@@ -204,7 +213,8 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+@@ -204,7 +214,8 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
  			return false;
  		}
  		__atomic_store_n(&sagit_open_reason, "backboardd holds the GPU", __ATOMIC_RELEASE);
@@ -976,7 +977,7 @@ index eb6023f..38be6df 100644
  		fRenderer = true;
  	}
  	bzero(fMaps, sizeof(fMaps));
-@@ -218,7 +228,7 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+@@ -218,7 +229,7 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
  void
  SweetGPUUserClient::free()
  {
@@ -985,7 +986,7 @@ index eb6023f..38be6df 100644
  	if (fLock != NULL) {
  		for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS; i++) {
  			unmapSlot(i);
-@@ -229,6 +239,8 @@ SweetGPUUserClient::free()
+@@ -229,6 +240,8 @@ SweetGPUUserClient::free()
  		IOLockFree(fLock);
  		fLock = NULL;
  	}
@@ -994,7 +995,7 @@ index eb6023f..38be6df 100644
  	if (fBos != NULL) {
  		IOFreeData(fBos, fBoCap * sizeof(fBos[0]));
  		fBos = NULL;
-@@ -372,12 +384,25 @@ SweetGPUUserClient::freeBo(struct sweet_gpu_bo *b)
+@@ -372,12 +385,26 @@ SweetGPUUserClient::freeBo(struct sweet_gpu_bo *b)
  	if (b->md == NULL) {
  		return;
  	}
@@ -1006,7 +1007,8 @@ index eb6023f..38be6df 100644
 +		 * complete, but once the GPU is verified off nothing can reach the buffer any more
 +		 * (owner, 2026-12-09 evening: "busy at free, leaked" on the heat stop). Unverified: wired.
 +		 */
-+		if (!sagit_renderer_wait_off(fGen, 8000)) {
++		if (fNotOff || !sagit_renderer_wait_off(fGen, 8000)) {
++			fNotOff = true;         /* one 8 s wait per client, not one per buffer */
 +			printf("SWEET GPU: bo %llx: GPU not verified off, left wired\n", b->iova);
 +			bzero(b, sizeof(*b));
 +			return;
@@ -1022,7 +1024,7 @@ index eb6023f..38be6df 100644
  		/* Preserve all wired references until reboot when isolation cannot be verified. */
  		bzero(b, sizeof(*b));
  		return;
-@@ -603,6 +628,22 @@ IOReturn
+@@ -603,6 +630,22 @@ IOReturn
  SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
      __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
  {
