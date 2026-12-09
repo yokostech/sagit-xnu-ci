@@ -1,0 +1,897 @@
+From 26e84d855d90db2cd3485c3e8766f8203a7712a4 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 12:25:28 +0100
+Subject: [PATCH] Load the A540 zap shader as ladder variant V0 and gate a 342
+ MHz step
+
+V0 runs V1's startup, then loads the signed zap shader through the
+standard PAS service with the same three calls Linux makes for the GPU
+(init image, mem setup, auth and reset, PAS id 13), after checking the
+firmware's length, hash and ELF layout. Each call is announced on the
+console and in a new overlay row 1.5 s beforehand, every return value is
+printed, and a kernel panic halts instead of restarting from the first
+call on. CP_SET_SECURE_MODE(0) follows, then RBBM_SECVID_TRUST_CNTL is
+read; the renderer starts only in normal mode. V1 to V3 are unchanged
+and make no TrustZone call.
+
+After one presented frame written by a completed GPU submission and a
+clean health check, the GPU clock may move from 19.2 to 342 MHz at the
+existing 772 mV supply: only below 50 C, with CX and MX read at or above
+the levels of the first commands, the GPU PLL idle, and the cycle
+counter confirming 342 MHz (else 19.2 MHz again). Shutdown returns to
+19.2 MHz first.
+
+The renderer row shows presented frames per second over windows of at
+least one second, idle after 2 s without a frame, and the presenter's
+time per frame; faults count only after the service was offered.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_gpu.c                   | 156 ++++++++++--
+ bsd/dev/sweet_gpu.c                   | 327 +++++++++++++++++++++++++-
+ bsd/dev/sweet_gpu.h                   |  20 ++
+ bsd/dev/sweet_perf.c                  |   9 +-
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  97 ++++++--
+ 5 files changed, 558 insertions(+), 51 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 942b28a..a8aae5a 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -65,20 +65,23 @@ static void guard_thread(void *arg, wait_result_t result);
+ 
+ /*
+  * The renderer's startup ladder. Every variant keeps 772 mV, 19.2 MHz, the thermal gate, the guard and verified
+- * shutdown; they differ only in what earlier handset runs left open. V1 is the path of the last handset images plus
+- * adoption of an inherited supply. V2 starts from a supply this boot switched off, without the soft reset (Linux's cold
+- * start has none). V3 repeats V1's sequence with the long pauses of the g2c handset run that passed its first
+- * command, from a supply this boot switched off and verified off (a GX power collapse resets the CP).
++ * shutdown; they differ only in what earlier handset runs left open. V0 (owner's yes, 2026-12-09) is V1's startup,
++ * which passed its first command on the phone (gpu.img 449fc3d8), plus the signed zap shader through TrustZone and
++ * CP_SET_SECURE_MODE 0. V1 is the path of the last handset images plus adoption of an inherited supply. V2 starts
++ * from a supply this boot switched off, without the soft reset (Linux's cold start has none). V3 repeats V1's
++ * sequence with the long pauses of the g2c handset run that passed its first command, from a supply this boot
++ * switched off and verified off (a GX power collapse resets the CP). V1 to V3 never call TrustZone.
+  */
+ struct gpu_variant {
+ 	const char *name;
+-	bool adopt, soft_reset;
++	bool adopt, soft_reset, zap;
+ 	unsigned pause_ms;
+ };
+ static const struct gpu_variant gpu_variants[] = {
+-	{ "V1", true, true, 100 },
+-	{ "V2", false, false, 100 },
+-	{ "V3", false, true, 1000 },
++	{ "V0", true, true, true, 100 },
++	{ "V1", true, true, false, 100 },
++	{ "V2", false, false, false, 100 },
++	{ "V3", false, true, false, 1000 },
+ };
+ #define GPU_VARIANTS (sizeof(gpu_variants) / sizeof(gpu_variants[0]))
+ static struct {
+@@ -87,6 +90,7 @@ static struct {
+ } ladder[GPU_VARIANTS];
+ static unsigned ladder_at;                      /* variant being run, or the last one */
+ static const char *rail_note = "";              /* how the attempt found the supply */
++static const char *rail_first;                  /* how the first attempt of this boot found it */
+ 
+ static uint32_t
+ rd(vm_offset_t base, uint32_t off)
+@@ -166,11 +170,99 @@ own(unsigned resource)
+ 	__atomic_fetch_or(&resources, resource, __ATOMIC_RELEASE);
+ }
+ 
++/*
++ * 342 MHz at 772 mV (owner's yes, 2026-12-09; draft 0253). Called only by the render service
++ * (sweet_gpu.c), after a verified GPU frame at 19.2 MHz in this boot, with the GPU idle under its
++ * submit lock; the caller then checks the speed with the GPU's own cycle counter.
++ * 342 MHz is the only A540 speed whose Xiaomi voltage is the approved supply value: 772 mV in
++ * both tables of twrp-sagit-v2.1.dts (gfx corner 3); 257 MHz is 716 mV there and 414 MHz and up
++ * need more. Nothing here writes a voltage, and CX and MX are only read: Xiaomi's gfxcc table needs
++ * MX at level SVS (0x80) up to 414 MHz, so the read-back values must not be below those the A540
++ * ran its first commands at on this phone (CX 732 mV, MX 800 mV; GUESS: 800 mV covers MX SVS).
++ * Fabia PLL 684 MHz = 19.2 MHz x 35.625 (L 35, alpha 0xa000), even output /1, gfx3d root source 1
++ * /2 (mainline gpucc-msm8998.c ftbl_gfx3d_clk_src, clk-alpha-pll.c alpha_pll_fabia_enable;
++ * calibration L 63 = 54 % of the 249.6-2000 MHz VCO, alpha_pll_fabia_prepare). Mainline writes no
++ * CRC registers, so neither does this (the draft's two CRC writes are left out).
++ */
++#define SAGIT_CX_MIN_MV 732u
++#define SAGIT_MX_MIN_MV 800u
++static bool gpu_pll_ours;
++volatile bool sagit_gpu_clock_high;
++
++bool
++sagit_gpu_clock_342(char *why, size_t size)
++{
++	uint8_t v[2] = {0};
++	uint32_t cx = 0, mx = 0;
++	if (sweet_pmic_read_n(0x114, 0x40, v, 2)) {
++		cx = (uint32_t)v[1] << 8 | v[0];
++	}
++	if (sweet_pmic_read_n(0x12c, 0x40, v, 2)) {
++		mx = (uint32_t)v[1] << 8 | v[0];
++	}
++	printf("SAGIT GPU: 342 MHz check (only read): CX %u mV (min %u), MX %u mV (min %u)\n",
++	    cx, SAGIT_CX_MIN_MV, mx, SAGIT_MX_MIN_MV);
++	if (cx < SAGIT_CX_MIN_MV || mx < SAGIT_MX_MIN_MV || mx < 772u) {
++		snprintf(why, size, "CX %u/MX %u mV below %u/%u", cx, mx, SAGIT_CX_MIN_MV, SAGIT_MX_MIN_MV);
++		return false;                           /* CX and MX are never written */
++	}
++	uint32_t pll = rd(cc0, 0x000);
++	if (pll & ((1u << 20) | 5u)) {                  /* FSM vote, reset released or output on: not ours */
++		snprintf(why, size, "GPU PLL in use (%#x)", pll);
++		return false;
++	}
++	gpu_pll_ours = true;
++	wr(cc0, 0x008, 63);                             /* calibration L */
++	wr(cc0, 0x004, 35);                             /* L */
++	wr(cc0, 0x038, 0xa000);                         /* alpha */
++	bits(cc0, 0x000, 1u, 0);                        /* output off */
++	wr(cc0, 0x02c, 0);                              /* standby */
++	bits(cc0, 0x000, 1u << 2, 1u << 2);             /* out of reset */
++	wr(cc0, 0x02c, 1);                              /* run */
++	if (!poll(cc0, 0x000, 1u << 31, 1u << 31)) {
++		snprintf(why, size, "GPU PLL did not lock (%#x)", rd(cc0, 0x000));
++		sagit_gpu_clock_xo();
++		return false;
++	}
++	bits(cc0, 0x00c, 0xf07u, 0x007u);               /* main/even/odd outputs on, even divider /1 */
++	bits(cc0, 0x000, 1u, 1u);                       /* output on */
++	wr(cc1, 0x074, (1u << 8) | 3u);                 /* gfx3d root: PLL even output / 2 = 342 MHz */
++	bits(cc1, 0x070, 1u, 1u);
++	if (!poll(cc1, 0x070, 1u, 0)) {
++		snprintf(why, size, "gfx3d root did not switch (%#x)", rd(cc1, 0x070));
++		sagit_gpu_clock_xo();
++		return false;
++	}
++	__atomic_store_n(&sagit_gpu_clock_high, true, __ATOMIC_RELEASE);
++	printf("SAGIT GPU: GPU clock switched to 342 MHz at 772 mV (PLL %#x, root %#x)\n",
++	    rd(cc0, 0x000), rd(cc1, 0x074));
++	return true;
++}
++
++/* Back to the crystal before the PLL stops, then the PLL as found (in reset). */
++void
++sagit_gpu_clock_xo(void)
++{
++	if (!gpu_pll_ours) {
++		return;
++	}
++	bool root = root_xo(0x070);
++	bits(cc0, 0x000, 1u, 0);                        /* output off */
++	bits(cc0, 0x00c, 0x7u, 0);                      /* outputs off */
++	wr(cc0, 0x02c, 0);                              /* standby */
++	bits(cc0, 0x000, 1u << 2, 0);                   /* reset, as found */
++	gpu_pll_ours = false;
++	__atomic_store_n(&sagit_gpu_clock_high, false, __ATOMIC_RELEASE);
++	printf("SAGIT GPU: GPU clock back to 19.2 MHz: root %s, PLL %#x\n", root ? "on the crystal" : "UNCONFIRMED",
++	    rd(cc0, 0x000));
++}
++
+ static bool
+ gpu_off(bool emergency)
+ {
+ 	unsigned own_bits = __atomic_load_n(&resources, __ATOMIC_ACQUIRE);
+ 	bool clocks = true, gx = true, sup = true, mem = true;
++	sagit_gpu_clock_xo();                           /* 19.2 MHz first, while the branch still runs */
+ 	if (own_bits & GPU_BRANCH) {
+ 		bits(cc1, 0x098, 1u, 0);
+ 		bits(cc1, 0x0d0, 1u, 0);
+@@ -258,6 +350,9 @@ gpu_on(const char **failure, const struct gpu_variant *variant)
+ 			gpu_ms(50);                     /* let the rail discharge before it is set again */
+ 		}
+ 	}
++	if (!rail_first) {
++		rail_first = *rail_note ? rail_note : "S1 was off";
++	}
+ 	if (rd(cc1, 0x094) >> 31) {
+ 		*failure = "inherited GX already on";
+ 		sagit_ladder_stop = true;
+@@ -524,9 +619,11 @@ gpu_thread(void *arg, wait_result_t result)
+ 			ladder[v].run = true;
+ 			sagit_ladder_soft_reset = variant->soft_reset;
+ 			sagit_ladder_pause_ms = variant->pause_ms;
+-			printf("SAGIT GPU: LADDER %s: %s, %s soft reset, %u ms pauses\n", variant->name,
++			sagit_ladder_zap = variant->zap;
++			printf("SAGIT GPU: LADDER %s: %s, %s soft reset, %u ms pauses%s\n", variant->name,
+ 			    variant->adopt ? "adopt or cycle an inherited supply" : "cycle an inherited supply",
+-			    variant->soft_reset ? "with" : "without", variant->pause_ms);
++			    variant->soft_reset ? "with" : "without", variant->pause_ms,
++			    variant->zap ? ", then the signed zap shader through TrustZone" : "");
+ 		}
+ 		status = gpu_attempt(variant, first_only, &vbif, &khz, &ok);
+ 		if (sagit_renderer && !sagit_gpu_dead) {
+@@ -610,23 +707,26 @@ out:
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+-/* Overlay tags for the reasons of sweet_gpu.c and this file: at most 14 characters. */
++/* Overlay tags for the reasons of sweet_gpu.c and this file: at most 10 characters, four variants share a row. */
+ static const char *
+ ladder_tag(const char *why, char *buf, size_t size)
+ {
+ 	static const struct { const char *prefix, *tag; } tags[] = {
+-		{ "inherited S1", "S1 inherited" }, { "S1 ", "S1 refused" }, { "GCC AHB", "GCC AHB off" },
+-		{ "inherited GX", "GX inherited" }, { "inherited GPU", "clk inherited" },
+-		{ "XO clock", "XO timeout" }, { "CX power", "CX timeout" }, { "root clock", "root timeout" },
+-		{ "GX power", "GX timeout" }, { "GPU branch", "clk timeout" }, { "VBIF version", "VBIF unread" },
+-		{ "counter", "counter bad" }, { "GPU memory clock", "mem branch" }, { "step 0d", "0d reset" },
++		{ "inherited S1", "S1 was on" }, { "S1 ", "S1 refused" }, { "GCC AHB", "GCC AHB" },
++		{ "inherited GX", "GX was on" }, { "inherited GPU", "clk was on" },
++		{ "XO clock", "XO wait" }, { "CX power", "CX wait" }, { "root clock", "root wait" },
++		{ "GX power", "GX wait" }, { "GPU branch", "clk wait" }, { "VBIF version", "no VBIF" },
++		{ "counter", "counter" }, { "GPU memory clock", "mem branch" }, { "step 0d", "0d reset" },
+ 		{ "first cmd blocked", "SMMU setup" }, { "step 2", "first cmd" }, { "VBIF drain", "VBIF drain" },
+-		{ "CP register", "CP protect" }, { "protected queue", "queue setup" }, { "awaiting", "LIVE" },
+-		{ "compositor did not", "no submit" }, { "compositor disc", "disconnected" }, { "submit", "GPU fault" },
+-		{ "GPU or SMMU", "GPU fault" }, { "mapping TLB", "TLB timeout" }, { "unmap TLB", "TLB timeout" },
++		{ "CP register", "CP protect" }, { "protected queue", "queue" }, { "awaiting", "LIVE" },
++		{ "compositor did not", "no submit" }, { "compositor disc", "disconnect" }, { "submit", "GPU fault" },
++		{ "GPU or SMMU", "GPU fault" }, { "mapping TLB", "TLB wait" }, { "unmap TLB", "TLB wait" },
+ 		{ "thermal", "thermal" }, { "watchdog", "WATCHDOG" }, { "CP firmware", "firmware" },
+-		{ "renderer check", "render check" }, { "hottest", "too hot" }, { "CP preflight", "preflight" },
+-		{ "GPU TEST", "jobs failed" },
++		{ "renderer check", "rend check" }, { "hottest", "too hot" }, { "CP preflight", "preflight" },
++		{ "GPU TEST", "jobs fail" }, { "zap firmware", "zap fw" }, { "zap memory", "zap memory" },
++		{ "zap metadata", "zap memory" }, { "zap shader region", "zap memory" }, { "zap init", "zap init" },
++		{ "zap mem", "zap mem" }, { "zap auth", "zap auth" }, { "zap: CP_SET", "zap mode" },
++		{ "zap ok; still secure", "zap secure" },
+ 	};
+ 	if (!why) {
+ 		return "-";
+@@ -640,11 +740,11 @@ ladder_tag(const char *why, char *buf, size_t size)
+ 			return tags[i].tag;
+ 		}
+ 	}
+-	strlcpy(buf, why, MIN(size, 15));
++	strlcpy(buf, why, MIN(size, 11));
+ 	return buf;
+ }
+ 
+-/* "V1 0d reset | V2 first cmd! | V3 -": the last state of every variant, "!" for an unverified shutdown. */
++/* "V0 zap init | V1 secure 0x1 | V2 - | V3 -": the last state of every variant, "!" for an unverified shutdown. */
+ void
+ sagit_ladder_lines(char *big, size_t big_size, char *line, size_t size)
+ {
+@@ -668,9 +768,13 @@ sagit_ladder_lines(char *big, size_t big_size, char *line, size_t size)
+ 		    ladder[v].run && ladder[v].died && !ladder[v].off ? "!" : "");
+ 		n += w > 0 ? (size_t)w : 0;
+ 	}
+-	if (*rail_note && n < size) {
+-		snprintf(line + n, size - n, " (%s)", rail_note);
+-	}
++}
++
++/* How the attempts found the GFX supply, for the open row. */
++const char *
++sagit_ladder_rail_note(void)
++{
++	return rail_first ? rail_first : "";
+ }
+ 
+ 
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 75244bb..2b34070 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -93,6 +93,7 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include <libkern/crypto/sha2.h>
++#include <IOKit/IOPlatformExpert.h>
+ #include <stdarg.h>
+ 
+ /* A compute kernel as tools/ir3asm describes it (sweet_gpu_shaders.h). */
+@@ -109,6 +110,8 @@ struct sweet_kernel {
+ #include "sweet_gpu.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern boolean_t ml_set_interrupts_enabled(boolean_t);
++extern unsigned panic_active(void);
+ extern bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+ extern bool sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val);
+ extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
+@@ -246,6 +249,37 @@ uint32_t sagit_gpu_trust = ~0u;
+ const char *sagit_open_reason = "no open yet";
+ static char trust_reason[48];
+ static int open_chan;
++bool sagit_ladder_zap;                  /* V0: set per attempt by the worker */
++static uint32_t render_gpu_frames;      /* presented surfaces written by a completed GPU submission */
++
++/* The overlay's ZAP row: double-buffered, written by the worker, copied once a second. */
++static char zap_rows[2][68];
++static unsigned zap_row_at;
++static char zap_done[48];               /* the calls so far and their returns */
++
++static void __printflike(1, 2)
++zap_status(const char *fmt, ...)
++{
++	unsigned next = __atomic_load_n(&zap_row_at, __ATOMIC_RELAXED) ^ 1u;
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(zap_rows[next], sizeof(zap_rows[next]), fmt, ap);
++	va_end(ap);
++	__atomic_store_n(&zap_row_at, next, __ATOMIC_RELEASE);
++}
++
++void
++sagit_zap_line(char *line, size_t size)
++{
++	unsigned at = __atomic_load_n(&zap_row_at, __ATOMIC_ACQUIRE);
++	strlcpy(line, zap_rows[at][0] ? zap_rows[at] : "ZAP not run yet", size);
++}
++
++void
++sagit_renderer_gpu_frame(void)
++{
++	__atomic_add_fetch(&render_gpu_frames, 1, __ATOMIC_RELEASE);
++}
+ 
+ bool
+ sagit_renderer_live(void)
+@@ -260,7 +294,10 @@ sagit_renderer_retire(const char *reason)
+ 	const char *expected = NULL;
+ 	if (__atomic_compare_exchange_n(&render_error, &expected, reason, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+ 		__atomic_store_n(&sagit_renderer_reason, reason, __ATOMIC_RELEASE);
+-		__atomic_add_fetch(&sagit_renderer_faults, 1, __ATOMIC_RELAXED);
++		/* Only runtime faults: a startup refusal before the service was offered shows as its reason. */
++		if (__atomic_load_n(&render_published, __ATOMIC_ACQUIRE)) {
++			__atomic_add_fetch(&sagit_renderer_faults, 1, __ATOMIC_RELAXED);
++		}
+ 	}
+ }
+ 
+@@ -3219,6 +3256,10 @@ a540_followup(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch,
+ 	return a540_stage_framebuffer(gpu, smmu, dest, scratch + 16, &sv[4]);
+ }
+ 
++/* The 342 MHz step and its overlay note, defined after the zap path below. */
++static void clock_status(const char *fmt, ...) __printflike(1, 2);
++static void a540_raise_clock(vm_offset_t gpu, int temp);
++
+ /* Keep a single nonsecure compositor address space until the first fault.
+  * Only drawing registers and context state are accessible from client IBs.
+  * Trap the complete control, bus, trust and MMU apertures. */
+@@ -3267,6 +3308,8 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 	__atomic_store_n(&render_live, true, __ATOMIC_RELEASE);
+ 	uint64_t claim_by;
+ 	clock_interval_to_deadline(180, NSEC_PER_SEC, &claim_by);
++	bool frame_seen = false, clock_tried = false;
++	clock_status("waiting for a verified GPU frame");
+ 	while (sagit_renderer_live() && !sagit_gpu_dead) {
+ 		gpu_sleep(1);
+ 		lck_mtx_lock(&sweet_gpu_vm_lock);
+@@ -3279,6 +3322,12 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 				sagit_renderer_retire("GPU or SMMU fault");
+ 			} else if (!__atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) && mach_absolute_time() > claim_by) {
+ 				sagit_renderer_retire("compositor did not submit");
++			} else if (frame_seen && !clock_tried) {
++				clock_tried = true;     /* one clean check after the frame: the only attempt */
++				a540_raise_clock(gpu, t);
++			} else if (!frame_seen && __atomic_load_n(&render_gpu_frames, __ATOMIC_ACQUIRE) &&
++			    __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE)) {
++				frame_seen = true;
+ 			}
+ 		}
+ 		lck_mtx_unlock(&sweet_gpu_vm_lock);
+@@ -3290,6 +3339,279 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 	return false;
+ }
+ 
++/*
++ * V0 (owner's yes, 2026-12-09): the signed zap shader the way Linux's Adreno zap path loads it
++ * (a5xx_zap_shader_init -> adreno_zap_shader_load -> qcom_mdt_load, qcom_scm_pas_auth_and_reset),
++ * then CP_SET_SECURE_MODE 0 as a5xx_hw_init sends it. Three SCM calls for PAS 13 in Linux's order:
++ * init image with the metadata (this split .mdt is exactly the ELF header plus the hash segment),
++ * mem setup for the relocatable segment, the segment copied into the region, auth and reset.
++ * Nothing else in the secure world: no other PAS id, no other SCM call, no secure register.
++ * Linux's resume call (set_remote_state) is for a later start in the same boot; V0 starts once
++ * per boot, so this image never makes it. Firmware: Xiaomi's files of sagit-gpu-20261204/firmware.
++ */
++#define ZAP_MDT_LEN     6684u
++#define ZAP_SEG_LEN     4916u
++#define ZAP_MDT_SHA     "af255cceb96a309f8ee31430b0c8849c7d06dbe338f3d6e7424365d567783717"
++#define ZAP_SEG_SHA     "997933766e93f7692329f397808f8c23128a58b565d6305e48608cfce711e5d7"
++#define ZAP_REGION      0x2000u         /* qcom_mdt_get_size of this file */
++#define ZAP_META_ROOM   0x4000u
++#define ZAP_FENCE       0xc0ffee02u
++
++static int (*zap_prev_halt)(unsigned int type);
++
++/* Installed before the first SCM call: the restart a panic ends with becomes a halt. */
++static int
++zap_halt_restart(unsigned int type)
++{
++	if (type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts ||
++	    ((type == kPERestartCPU || type == kPEHaltCPU) && panic_active())) {
++		(void)ml_set_interrupts_enabled(FALSE);
++		for (;;) {
++			__builtin_arm_wfe();
++		}
++	}
++	return zap_prev_halt ? zap_prev_halt(type) : -1;
++}
++
++static void
++zap_wait_ms(unsigned ms)
++{
++	uint64_t deadline;
++	__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&gpu_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* One SCM call, announced on screen and in the ZAP row long enough to be drawn, and its return. */
++static bool
++zap_call(char step, const char *tag, const char *what, uint32_t svc, uint32_t cmd, uint32_t arginfo,
++    uint64_t a, uint64_t b, uint64_t c)
++{
++	uint64_t r1 = ~0ull;
++	zap_status("ZAP%s | calling TrustZone: %s", zap_done, tag);
++	printf("ZAP: calling TrustZone: %s (svc %u cmd %u arginfo %#x, args %#llx %#llx %#llx)\n",
++	    what, svc, cmd, arginfo, a, b, c);
++	a540_stage_begin(6, 30);
++	a540_substep(step);
++	zap_wait_ms(1500);                      /* the overlay redraws once a second */
++	if (sagit_gpu_dead) {
++		return false;
++	}
++	int64_t r = scm_call(svc, cmd, arginfo, a, b, c, &r1);
++	__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
++	printf("ZAP: TrustZone returned %lld, result %llu: %s %s\n", r, r1, what, r == 0 && r1 == 0 ? "ok" : "REFUSED");
++	note(" zap %s %lld/%llu", tag, r, r1);
++	size_t n = strlen(zap_done);
++	snprintf(zap_done + n, sizeof(zap_done) - n, " %s %lld/%llu", tag, r, r1);
++	zap_status("ZAP%s", zap_done);
++	return r == 0 && r1 == 0;
++}
++
++static bool
++zap_fill(vm_offset_t at, const uint32_t *src, uint32_t len, uint32_t room)
++{
++	for (uint32_t off = 0; off < room; off += 4) {
++		wr(at, off, off < len ? src[off / 4] : 0);
++	}
++	for (uint32_t off = 0; off < room; off += 4) {
++		if (rd(at, off) != (off < len ? src[off / 4] : 0)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++zap_refused(const char *row, const char *reason)
++{
++	if (sagit_gpu_dead) {
++		return false;                   /* the guard fired: it reports and cleans up, no "refused" */
++	}
++	zap_status("ZAP%s | %s", zap_done, row);
++	printf("ZAP: %s\n", reason);
++	sagit_renderer_retire(reason);
++	__atomic_store_n(&sagit_gpu_stage_deadline, 0, __ATOMIC_RELEASE);
++	return false;
++}
++
++static bool
++a540_zap_v0(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32_t *sv)
++{
++	uint64_t mdt, seg;
++	uint32_t mdt_len, seg_len;
++	uint32_t trust = gr(gpu, R_SECVID_TRUST_CNTL);
++	__atomic_store_n(&sagit_gpu_trust, trust, __ATOMIC_RELEASE);
++	zap_done[0] = 0;
++	printf("\nZAP: V0, RBBM_SECVID_TRUST_CNTL = %#x; now the signed zap shader through TrustZone, PAS %u\n",
++	    trust, GPU_PAS_ID);
++	zap_status("ZAP checking the firmware hashes");
++	if (!blob("GPU-ZAP-MDT", &mdt, &mdt_len) || !blob("GPU-ZAP-SEG", &seg, &seg_len) ||
++	    !a540_fw_match(mdt, mdt_len, ZAP_MDT_LEN, ZAP_MDT_SHA) ||
++	    !a540_fw_match(seg, seg_len, ZAP_SEG_LEN, ZAP_SEG_SHA)) {
++		return zap_refused("firmware hash: no call", "zap firmware missing or hash differs; no TrustZone call");
++	}
++	/* qcom_mdt_read_metadata and qcom_mdt_load on this file. */
++	const uint8_t *m = (const uint8_t *)phystokv(mdt);
++	const struct zap_phdr *ph = (const struct zap_phdr *)(m + 0x34);
++	uint32_t phoff = *(const uint32_t *)(m + 0x1c);
++	uint16_t phnum = *(const uint16_t *)(m + 0x2c);
++	if (memcmp(m, "\x7f" "ELF\x01", 5) != 0 || phoff != 0x34 || phnum != 3 || ph[0].type == 1 ||
++	    ph[0].filesz != 0x34 + 3 * 32 || ((ph[1].flags >> 24) & 7) != 2 ||
++	    ph[0].filesz + ph[1].filesz != mdt_len || ph[2].type != 1 || ((ph[2].flags >> 24) & 7) == 2 ||
++	    !(ph[2].flags & (1u << 27)) || ph[2].filesz != seg_len || ph[2].memsz != seg_len ||
++	    ((ph[2].paddr + ph[2].memsz + 0xfffu) & ~0xfffu) - ph[2].paddr != ZAP_REGION) {
++		return zap_refused("firmware layout: no call", "zap firmware layout unexpected; no TrustZone call");
++	}
++	vm_offset_t meta = ml_io_map(sagit_gpujob_pa[3], ZAP_META_ROOM);
++	vm_offset_t region = ml_io_map(sagit_gpujob_pa[2], ZAP_REGION);
++	if (!meta || !region) {
++		return zap_refused("no memory: no call", "zap memory not mapped; no TrustZone call");
++	}
++	/* Nothing of the bootloader's may fall out of a cache onto either range later. */
++	FlushPoC_DcacheRegion(meta, ZAP_META_ROOM);
++	FlushPoC_DcacheRegion(region, ZAP_REGION);
++	if (!zap_fill(meta, (const uint32_t *)m, mdt_len, ZAP_META_ROOM)) {
++		return zap_refused("metadata memory: no call", "zap metadata memory does not keep its data; no TrustZone call");
++	}
++	printf("ZAP: firmware ok (%u + %u bytes), metadata at %#x, shader region %#x + %#x\n",
++	    mdt_len, seg_len, sagit_gpujob_pa[3], sagit_gpujob_pa[2], ZAP_REGION);
++	if (PE_halt_restart != zap_halt_restart) {
++		zap_prev_halt = PE_halt_restart;
++		PE_halt_restart = zap_halt_restart;
++	}
++	printf("ZAP: from now on a kernel panic halts the phone and does not restart it\n");
++	if (!zap_call('i', "init", "PAS init image", 2, 1, 2u | (2u << 6), GPU_PAS_ID, sagit_gpujob_pa[3], 0)) {
++		return zap_refused("init REFUSED", "zap init image refused");
++	}
++	if (!zap_call('m', "mem", "PAS mem setup", 2, 2, 3, GPU_PAS_ID, sagit_gpujob_pa[2], ZAP_REGION)) {
++		return zap_refused("mem REFUSED", "zap mem setup refused");
++	}
++	if (!zap_fill(region, (const uint32_t *)phystokv(seg), seg_len, ZAP_REGION)) {
++		return zap_refused("region write failed", "zap shader region does not keep its data; no auth call");
++	}
++	if (!zap_call('a', "auth", "PAS auth and reset", 2, 5, 1, GPU_PAS_ID, 0, 0)) {
++		return zap_refused("auth REFUSED", "zap auth and reset refused");
++	}
++
++	/* a5xx_hw_init: CP_SET_SECURE_MODE 0, then the flush and idle wait. A fence proves the CP went on. */
++	a540_stage_begin(7, 10);
++	zap_status("ZAP%s | CP_SET_SECURE_MODE 0", zap_done);
++	printf("ZAP: TrustZone accepted the shader; now CP_SET_SECURE_MODE 0\n");
++	sv[6] = 0;
++	flush_dcache64((addr64_t)(scratch + 24), 4, TRUE);
++	emit(pkt7(CP_SET_SECURE_MODE, 1));
++	emit(0);
++	emit(pkt7(CP_WAIT_FOR_IDLE, 0));
++	emit(pkt7(CP_MEM_WRITE, 3));
++	emit((uint32_t)(scratch + 24));
++	emit((uint32_t)((scratch + 24) >> 32));
++	emit(ZAP_FENCE);
++	flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
++	gw(gpu, R_CP_RB_WPTR, rb_n);
++	uint64_t deadline;
++	clock_interval_to_deadline(3, NSEC_PER_SEC, &deadline);
++	bool read = false;
++	do {
++		delay(20000);
++		flush_dcache64((addr64_t)(scratch + 24), 4, TRUE);
++		read = gr(gpu, R_CP_RB_RPTR) == rb_n && sv[6] == ZAP_FENCE;
++	} while (!read && !sagit_gpu_dead && mach_absolute_time() < deadline);
++	if (sagit_gpu_dead) {
++		return false;
++	}
++	trust = gr(gpu, R_SECVID_TRUST_CNTL);
++	__atomic_store_n(&sagit_gpu_trust, trust, __ATOMIC_RELEASE);
++	bool clean = smmu_clean(smmu, "secure-mode exit") && gr(gpu, R_CP_HW_FAULT) == 0;
++	note(" zapmode %x %x", sv[6], trust);
++	printf("ZAP: CP_SET_SECURE_MODE 0 %s, memory has %08x, RBBM_SECVID_TRUST_CNTL = %#x: %s\n",
++	    read ? "read" : "NOT read", sv[6], trust, read && clean && trust == 0 ? "NORMAL MODE" : "FAILED");
++	if (!read || !clean) {
++		cp_state(gpu, "after CP_SET_SECURE_MODE 0:");
++		return zap_refused("mode switch not completed", "zap: CP_SET_SECURE_MODE 0 not completed");
++	}
++	if (trust != 0) {
++		snprintf(trust_reason, sizeof(trust_reason), "zap ok; still secure, TRUST %#x", trust);
++		return zap_refused("still secure", trust_reason);
++	}
++	zap_status("ZAP%s | TRUST %#x normal", zap_done, trust);
++	__atomic_store_n(&sagit_gpu_stage_deadline, 0, __ATOMIC_RELEASE);
++	return true;
++}
++
++/* GPU core clock from its own cycle counter (RBBM counter 0, always count) against the 19.2 MHz always-on counter. */
++static uint32_t
++a540_core_khz(vm_offset_t gpu)
++{
++	gw(gpu, 0x046b, 0);                     /* RBBM_PERFCTR_RBBM_SEL_0: always count */
++	gw(gpu, 0x0464, 1);                     /* RBBM_PERFCTR_CNTL: on (Linux a5xx_hw_init) */
++	uint32_t a0 = gr(gpu, 0x4d2), c0 = gr(gpu, 0x3b0);
++	delay(10000);
++	uint32_t c1 = gr(gpu, 0x3b0), a1 = gr(gpu, 0x4d2);
++	return a1 != a0 ? (uint32_t)((uint64_t)(c1 - c0) * 19200u / (a1 - a0)) : 0;
++}
++
++/* The overlay's clock note: double-buffered like the ZAP row. */
++static char clock_rows[2][48];
++static unsigned clock_row_at;
++
++static void __printflike(1, 2)
++clock_status(const char *fmt, ...)
++{
++	unsigned next = __atomic_load_n(&clock_row_at, __ATOMIC_RELAXED) ^ 1u;
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(clock_rows[next], sizeof(clock_rows[next]), fmt, ap);
++	va_end(ap);
++	__atomic_store_n(&clock_row_at, next, __ATOMIC_RELEASE);
++}
++
++void
++sagit_gpu_clock_line(char *line, size_t size)
++{
++	unsigned at = __atomic_load_n(&clock_row_at, __ATOMIC_ACQUIRE);
++	snprintf(line, size, "%s%s%s", __atomic_load_n(&sagit_gpu_clock_high, __ATOMIC_ACQUIRE) ? "342 MHz" : "19.2 MHz",
++	    clock_rows[at][0] ? ": " : "", clock_rows[at]);
++}
++
++/*
++ * 342 MHz (owner's yes, 2026-12-09), only here: the service is live, a surface a completed GPU
++ * submission wrote was presented at 19.2 MHz (the compositor only submits after its own pixel check
++ * of two rendered frames), and a later health check found no SMMU, CP or thermal fault. Called
++ * once, under the submit lock, so no submission runs. The cycle counter must read 19.2 MHz first
++ * and 342 MHz (+-1 %) after, else back to 19.2 MHz. Never after a failure: a retired renderer
++ * leaves the loop before this.
++ */
++static void
++a540_raise_clock(vm_offset_t gpu, int temp)
++{
++	char why[48] = "";
++	if (temp > 500) {
++		clock_status("stays, %d.%d C above 50 C", temp / 10, temp % 10);
++		return;
++	}
++	uint32_t before = a540_core_khz(gpu);
++	printf("SAGIT GPU: verified GPU frame at 19.2 MHz; cycle counter %u kHz\n", before);
++	if (before < 19008 || before > 19392) {
++		clock_status("stays, counter %u kHz", before);
++		return;
++	}
++	if (!sagit_gpu_clock_342(why, sizeof(why))) {
++		printf("SAGIT GPU: staying at 19.2 MHz: %s\n", why);
++		clock_status("stays, %s", why);
++		return;
++	}
++	uint32_t after = a540_core_khz(gpu);
++	if (after < 338580 || after > 345420) {
++		sagit_gpu_clock_xo();
++		printf("SAGIT GPU: 342 MHz NOT confirmed: counter %u kHz; back to 19.2 MHz\n", after);
++		clock_status("342 not confirmed (%u kHz)", after);
++		return;
++	}
++	printf("SAGIT GPU: GPU clock 342 MHz confirmed by its cycle counter: %u kHz, 772 mV\n", after);
++	clock_status("counter %u kHz", after);
++}
++
+ /*
+  * SAGIT: the first jobs of the Adreno 540. Called by sagit_gpu.c while the GPU has power and runs at 19.2 MHz, and it takes the
+  * power away again afterwards. Order as in Linux (a5xx_hw_init): SMMU, command processor, signed shader, normal mode, jobs.
+@@ -3413,6 +3735,9 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+ 	}
+ 
+ 	if (sagit_renderer && first_only) {
++		if (sagit_ladder_zap && !a540_zap_v0(gpu, smmu, scratch, sv)) {
++			goto out;
++		}
+ 		ok = a540_render_service(gpu, smmu, scratch, scratch_va);
+ 		goto out;
+ 	}
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index f91a62f..08b0e4e 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -87,6 +87,26 @@ void sagit_renderer_rearm(void);
+ bool sagit_renderer_published(void);
+ const char *sagit_renderer_wait_claim(unsigned max_seconds);
+ void sagit_ladder_lines(char *big, size_t big_size, char *ladder, size_t ladder_size);
++const char *sagit_ladder_rail_note(void);
++
++/*
++ * V0 (owner, 2026-12-09): the signed zap shader through TrustZone's PAS
++ * service, only Linux's zap calls, then CP_SET_SECURE_MODE(0). The row
++ * shows every call and its return.
++ */
++extern bool sagit_ladder_zap;
++void sagit_zap_line(char *line, size_t size);
++/* The presenter showed a surface a completed GPU submission wrote. */
++void sagit_renderer_gpu_frame(void);
++/*
++ * 342 MHz at 772 mV (owner, 2026-12-09), only after a verified GPU frame
++ * at 19.2 MHz in the same boot. sagit_gpu.c owns the clock controller;
++ * CX and MX are only read. sagit_gpu_clock_xo() is also first in gpu_off().
++ */
++bool sagit_gpu_clock_342(char *why, size_t size);
++void sagit_gpu_clock_xo(void);
++extern volatile bool sagit_gpu_clock_high;
++void sagit_gpu_clock_line(char *line, size_t size);    /* sweet_gpu.c: speed and why */
+ 
+ 
+ /*
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 17db599..daed333 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -635,7 +635,7 @@ static bool sagit_hwdiag;
+ uint32_t sagit_center_snapshot(void);
+ uint32_t sagit_center_wiring_snapshot(void);
+ void sagit_gpu_diag_lines(char *registry, char *probe, size_t size);
+-void sagit_gpu_renderer_lines(char *big, char *ladder, char *open, size_t size);
++void sagit_gpu_renderer_lines(char *big, char *ladder, char *zap, char *open, size_t size);
+ extern bool sagit_renderer;
+ 
+ static const char *
+@@ -673,9 +673,9 @@ static void
+ sagit_input_overlay(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+-	const char *rows[INPUT_ROWS + 7];
++	const char *rows[INPUT_ROWS + 8];
+ 	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1];
+-	char big[OV_COLS + 1], ladder[OV_COLS + 1], open[OV_COLS + 1];
++	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
+ 	if (sagit_hwdiag) {
+@@ -683,13 +683,14 @@ sagit_input_overlay(void)
+ 		sagit_gpu_diag_lines(registry, probe, sizeof(registry));
+ 		if (sagit_renderer) {
+ 			/* Banner first: GPU or CPU, the rate, and the ladder's variant and state. */
+-			sagit_gpu_renderer_lines(big, ladder, open, sizeof(ladder));
++			sagit_gpu_renderer_lines(big, ladder, zap, open, sizeof(ladder));
+ 			rows[0] = big;
+ 		}
+ 		rows[offset++] = registry;
+ 		rows[offset++] = probe;
+ 		if (sagit_renderer) {
+ 			rows[offset++] = ladder;
++			rows[offset++] = zap;
+ 			rows[offset++] = open;
+ 		}
+ 		snprintf(center, sizeof(center), "FPC IRQ121 %s edges %u | EN %s | RESET %s",
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 47fc40b..33a48e1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -399,9 +399,58 @@ static struct {
+ 	bool answers, attempted, off;
+ } sagit_gpu_result;
+ 
+-static uint64_t renderer_frames, renderer_last, renderer_ms;
++/*
++ * Renderer figures (presenter thread only writes them). The rate is presented frames per second over
++ * windows of at least a second, idle time included: a still page presents rarely and that is iOS, not
++ * the renderer. The renderer's own cost is the presenter's time per frame, from entry to the panel copy
++ * done, averaged over the same window. No frame in the last 2 s shows as idle.
++ */
++static uint64_t renderer_frames, renderer_last, renderer_win_start, renderer_win_frames, renderer_win_ns;
++static uint32_t renderer_fps10, renderer_draw_us;
+ static bool last_frame_gpu;
+ 
++static void
++renderer_account(uint64_t now, uint64_t draw_ns, bool gpu)
++{
++	uint64_t frames = __atomic_add_fetch(&renderer_frames, 1, __ATOMIC_RELEASE), span = 0;
++	if (renderer_win_start == 0) {
++		renderer_win_start = now;
++		renderer_win_frames = frames - 1;
++		renderer_win_ns = 0;
++	}
++	renderer_win_ns += draw_ns;
++	absolutetime_to_nanoseconds(now - renderer_win_start, &span);
++	if (span >= NSEC_PER_SEC) {
++		uint64_t n = frames - renderer_win_frames;
++		__atomic_store_n(&renderer_fps10, (uint32_t)(n * 10 * NSEC_PER_SEC / span), __ATOMIC_RELAXED);
++		__atomic_store_n(&renderer_draw_us, (uint32_t)(renderer_win_ns / n / 1000), __ATOMIC_RELAXED);
++		renderer_win_start = now;
++		renderer_win_frames = frames;
++		renderer_win_ns = 0;
++	}
++	__atomic_store_n(&renderer_last, now, __ATOMIC_RELEASE);
++	__atomic_store_n(&last_frame_gpu, gpu, __ATOMIC_RELAXED);
++	if (gpu) {
++		sagit_renderer_gpu_frame();
++	}
++}
++
++/* "9.8 fps" over the last window, or "idle" without a frame for 2 s. */
++static void
++renderer_rate(char *out, size_t size)
++{
++	uint64_t last = __atomic_load_n(&renderer_last, __ATOMIC_ACQUIRE), ns = ~0ull;
++	if (last) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - last, &ns);
++	}
++	uint32_t fps10 = __atomic_load_n(&renderer_fps10, __ATOMIC_RELAXED);
++	if (ns > 2 * NSEC_PER_SEC || fps10 == 0) {
++		strlcpy(out, "idle", size);
++	} else {
++		snprintf(out, size, "%u.%u fps", fps10 / 10, fps10 % 10);
++	}
++}
++
+ static void
+ sagit_gpu_publish_nub(IOService *provider)
+ {
+@@ -452,9 +501,12 @@ sagit_gpu_diag_lines(char *registry, char *probe, size_t size)
+ 	    __atomic_load_n(&sagit_gpu_nub_failed, __ATOMIC_ACQUIRE) ? "publish failed" : "pending";
+ 	if (sagit_renderer) {
+ 		uint64_t frames = __atomic_load_n(&renderer_frames, __ATOMIC_ACQUIRE);
+-		snprintf(registry, size, "renderer %s | frames %llu | %llu ms/frame | faults %u",
+-		    __atomic_load_n(&last_frame_gpu, __ATOMIC_RELAXED) ? "GPU" : "CPU", frames,
+-		    __atomic_load_n(&renderer_ms, __ATOMIC_RELAXED), __atomic_load_n(&sagit_renderer_faults, __ATOMIC_RELAXED));
++		uint32_t draw = __atomic_load_n(&renderer_draw_us, __ATOMIC_RELAXED);
++		char rate[16];
++		renderer_rate(rate, sizeof(rate));
++		snprintf(registry, size, "renderer %s | frames %llu | %s | draw %u.%u ms | faults %u",
++		    __atomic_load_n(&last_frame_gpu, __ATOMIC_RELAXED) ? "GPU" : "CPU", frames, rate,
++		    draw / 1000, draw / 100 % 10, __atomic_load_n(&sagit_renderer_faults, __ATOMIC_RELAXED));
+ 		const char *reason = __atomic_load_n(&sagit_renderer_reason, __ATOMIC_ACQUIRE);
+ 		const char *power = "";
+ 		if (__atomic_load_n(&sagit_gpu_result_state, __ATOMIC_ACQUIRE) == 2) {
+@@ -464,8 +516,13 @@ sagit_gpu_diag_lines(char *registry, char *probe, size_t size)
+ 				sagit_gpu_result_published = true;
+ 			}
+ 		}
+-		snprintf(probe, size, "%s%s", sagit_renderer_live() && frames &&
+-		    __atomic_load_n(&last_frame_gpu, __ATOMIC_RELAXED) ? "Mesa A540" : reason, power);
++		if (sagit_renderer_live() && frames && __atomic_load_n(&last_frame_gpu, __ATOMIC_RELAXED)) {
++			char clock[48];
++			sagit_gpu_clock_line(clock, sizeof(clock));
++			snprintf(probe, size, "Mesa A540 at %s%s", clock, power);
++		} else {
++			snprintf(probe, size, "%s%s", reason, power);
++		}
+ 		return;
+ 	}
+ 	if (__atomic_load_n(&sagit_gpu_result_state, __ATOMIC_ACQUIRE) != 2) {
+@@ -488,24 +545,26 @@ sagit_gpu_diag_lines(char *registry, char *probe, size_t size)
+ 	snprintf(probe, size, "GPU probe | %s | %s", r.status, shutdown);
+ }
+ 
+-/* The renderer's banner, ladder and open rows (bsd/dev/sweet_perf.c). */
++/* The renderer's banner, ladder, ZAP and open rows (bsd/dev/sweet_perf.c). */
+ extern "C" void
+-sagit_gpu_renderer_lines(char *big, char *ladder, char *open, size_t size)
++sagit_gpu_renderer_lines(char *big, char *ladder, char *zap, char *open, size_t size)
+ {
+-	char state[24];
++	char state[24], rate[16];
+ 	sagit_ladder_lines(state, sizeof(state), ladder, size);
+-	uint64_t ms = __atomic_load_n(&renderer_ms, __ATOMIC_RELAXED);
++	sagit_zap_line(zap, size);
++	renderer_rate(rate, sizeof(rate));
+ 	bool gpu = __atomic_load_n(&last_frame_gpu, __ATOMIC_RELAXED) && sagit_renderer_live();
+-	uint64_t fps10 = ms ? 10000 / ms : 0;
+-	snprintf(big, MIN(size, (size_t)35), "\x01%s %llu.%llu fps %s", gpu ? "GPU" : "CPU", fps10 / 10, fps10 % 10, state);
+-	const char *trust = "";
++	snprintf(big, MIN(size, (size_t)35), "\x01%s%s %s %s", gpu ? "GPU" : "CPU",
++	    gpu && __atomic_load_n(&sagit_gpu_clock_high, __ATOMIC_ACQUIRE) ? "@342" : "", rate, state);
++	const char *trust = "", *rail = sagit_ladder_rail_note();
+ 	char t[24];
+ 	uint32_t tv = __atomic_load_n(&sagit_gpu_trust, __ATOMIC_ACQUIRE);
+ 	if (tv != ~0u) {
+ 		snprintf(t, sizeof(t), " | TRUST %#x", tv);
+ 		trust = t;
+ 	}
+-	snprintf(open, size, "open: %s%s", __atomic_load_n(&sagit_open_reason, __ATOMIC_ACQUIRE), trust);
++	snprintf(open, size, "open: %s%s%s%s", __atomic_load_n(&sagit_open_reason, __ATOMIC_ACQUIRE), trust,
++	    *rail ? " | " : "", rail);
+ }
+ 
+ extern "C" void
+@@ -1126,6 +1185,7 @@ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 	bool copied = false, rendered = false;
++	const uint64_t entered = mach_absolute_time();
+ 
+ 	if (fScaled && !fGpuTried && sweet_gpu_ready()) {
+ 		fGpuTried = true;
+@@ -1256,12 +1316,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		s->release();
+ 	}
+ 	if (sagit_renderer && copied) {
+-		uint64_t now = mach_absolute_time(), ns = 0;
+-		if (renderer_last) { absolutetime_to_nanoseconds(now - renderer_last, &ns); }
+-		renderer_last = now;
+-		__atomic_store_n(&renderer_ms, ns / NSEC_PER_MSEC, __ATOMIC_RELAXED);
+-		__atomic_store_n(&last_frame_gpu, rendered && sagit_renderer_live(), __ATOMIC_RELAXED);
+-		__atomic_add_fetch(&renderer_frames, 1, __ATOMIC_RELEASE);
++		uint64_t now = mach_absolute_time(), draw_ns = 0;
++		absolutetime_to_nanoseconds(now - entered, &draw_ns);
++		renderer_account(now, draw_ns, rendered && sagit_renderer_live());
+ 	}
+ 	if (fGpu && !fGpuTest) {
+ 		static uint32_t flips;
+-- 
+2.53.0
+
