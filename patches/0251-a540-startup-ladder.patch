@@ -1,4 +1,4 @@
-From 78d91e873f3bdc9b4f422fb7917bfd13c610c992 Mon Sep 17 00:00:00 2001
+From f1c7d2a13eeb79b1e428dac38eeaa8b9e8223780 Mon Sep 17 00:00:00 2001
 From: Claude Code <noreply@anthropic.com>
 Date: Wed, 9 Dec 2026 08:04:46 +0100
 Subject: [PATCH] Run the A540 compositor startup as a verified-shutdown ladder
@@ -7,21 +7,22 @@ Adopt a GPU supply that an earlier boot left at exactly 772 mV, or switch
 it off, read it back off and start it as usual. Try up to three startup
 variants per boot with verified shutdown between them, name every open
 refusal, let the compositor's open wait for the verdict, and show the
-renderer state in a large overlay banner.
+renderer state in a large overlay banner. Hold the ring empty before the
+CP preflight and name a preflight refusal.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- bsd/dev/sagit_gpu.c                   | 360 ++++++++++++++++++++------
- bsd/dev/sweet_gpu.c                   | 163 ++++++++++--
+ bsd/dev/sagit_gpu.c                   | 362 ++++++++++++++++++++------
+ bsd/dev/sweet_gpu.c                   | 165 ++++++++++--
  bsd/dev/sweet_gpu.h                   |  26 ++
  bsd/dev/sweet_keys.c                  |  69 +++++
  bsd/dev/sweet_perf.c                  |  14 +-
  iokit/Kernel/arm/SweetFramebuffer.cpp |  59 ++++-
  iokit/Kernel/arm/SweetGPU.cpp         |  25 +-
- 7 files changed, 596 insertions(+), 120 deletions(-)
+ 7 files changed, 600 insertions(+), 120 deletions(-)
 
 diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
-index d4778d7..8160b6e 100644
+index d4778d7..942b28a 100644
 --- a/bsd/dev/sagit_gpu.c
 +++ b/bsd/dev/sagit_gpu.c
 @@ -8,6 +8,9 @@
@@ -34,7 +35,7 @@ index d4778d7..8160b6e 100644
   *
   * The supply is PM8005 S1. The only voltage this port can set there is 772 mV, see sagit_gfx_supply() in sweet_keys.c: the highest value the phone's own
   * table allows for 342 MHz. The GPU's clock stays at the 19.2 MHz crystal here. CX and MX are left as they are and only read.
-@@ -60,6 +63,30 @@ static int gpu_chan;
+@@ -60,6 +63,31 @@ static int gpu_chan;
  static thread_t probe_worker;
  static void guard_thread(void *arg, wait_result_t result);
  
@@ -42,7 +43,8 @@ index d4778d7..8160b6e 100644
 + * The renderer's startup ladder. Every variant keeps 772 mV, 19.2 MHz, the thermal gate, the guard and verified
 + * shutdown; they differ only in what earlier handset runs left open. V1 is the path of the last handset images plus
 + * adoption of an inherited supply. V2 starts from a supply this boot switched off, without the soft reset (Linux's cold
-+ * start has none). V3 repeats V1's sequence with the long pauses of the g2c/g3 handset runs.
++ * start has none). V3 repeats V1's sequence with the long pauses of the g2c handset run that passed its first
++ * command, from a supply this boot switched off and verified off (a GX power collapse resets the CP).
 + */
 +struct gpu_variant {
 +	const char *name;
@@ -65,7 +67,7 @@ index d4778d7..8160b6e 100644
  static uint32_t
  rd(vm_offset_t base, uint32_t off)
  {
-@@ -184,32 +211,60 @@ gpu_off(bool emergency)
+@@ -184,32 +212,60 @@ gpu_off(bool emergency)
  }
  
  static bool
@@ -132,7 +134,7 @@ index d4778d7..8160b6e 100644
  		return false;
  	}
  	/* 1. crystal clock and CX domain */
-@@ -233,16 +288,20 @@ gpu_on(const char **failure)
+@@ -233,16 +289,20 @@ gpu_on(const char **failure)
  		return false;
  	}
  	/* 3. the supply, then GX */
@@ -161,7 +163,7 @@ index d4778d7..8160b6e 100644
  	if (sagit_gpu_dead) {
  		return false;
  	}
-@@ -298,6 +357,7 @@ guard_thread(void *arg, wait_result_t result)
+@@ -298,6 +358,7 @@ guard_thread(void *arg, wait_result_t result)
  			char step = __atomic_load_n(&sagit_gpu_substep, __ATOMIC_RELAXED);
  			__atomic_store_n(&sagit_gpu_dead, true, __ATOMIC_RELEASE);
  			if (sagit_renderer) { sagit_renderer_retire("watchdog stall"); }
@@ -169,7 +171,7 @@ index d4778d7..8160b6e 100644
  			unsigned expected = GPU_CLEAN_NONE;
  			bool off;
  			if (__atomic_compare_exchange_n(&cleanup_owner, &expected, GPU_CLEAN_GUARD, false,
-@@ -331,87 +391,48 @@ guard_thread(void *arg, wait_result_t result)
+@@ -331,87 +392,48 @@ guard_thread(void *arg, wait_result_t result)
  }
  
  
@@ -277,7 +279,7 @@ index d4778d7..8160b6e 100644
  		__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
  		m0_was = rd(gcc, 0x010) & 1u;
  		m1_was = rd(gcc46, 0x040) & 1u;
-@@ -424,8 +445,7 @@ gpu_thread(void *arg, wait_result_t result)
+@@ -424,8 +446,7 @@ gpu_thread(void *arg, wait_result_t result)
  		/* Linux marks these two branches BRANCH_HALT_SKIP. Verify our
  		 * enable bits without interpreting their halt status. */
  		if (first_only && (!(rd(gcc, 0x010) & 1u) || !(rd(gcc46, 0x040) & 1u))) {
@@ -287,7 +289,7 @@ index d4778d7..8160b6e 100644
  		}
  		uint32_t requested = 2;
  		if (first_only) {
-@@ -437,16 +457,124 @@ gpu_thread(void *arg, wait_result_t result)
+@@ -437,16 +458,124 @@ gpu_thread(void *arg, wait_result_t result)
  		if (first_only && requested != max_step) {
  			printf("SAGIT GPU: requested step %u unavailable; stopping at step 2\n", requested);
  		}
@@ -415,7 +417,7 @@ index d4778d7..8160b6e 100644
  	}
  	unsigned expected = GPU_CLEAN_NONE;
  	if (!__atomic_compare_exchange_n(&cleanup_owner, &expected, GPU_CLEAN_WORKER, false,
-@@ -456,12 +584,18 @@ finish:
+@@ -456,12 +585,18 @@ finish:
  	__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
  	off = gpu_off(false);
  	if (sagit_renderer) { off = off && sagit_dma_closed; }
@@ -436,7 +438,7 @@ index d4778d7..8160b6e 100644
  	if (level >= 2 && !gpu_diag) {
  		for (unsigned i = 0; i < 36; ++i) {
  			gpu_ms(15000);
-@@ -470,10 +604,74 @@ finish:
+@@ -470,10 +605,75 @@ finish:
  		}
  	}
  out:
@@ -460,7 +462,8 @@ index d4778d7..8160b6e 100644
 +		{ "compositor did not", "no submit" }, { "compositor disc", "disconnected" }, { "submit", "GPU fault" },
 +		{ "GPU or SMMU", "GPU fault" }, { "mapping TLB", "TLB timeout" }, { "unmap TLB", "TLB timeout" },
 +		{ "thermal", "thermal" }, { "watchdog", "WATCHDOG" }, { "CP firmware", "firmware" },
-+		{ "renderer check", "render check" }, { "hottest", "too hot" },
++		{ "renderer check", "render check" }, { "hottest", "too hot" }, { "CP preflight", "preflight" },
++		{ "GPU TEST", "jobs failed" },
 +	};
 +	if (!why) {
 +		return "-";
@@ -511,7 +514,7 @@ index d4778d7..8160b6e 100644
  void
  sagit_gpu_init(void)
  {
-@@ -484,10 +682,12 @@ sagit_gpu_init(void)
+@@ -484,10 +684,12 @@ sagit_gpu_init(void)
  	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && on >= 1 && on <= 5) {
  		level = on;
  		sagit_renderer = on == 5;
@@ -525,7 +528,7 @@ index d4778d7..8160b6e 100644
  			if (gpu_diag) {
  				sagit_gpu_diag_result("worker unavailable", 0, 0, false, false, true);
 diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
-index 506e90b..fbccd37 100644
+index 506e90b..75244bb 100644
 --- a/bsd/dev/sweet_gpu.c
 +++ b/bsd/dev/sweet_gpu.c
 @@ -234,9 +234,18 @@ bool sagit_dma_closed = true;
@@ -830,7 +833,13 @@ index 506e90b..fbccd37 100644
  	if (sagit_renderer) { sagit_dma_closed = false; }
  	if (!smmu_a540(smmu, first_only ? used : NULL, sizes)) {
  		bool detached = a540_smmu_off(smmu);
-@@ -3265,7 +3376,7 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+@@ -3261,11 +3372,13 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+ 		g_each_access = true;
+ 	}
+ 	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);
++	gw(gpu, R_CP_RB_WPTR, 0);                       /* held CP: an empty ring for the preflight */
+ 	if (!cp_setup(gpu, pm4, pfp) || (first_only && !a540_preflight(gpu, smmu, used, sizes))) {
++		if (sagit_renderer) { sagit_renderer_retire("CP preflight refused; no command"); }
  		goto out;
  	}
  	printf("\nSAGIT GPU: step 2 of 5, now the firmware (%u and %u bytes) and the first command\n", pm4_len, pfp_len);
