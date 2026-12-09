@@ -1,0 +1,619 @@
+From 20f200297e2c96fd89ee30a8ab543662c333f00a Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 23:12:08 +0100
+Subject: [PATCH] A540: per-surface rows, FRAME rows, 342/414 MHz ladder, 1497
+ MHz cap while live
+
+---
+ bsd/dev/sagit_cpuclk.c                |  17 +++--
+ bsd/dev/sagit_gpu.c                   | 101 ++++++++++++++++++++++++++
+ bsd/dev/sweet_gpu.c                   |  83 ++++++++++++++++++++-
+ bsd/dev/sweet_gpu.h                   |  31 ++++++++
+ bsd/dev/sweet_keys.c                  |  33 ++++++++-
+ bsd/dev/sweet_perf.c                  |  17 ++++-
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  73 ++++++++++++++++++-
+ iokit/Kernel/arm/SweetGPU.cpp         |   5 ++
+ iokit/Kernel/arm/SweetSurface.cpp     |  14 +++-
+ 9 files changed, 358 insertions(+), 16 deletions(-)
+
+diff --git a/bsd/dev/sagit_cpuclk.c b/bsd/dev/sagit_cpuclk.c
+index 59cb742..5608711 100644
+--- a/bsd/dev/sagit_cpuclk.c
++++ b/bsd/dev/sagit_cpuclk.c
+@@ -35,6 +35,7 @@ extern uint32_t sweet_pmic_stat[3];     /* reads, repeated attempts, failed for
+ int sagit_temp_now(void);               /* sagit_thermal.c: hottest sensor, tenths of a degree, 0 = unknown */
+ void sagit_cpuclk_init(void);
+ bool sagit_gpu_cpu_cool(void);          /* sweet_gpu.c: gpu.img keeps the Gold cores at 1132 MHz for the GPU's startup */
++int sagit_gpu_cpu_cap(void);            /* sweet_gpu.c: the speed index cap now, -1 none (1497 MHz while the GPU is live) */
+ #define COOL_TOP        2               /* speeds[2]: 1132 MHz, proven on the phone (s2c, 2026-12-04) */
+ 
+ /* 4 KiB pages. Not const and not static: the VM test points them at plain memory. */
+@@ -665,17 +666,21 @@ cpuclk_thread(void *arg, __unused wait_result_t wr)
+ 	}
+ 	printf("SAGIT SPEED: RESULT: the Gold cores stay at %u MHz, lower from %u C%s\n", speeds[now_at].mhz, limit_c,
+ 	    ramp < top ? "; 1132 MHz until the GPU renderer is live and stable" : "");
+-	bool capped = ramp < top;
++	int capped = ramp < top ? COOL_TOP : -1;
+ 
+ 	/* 4. stay: temperature four times a second, voltage every second, a calculation on another core every 10 seconds */
+ 	for (uint32_t n = 1;; n++) {
+ 		cpuclk_wait(250);
+-		bool cool = cool_steps && sagit_gpu_cpu_cool();
+-		if (cool != capped) {
+-			capped = cool;
+-			printf("SAGIT SPEED: %s\n", cool ? "1132 MHz cap for the GPU's startup" : "GPU startup over: up to the full speed again");
++		int cap = cool_steps ? sagit_gpu_cpu_cap() : -1;
++		if (cap != capped) {
++			capped = cap;
++			if (cap >= 0) {
++				printf("SAGIT SPEED: %u MHz cap for the GPU\n", speeds[MIN(top, cap)].mhz);
++			} else {
++				printf("SAGIT SPEED: GPU startup over: up to the full speed again\n");
++			}
+ 		}
+-		want = throttle(now_at, cool ? MIN(top, COOL_TOP) : top, (int)limit_c * 10, &calm, 250);
++		want = throttle(now_at, cap >= 0 ? MIN(top, cap) : top, (int)limit_c * 10, &calm, 250);
+ 		why = want < 0 ? "no temperature" : n % 4 == 0 ? supply_check(mv) : NULL;
+ 		if (!why && n % 40 == 0) {
+ 			(void)thread_bind(cpu_to_processor((int)(again++ & 3)));
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index bcda348..1ef4d72 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -241,6 +241,9 @@ own(unsigned resource)
+ #define SAGIT_MX_MIN_MV 800u
+ static bool gpu_pll_ours;
+ volatile bool sagit_gpu_clock_high;
++/* The GPU speed and supply now, for the overlay: 0 off, 19 = 19.2 MHz; mV of S1 as last set. */
++volatile uint32_t sagit_gpu_mhz, sagit_gpu_mv;
++bool sagit_gfx_set_mv(uint16_t mv, uint16_t *readback);        /* sweet_keys.c */
+ 
+ bool
+ sagit_gpu_clock_342(char *why, size_t size)
+@@ -287,6 +290,8 @@ sagit_gpu_clock_342(char *why, size_t size)
+ 		return false;
+ 	}
+ 	__atomic_store_n(&sagit_gpu_clock_high, true, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_gpu_mhz, 342u, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_gpu_mv, 772u, __ATOMIC_RELEASE);
+ 	printf("SAGIT GPU: GPU clock switched to 342 MHz at 772 mV (PLL %#x, root %#x)\n",
+ 	    rd(cc0, 0x000), rd(cc1, 0x074));
+ 	return true;
+@@ -306,10 +311,106 @@ sagit_gpu_clock_xo(void)
+ 	bits(cc0, 0x000, 1u << 2, 0);                   /* reset, as found */
+ 	gpu_pll_ours = false;
+ 	__atomic_store_n(&sagit_gpu_clock_high, false, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_gpu_mhz, 19u, __ATOMIC_RELEASE);
+ 	printf("SAGIT GPU: GPU clock back to 19.2 MHz: root %s, PLL %#x\n", root ? "on the crystal" : "UNCONFIRMED",
+ 	    rd(cc0, 0x000));
+ }
+ 
++/*
++ * The GPU speed ladder (owner, 2026-12-09 night): 342 <-> 414 MHz, only from a running 342 MHz (or
++ * 414 MHz) set by sagit_gpu_clock_342(), with the GPU idle under the caller's submit lock. Up: the
++ * supply first (832 mV, read back), then the clock; down: the clock first, then 772 mV. The PLL
++ * runs at twice the speed and the gfx3d root divides by 2 (mainline gpucc-msm8998.c
++ * ftbl_gfx3d_clk_src: 342/414 MHz from GPUPLL0 even /2): 828 MHz = 19.2 MHz x 43.125 (L 43,
++ * alpha 0x2000), 684 MHz = x 35.625 (L 35, alpha 0xa000). The root waits on the crystal while the
++ * PLL relocks. Xiaomi's gfxcc table (qcom,gfxfreq-speedbin0) needs MX at SVS (0x80) for both, the
++ * level 342 MHz already runs at; 515 MHz and up need MX NOM or TURBO, which this port cannot prove
++ * (MX is read only), so they are not in the table. The caller checks the speed with the GPU's
++ * own cycle counter and comes back here on a mismatch.
++ */
++static const struct { uint16_t mhz, l, alpha, mv; } gpu_speeds[] = { { 342, 35, 0xa000, 772 }, { 414, 43, 0x2000, 832 } };
++
++static bool
++pll_relock(uint16_t l, uint16_t alpha, char *why, size_t size)
++{
++	if (!root_xo(0x070)) {
++		snprintf(why, size, "gfx3d root did not go to the crystal (%#x)", rd(cc1, 0x070));
++		return false;
++	}
++	bits(cc0, 0x000, 1u, 0);                        /* output off */
++	wr(cc0, 0x02c, 0);                              /* standby */
++	bits(cc0, 0x000, 1u << 2, 0);                   /* reset */
++	wr(cc0, 0x004, l);
++	wr(cc0, 0x038, alpha);
++	bits(cc0, 0x000, 1u << 2, 1u << 2);             /* out of reset */
++	wr(cc0, 0x02c, 1);                              /* run */
++	if (!poll(cc0, 0x000, 1u << 31, 1u << 31)) {
++		snprintf(why, size, "GPU PLL did not relock at L %u (%#x)", l, rd(cc0, 0x000));
++		return false;
++	}
++	bits(cc0, 0x00c, 0xf07u, 0x007u);
++	bits(cc0, 0x000, 1u, 1u);                       /* output on */
++	wr(cc1, 0x074, (1u << 8) | 3u);                 /* gfx3d root: PLL even output / 2 */
++	bits(cc1, 0x070, 1u, 1u);
++	if (!poll(cc1, 0x070, 1u, 0)) {
++		snprintf(why, size, "gfx3d root did not switch back (%#x)", rd(cc1, 0x070));
++		return false;
++	}
++	return true;
++}
++
++/* 342 or 414; false with why: the speed the GPU runs at is then in sagit_gpu_mhz (19 on a failed relock). */
++bool sagit_gpu_clock_step(unsigned mhz, char *why, size_t size);
++bool
++sagit_gpu_clock_step(unsigned mhz, char *why, size_t size)
++{
++	unsigned now = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE), to = 0, from = 0;
++	for (unsigned i = 0; i < sizeof(gpu_speeds) / sizeof(gpu_speeds[0]); i++) {
++		to = gpu_speeds[i].mhz == mhz ? i + 1 : to;
++		from = gpu_speeds[i].mhz == now ? i + 1 : from;
++	}
++	if (!gpu_pll_ours || !to || !from) {
++		snprintf(why, size, "no ladder from %u to %u MHz", now, mhz);
++		return false;
++	}
++	if (to == from) {
++		return true;
++	}
++	uint16_t rb = 0;
++	bool up = to > from;
++	if (up && !sagit_gfx_set_mv(gpu_speeds[to - 1].mv, &rb)) {
++		snprintf(why, size, "S1 %u mV not confirmed (%u)", gpu_speeds[to - 1].mv, rb);
++		if (rb == gpu_speeds[from - 1].mv || sagit_gfx_set_mv(gpu_speeds[from - 1].mv, &rb)) {
++			__atomic_store_n(&sagit_gpu_mv, (uint32_t)rb, __ATOMIC_RELEASE);
++		}
++		return false;
++	}
++	if (up) {
++		__atomic_store_n(&sagit_gpu_mv, (uint32_t)rb, __ATOMIC_RELEASE);
++	}
++	if (!pll_relock(gpu_speeds[to - 1].l, gpu_speeds[to - 1].alpha, why, size)) {
++		sagit_gpu_clock_xo();           /* 19.2 MHz, and the supply the GPU has always run it at */
++		if (__atomic_load_n(&sagit_gpu_mv, __ATOMIC_ACQUIRE) != gpu_speeds[0].mv &&
++		    sagit_gfx_set_mv(gpu_speeds[0].mv, &rb)) {
++			__atomic_store_n(&sagit_gpu_mv, (uint32_t)rb, __ATOMIC_RELEASE);
++		}
++		return false;
++	}
++	__atomic_store_n(&sagit_gpu_mhz, (uint32_t)gpu_speeds[to - 1].mhz, __ATOMIC_RELEASE);
++	if (!up) {
++		if (!sagit_gfx_set_mv(gpu_speeds[to - 1].mv, &rb)) {
++			snprintf(why, size, "back at %u MHz, S1 %u mV not confirmed (%u)", gpu_speeds[to - 1].mhz,
++			    gpu_speeds[to - 1].mv, rb);
++			__atomic_store_n(&sagit_gpu_mv, (uint32_t)rb, __ATOMIC_RELEASE);
++			return false;           /* a higher voltage at a lower speed: inside the table, kept */
++		}
++		__atomic_store_n(&sagit_gpu_mv, (uint32_t)rb, __ATOMIC_RELEASE);
++	}
++	printf("SAGIT GPU: GPU clock %u -> %u MHz at %u mV (PLL %#x, root %#x)\n", gpu_speeds[from - 1].mhz,
++	    gpu_speeds[to - 1].mhz, __atomic_load_n(&sagit_gpu_mv, __ATOMIC_ACQUIRE), rd(cc0, 0x000), rd(cc1, 0x074));
++	return true;
++}
++
+ static bool
+ gpu_off(bool emergency)
+ {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 78898cc..2bd5a28 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -370,6 +370,24 @@ sagit_renderer_wait_off(uint32_t gen, unsigned ms)
+  * first GPU frames is gone); 1728 MHz only once the ladder is over without a live GPU (the CPU then
+  * draws everything and nothing is left to keep cool).
+  */
++int
++sagit_gpu_cpu_cap(void)
++{
++	extern volatile bool sagit_gpu_ladder_over;
++	static bool hot;
++	if (!sagit_renderer) {
++		return -1;
++	}
++	if (!sagit_renderer_live()) {
++		return __atomic_load_n(&sagit_gpu_ladder_over, __ATOMIC_ACQUIRE) ? -1 : SAGIT_CAP_1132;
++	}
++	char why[64];
++	/* only the SoC limit counts here (GPU limit 100 C); a failed read keeps the lower cap */
++	int t = sagit_gpu_heat(why, sizeof(why), 1000, (hot ? SAGIT_CAP_CALM_C : SAGIT_CAP_HOT_C) * 10);
++	hot = t != 0;
++	return hot ? SAGIT_CAP_1132 : SAGIT_CAP_1497;
++}
++
+ bool
+ sagit_gpu_cpu_cool(void)
+ {
+@@ -3771,6 +3789,7 @@ a540_followup(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch,
+ /* The 342 MHz step and its overlay note, defined after the zap path below. */
+ static void clock_status(const char *fmt, ...) __printflike(1, 2);
+ static void a540_raise_clock(vm_offset_t gpu);
++static void a540_clock_ladder(vm_offset_t gpu, uint64_t *since);
+ 
+ /* Keep a single nonsecure compositor address space until the first fault.
+  * Only drawing registers and context state are accessible from client IBs.
+@@ -3826,6 +3845,7 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 	uint64_t claim_by;
+ 	clock_interval_to_deadline(180, NSEC_PER_SEC, &claim_by);
+ 	bool frame_seen = false, clock_tried = false;
++	uint64_t ladder_since = 0;
+ 	clock_status("waiting for a verified GPU frame");
+ 	while (sagit_renderer_live() && !sagit_gpu_dead) {
+ 		gpu_sleep(1);
+@@ -3852,6 +3872,9 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 			} else if (frame_seen && !clock_tried) {
+ 				clock_tried = true;     /* one clean check after the frame: the only attempt */
+ 				a540_raise_clock(gpu);
++				ladder_since = mach_absolute_time();
++			} else if (clock_tried && __atomic_load_n(&sagit_gpu_clock_high, __ATOMIC_ACQUIRE)) {
++				a540_clock_ladder(gpu, &ladder_since);
+ 			} else if (!frame_seen && __atomic_load_n(&render_gpu_frames, __ATOMIC_ACQUIRE) &&
+ 			    __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE)) {
+ 				frame_seen = true;
+@@ -4123,8 +4146,64 @@ void
+ sagit_gpu_clock_line(char *line, size_t size)
+ {
+ 	unsigned at = __atomic_load_n(&clock_row_at, __ATOMIC_ACQUIRE);
+-	snprintf(line, size, "%s%s%s", __atomic_load_n(&sagit_gpu_clock_high, __ATOMIC_ACQUIRE) ? "342 MHz" : "19.2 MHz",
+-	    clock_rows[at][0] ? ": " : "", clock_rows[at]);
++	uint32_t mhz = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE);
++	char speed[16] = "19.2 MHz";
++	if (__atomic_load_n(&sagit_gpu_clock_high, __ATOMIC_ACQUIRE) && mhz > 19) {
++		snprintf(speed, sizeof(speed), "%u MHz", mhz);
++	}
++	snprintf(line, size, "%s%s%s", speed, clock_rows[at][0] ? ": " : "", clock_rows[at]);
++}
++
++/*
++ * The GPU speed ladder (sweet_gpu.h), once a second from the service loop after a confirmed 342 MHz,
++ * under the submit lock: submissions wait for their fence inside it, so the GPU is idle here.
++ * Every step is checked with the cycle counter (+-1 %); a mismatch goes back down, and a failed
++ * step back down leaves the crystal (sagit_gpu_clock_step).
++ */
++static void
++a540_clock_ladder(vm_offset_t gpu, uint64_t *since)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		enabled = 1;
++		(void)PE_parse_boot_argn("sagit_gpuladder", &enabled, sizeof(enabled));
++	}
++	uint32_t now = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE);
++	char why[64] = "";
++	unsigned to = 0;
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - *since, &ns);
++	if (now == 414 && sagit_gpu_heat(why, sizeof(why), SAGIT_GPU_DOWN_C * 10, SAGIT_SOC_DOWN_C * 10) != 0) {
++		to = 342;
++	} else if (now == 342 && enabled && ns >= SAGIT_GPU_UP_AFTER_S * NSEC_PER_SEC &&
++	    sagit_gpu_heat(why, sizeof(why), SAGIT_GPU_UP_C * 10, SAGIT_SOC_UP_C * 10) == 0) {
++		to = 414;
++	}
++	if (to == 0) {
++		return;
++	}
++	char step[64] = "";
++	bool ok = sagit_gpu_clock_step(to, step, sizeof(step));
++	uint32_t at = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE), khz = a540_core_khz(gpu);
++	bool counted = at > 19 && khz >= at * 990u && khz <= at * 1010u;
++	if (ok && !counted && at == 414) {
++		printf("SAGIT GPU: 414 MHz NOT confirmed: counter %u kHz; back to 342 MHz\n", khz);
++		ok = false;
++		(void)sagit_gpu_clock_step(342, step, sizeof(step));
++		at = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE);
++		khz = a540_core_khz(gpu);
++		counted = at == 342 && khz >= 338580 && khz <= 345420;
++		snprintf(step, sizeof(step), "414 not confirmed");
++	}
++	if (!counted && at > 19) {
++		sagit_gpu_clock_xo();   /* neither speed confirmed: the crystal, the ladder stops */
++		khz = a540_core_khz(gpu);
++	}
++	*since = mach_absolute_time();  /* 30 s again before the next step up, also after a heat step down */
++	clock_status("%s%s %u kHz %u mV%s%.24s", ok ? "" : "stays: ", to == 414 ? "up" : why[0] ? "hot, down" : "down", khz,
++	    __atomic_load_n(&sagit_gpu_mv, __ATOMIC_ACQUIRE), step[0] ? ", " : "", step);
++	printf("SAGIT GPU: ladder %u -> %u MHz %s: counter %u kHz, %u mV%s%s\n", now, to, ok ? "done" : "NOT done", khz,
++	    __atomic_load_n(&sagit_gpu_mv, __ATOMIC_ACQUIRE), why[0] ? "; " : "", why);
+ }
+ 
+ /*
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index d64676c..8ae119f 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -107,6 +107,37 @@ bool sagit_gpu_clock_342(char *why, size_t size);
+ void sagit_gpu_clock_xo(void);
+ extern volatile bool sagit_gpu_clock_high;
+ void sagit_gpu_clock_line(char *line, size_t size);    /* sweet_gpu.c: speed and why */
++/*
++ * The GPU speed ladder (owner, 2026-12-09 night; boot-arg sagit_gpuladder=0 turns it off):
++ * 342 <-> 414 MHz at 772/832 mV (sagit_gpu.c gpu_speeds, Xiaomi's ceilings for this chip's fuse
++ * revision). Up after 30 s clean at 342 MHz with both GPU sensors under 60 C and the SoC under
++ * 65 C; down on GPU 70 C or SoC 70 C, or a cycle counter off by more than 1 %. A fault or a fence
++ * timeout retires the renderer, whose power-off puts the clock back on the crystal anyway.
++ */
++bool sagit_gpu_clock_step(unsigned mhz, char *why, size_t size);
++extern volatile uint32_t sagit_gpu_mhz, sagit_gpu_mv;
++#define SAGIT_GPU_UP_C          60
++#define SAGIT_SOC_UP_C          65
++#define SAGIT_GPU_DOWN_C        70
++#define SAGIT_SOC_DOWN_C        70
++#define SAGIT_GPU_UP_AFTER_S    30
++/*
++ * gpu.img's Gold cap (owner, 2026-12-09 night, "try 1497 within the heat gates"): 1132 MHz while the
++ * ladder starts the GPU, 1497 MHz while the GPU is live, back to 1132 MHz from SoC 62 C until it is
++ * under 58 C again (8 C below the SoC stop). -1: no cap. Speed indexes of sagit_cpuclk.c.
++ */
++int sagit_gpu_cpu_cap(void);
++#define SAGIT_CAP_1132          2
++#define SAGIT_CAP_1497          3
++#define SAGIT_CAP_HOT_C         62
++#define SAGIT_CAP_CALM_C        58
++/*
++ * The overlay's FRAME rows (owner, 2026-12-09 night, "where does a frame's time go"): the
++ * dylib's counters of the last second (SweetGPU selector 20) and the presenter's own
++ * (SweetFramebuffer.cpp).
++ */
++void sagit_frame_stats_note(const void *v, size_t len);
++void sagit_frame_lines(char *a, char *b, size_t size);
+ /*
+  * Heat (owner, 2026-12-09): thermal stops name the hottest sensor (sagit_thermal.c). If V0
+  * stops on heat after the zap loaded, the worker waits below 45 C (GPU off, at most 3 min)
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 1516c50..d586dee 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -279,6 +279,13 @@ sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val)
+  */
+ #define GFX_PPID        0x514u
+ #define GFX_MV          772u
++/*
++ * The GPU speed ladder (owner, 2026-12-09 night): 414 MHz at Xiaomi's ceiling for it on this chip.
++ * twrp-sagit-v2.1.dts gfx_corner (cpr4-msm8998-v2-mmss-regulator) qcom,cpr-voltage-ceiling, fuse
++ * combos 1-7 (this phone's CPR fuse revision is 3: i6 report, fuse row 39 bits 51-53):
++ * 342 MHz (corner 3) 772 mV, 414 MHz (corner 4) 832 mV. regulator@1400 pm8005_s1: 516-1088 mV.
++ */
++#define GFX_MV_414      832u
+ bool sagit_gfx_supply(bool on);
+ 
+ static bool
+@@ -286,7 +293,7 @@ gfx_write(uint8_t addr, uint16_t val)
+ {
+ 	static vm_offset_t ch;
+ 	bool two = addr == 0x40u, ok = false;
+-	if (!(two && val == GFX_MV) && !(addr == 0x46u && val <= 0xffu)) {
++	if (!(two && (val == GFX_MV || val == GFX_MV_414)) && !(addr == 0x46u && val <= 0xffu)) {
+ 		return false;
+ 	}
+ 	lck_mtx_lock(&sweet_pmic_lock);
+@@ -357,6 +364,30 @@ gfx_power_off(void)
+ 	return true;
+ }
+ 
++/*
++ * GPU ladder: S1 to 772 or 832 mV while it is on and ours, read back; false leaves it as it was or
++ * names nothing (the caller then keeps the speed that matches the read-back value).
++ */
++bool sagit_gfx_set_mv(uint16_t mv, uint16_t *readback);
++bool
++sagit_gfx_set_mv(uint16_t mv, uint16_t *readback)
++{
++	uint8_t type[2] = {0}, v[2] = {0}, en = 0;
++	*readback = 0;
++	if ((mv != GFX_MV && mv != GFX_MV_414) || __atomic_load_n(&gfx_enable_state, __ATOMIC_ACQUIRE) != GFX_ENABLE_OWNED ||
++	    !sweet_pmic_read_n(GFX_PPID, 0x04, type, 2) || type[0] != 0x1cu || type[1] != 0x0au ||
++	    !sweet_pmic_read_n(GFX_PPID, 0x46, &en, 1) || !(en & 0x80u)) {
++		return false;
++	}
++	bool ok = gfx_write(0x40, mv);
++	delay(2000);                    /* FTS426 slew: 60 mV well inside 2 ms (stock enable-time 500 us) */
++	if (sweet_pmic_read_n(GFX_PPID, 0x40, v, 2)) {
++		*readback = (uint16_t)((uint32_t)v[1] << 8 | v[0]);
++	}
++	printf("SAGIT GPU: supply PM8005 S1 %u mV asked, %u mV read back%s\n", mv, *readback, ok ? "" : " (write failed)");
++	return ok && *readback == mv;
++}
++
+ bool
+ sagit_gfx_supply(bool on)
+ {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 1a91187..55453d2 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -680,8 +680,8 @@ static void
+ sagit_input_overlay(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+-	char gles[4][68], faults[3][68];
+-	const char *rows[INPUT_ROWS + 17];
++	char gles[4][68], faults[3][68], frame_a[68], frame_b[68];
++	const char *rows[INPUT_ROWS + 20];
+ 	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1], heat[OV_COLS + 1], wlan[OV_COLS + 1];
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+@@ -714,6 +714,10 @@ sagit_input_overlay(void)
+ 			for (unsigned i = 0; i < n; i++) {
+ 				rows[offset++] = faults[i];
+ 			}
++			/* Owner, 2026-12-09 night: where a frame's time goes, and the presenter's side. */
++			sagit_frame_lines(frame_a, frame_b, sizeof(frame_a));
++			rows[offset++] = frame_a;
++			rows[offset++] = frame_b;
+ 		}
+ 		(void)state;
+ 		(void)wires;
+@@ -725,8 +729,13 @@ sagit_input_overlay(void)
+ 			char t[64];
+ 			uint32_t mhz = sagit_cpu_mhz(&capped);
+ 			(void)sagit_gpu_heat(t, sizeof(t), 1000, 1000);         /* only the reading, no gate */
+-			snprintf(heat, sizeof(heat), "HEAT CPU %u%s | %s | max %d/%d", mhz,
+-			    capped ? " cap" : "", t, SAGIT_GPU_HOT_C, SAGIT_SOC_HOT_C);
++			/* Owner, 2026-12-09 night: the GPU's speed and supply, and the bandwidth vote (none: the boot level). */
++			char g[16] = "off";
++			if (sagit_renderer_live()) {
++				uint32_t gm = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE), gv = __atomic_load_n(&sagit_gpu_mv, __ATOMIC_ACQUIRE);
++				snprintf(g, sizeof(g), "%u/%u", gm > 19 ? gm : 19, gv ? gv : 772);
++			}
++			snprintf(heat, sizeof(heat), "HEAT CPU %u%s GPU %s BW- | %s", mhz, capped ? "c" : "", g, t);
+ 			rows[offset++] = heat;
+ 		}
+ 		sagit_wlan_line(wlan, sizeof(wlan));
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 5399290..34d770e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -409,6 +409,10 @@ static struct {
+ static uint64_t renderer_frames, renderer_last, renderer_win_start, renderer_win_frames, renderer_win_ns;
+ static uint32_t renderer_fps10, renderer_draw_us;
+ static bool last_frame_gpu;
++/* FRAME rows (owner, 2026-12-09 night): GPU/CPU frames and swap gaps of the last window. */
++extern "C" uint64_t sweet_fb_stat_gap[4];
++static uint64_t renderer_win_gpu, renderer_gap0[4];
++static uint32_t renderer_last_gpu, renderer_last_cpu, renderer_last_gaps[4];
+ 
+ static void
+ renderer_account(uint64_t now, uint64_t draw_ns, bool gpu)
+@@ -420,14 +424,23 @@ renderer_account(uint64_t now, uint64_t draw_ns, bool gpu)
+ 		renderer_win_ns = 0;
+ 	}
+ 	renderer_win_ns += draw_ns;
++	renderer_win_gpu += gpu;
+ 	absolutetime_to_nanoseconds(now - renderer_win_start, &span);
+ 	if (span >= NSEC_PER_SEC) {
+ 		uint64_t n = frames - renderer_win_frames;
+ 		__atomic_store_n(&renderer_fps10, (uint32_t)(n * 10 * NSEC_PER_SEC / span), __ATOMIC_RELAXED);
+ 		__atomic_store_n(&renderer_draw_us, (uint32_t)(renderer_win_ns / n / 1000), __ATOMIC_RELAXED);
++		__atomic_store_n(&renderer_last_gpu, (uint32_t)renderer_win_gpu, __ATOMIC_RELAXED);
++		__atomic_store_n(&renderer_last_cpu, (uint32_t)(n - renderer_win_gpu), __ATOMIC_RELAXED);
++		for (int g = 0; g < 4; g++) {
++			uint64_t v = sweet_fb_stat_gap[g];
++			__atomic_store_n(&renderer_last_gaps[g], (uint32_t)(v - renderer_gap0[g]), __ATOMIC_RELAXED);
++			renderer_gap0[g] = v;
++		}
+ 		renderer_win_start = now;
+ 		renderer_win_frames = frames;
+ 		renderer_win_ns = 0;
++		renderer_win_gpu = 0;
+ 	}
+ 	__atomic_store_n(&renderer_last, now, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&last_frame_gpu, gpu, __ATOMIC_RELAXED);
+@@ -436,6 +449,58 @@ renderer_account(uint64_t now, uint64_t draw_ns, bool gpu)
+ 	}
+ }
+ 
++/*
++ * The dylib's last second (SweetGPU selector 20, gpufix eagl.c frame_stats): window us, flushes,
++ * then us and count of glFinish, compile+link, uploads, draws, imports, write-backs, then fallbacks.
++ */
++static uint32_t frame_dylib[16], frame_dylib_n;
++static uint64_t frame_dylib_at;
++
++extern "C" void
++sagit_frame_stats_note(const void *v, size_t len)
++{
++	if (v == NULL || len < 12 || len > sizeof(frame_dylib) || (len & 3)) {
++		return;
++	}
++	memcpy(frame_dylib, v, len);
++	__atomic_store_n(&frame_dylib_n, (uint32_t)(len / 4), __ATOMIC_RELEASE);
++	__atomic_store_n(&frame_dylib_at, mach_absolute_time(), __ATOMIC_RELEASE);
++}
++
++/*
++ * a: where backboardd's last second went, in ms per second: ca = outside the GL paths below
++ * (CoreAnimation, the rest of GL, idle), gpu = glFinish (the GPU's work and its wait), drw = draws,
++ * up = texture uploads and CPU copies, cmp = shader compile and link, imp = surface imports,
++ * wb = shadow write-backs; fl flushes, fb fallbacks. b: the presenter's last window.
++ */
++extern "C" void
++sagit_frame_lines(char *a, char *b, size_t size)
++{
++	uint64_t at = __atomic_load_n(&frame_dylib_at, __ATOMIC_ACQUIRE), ns = ~0ull;
++	if (at) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - at, &ns);
++	}
++	uint32_t n = __atomic_load_n(&frame_dylib_n, __ATOMIC_ACQUIRE), v[16];
++	memcpy(v, frame_dylib, sizeof(v));
++	if (ns > 3 * NSEC_PER_SEC || n < 15 || v[0] == 0) {
++		snprintf(a, size, "FRAME no renderer counters%s", at ? " in 3 s" : " yet");
++	} else {
++		uint64_t span = v[0], used = 0;
++		uint32_t ms[6];
++		for (int k = 0; k < 6; k++) {
++			ms[k] = (uint32_t)((uint64_t)v[2 + 2 * k] * 1000 / span);
++			used += v[2 + 2 * k];
++		}
++		uint32_t ca = used < span ? (uint32_t)((span - used) * 1000 / span) : 0;
++		snprintf(a, size, "FRAME ms/s ca%u gpu%u drw%u up%u cmp%u imp%u wb%u fl%u fb%u", ca, ms[0], ms[3], ms[2],
++		    ms[1], ms[4], ms[5], (uint32_t)((uint64_t)v[1] * 1000000 / span), v[14]);
++	}
++	uint32_t fps10 = __atomic_load_n(&renderer_fps10, __ATOMIC_RELAXED), us = __atomic_load_n(&renderer_draw_us, __ATOMIC_RELAXED);
++	snprintf(b, size, "PRESENT %u.%u fps gpu %u cpu %u | scale %u.%u ms | gaps %u/%u/%u/%u", fps10 / 10, fps10 % 10,
++	    __atomic_load_n(&renderer_last_gpu, __ATOMIC_RELAXED), __atomic_load_n(&renderer_last_cpu, __ATOMIC_RELAXED),
++	    us / 1000, us % 1000 / 100, renderer_last_gaps[0], renderer_last_gaps[1], renderer_last_gaps[2], renderer_last_gaps[3]);
++}
++
+ /* "9.8 fps" over the last window, or "idle" without a frame for 2 s. */
+ static void
+ renderer_rate(char *out, size_t size)
+@@ -555,8 +620,12 @@ sagit_gpu_renderer_lines(char *big, char *ladder, char *zap, char *open, size_t
+ 	sagit_zap_line(zap, size);
+ 	renderer_rate(rate, sizeof(rate));
+ 	bool gpu = __atomic_load_n(&last_frame_gpu, __ATOMIC_RELAXED) && sagit_renderer_live();
+-	snprintf(big, MIN(size, (size_t)35), "\x01%s%s %s %s", gpu ? "GPU" : "CPU",
+-	    gpu && __atomic_load_n(&sagit_gpu_clock_high, __ATOMIC_ACQUIRE) ? "@342" : "", rate, state);
++	char at[8] = "";
++	uint32_t mhz = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE);
++	if (gpu && __atomic_load_n(&sagit_gpu_clock_high, __ATOMIC_ACQUIRE) && mhz > 19) {
++		snprintf(at, sizeof(at), "@%u", mhz);
++	}
++	snprintf(big, MIN(size, (size_t)35), "\x01%s%s %s %s", gpu ? "GPU" : "CPU", at, rate, state);
+ 	const char *trust = "", *rail = sagit_ladder_rail_note();
+ 	char t[24];
+ 	uint32_t tv = __atomic_load_n(&sagit_gpu_trust, __ATOMIC_ACQUIRE);
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 3b1123a..d59a221 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -803,6 +803,11 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		args->structureOutputSize = (uint32_t)strlen((char *)args->structureOutput) + 1;
+ 		return kIOReturnSuccess;
+ 	}
++	if (sagit_renderer && fRenderer && current_task() == fTask && selector == 20) {
++		/* The dylib's frame-time counters of the last second (owner, 2026-12-09 night). */
++		sagit_frame_stats_note(args->structureInput, args->structureInputSize);
++		return kIOReturnSuccess;
++	}
+ 	if (sagit_renderer && (!fRenderer || current_task() != fTask || selector < 10 || selector > 18)) {
+ 		return kIOReturnNotPermitted;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 0715ee4..53cbaad 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -41,6 +41,7 @@ extern "C" void sweet_user_backtrace(const char *tag);   /* osfmk/kern/exception
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/system.h>
++#include <pexpert/pexpert.h>
+ #include <libkern/c++/OSArray.h>
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
+@@ -296,10 +297,21 @@ sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
+ static uint32_t
+ sweet_rows(uint32_t asked, uint32_t width, uint32_t ew, uint32_t bpe, unsigned int keys)
+ {
++	/*
++	 * Owner, 2026-12-09 night: always the A5xx pitch, as Apple's IOSurface rounds explicit rows to
++	 * its alignment too (GL9: App Library attached a 37x37 surface with 148-byte rows). Boot-arg
++	 * sagit_rows=0 brings back the 0162 rule below (bare requests of 6 keys or fewer as asked).
++	 */
++	static int always = -1;
++	if (always < 0) {
++		int v = 1;
++		(void)PE_parse_boot_argn("sagit_rows", &v, sizeof(v));
++		always = v != 0;
++	}
+ 	if (asked == 0) {
+ 		return sweet_row_bytes(width, ew, bpe);
+ 	}
+-	return keys <= 6 ? asked : sweet_row_align(asked);
++	return keys <= 6 && !always ? asked : sweet_row_align(asked);
+ }
+ 
+ /* Geometry from the creation properties (IOSurface.h keys). */
+-- 
+2.53.0
+
