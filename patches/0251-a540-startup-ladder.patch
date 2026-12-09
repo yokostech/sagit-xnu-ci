@@ -1,0 +1,1134 @@
+From 78d91e873f3bdc9b4f422fb7917bfd13c610c992 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 08:04:46 +0100
+Subject: [PATCH] Run the A540 compositor startup as a verified-shutdown ladder
+
+Adopt a GPU supply that an earlier boot left at exactly 772 mV, or switch
+it off, read it back off and start it as usual. Try up to three startup
+variants per boot with verified shutdown between them, name every open
+refusal, let the compositor's open wait for the verdict, and show the
+renderer state in a large overlay banner.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_gpu.c                   | 360 ++++++++++++++++++++------
+ bsd/dev/sweet_gpu.c                   | 163 ++++++++++--
+ bsd/dev/sweet_gpu.h                   |  26 ++
+ bsd/dev/sweet_keys.c                  |  69 +++++
+ bsd/dev/sweet_perf.c                  |  14 +-
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  59 ++++-
+ iokit/Kernel/arm/SweetGPU.cpp         |  25 +-
+ 7 files changed, 596 insertions(+), 120 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index d4778d7..8160b6e 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -8,6 +8,9 @@
+  *                that attempts to switch the supply off if the first one hangs.
+  *   sagit_gpu=4  guarded command-processor probe, defaults to step 2.
+  *   sagit_gpu_step=3..5  highest diagnostic step, subject to the build's witnessed handset ceiling.
++ *   sagit_gpu=5  the compositor service: a startup ladder of up to three variants (gpu_variants below), each ending in
++ *                verified shutdown before the next, then the CPU. A supply left on by an earlier boot is adopted when it
++ *                already reads exactly 772 mV, on and ready, otherwise switched off, read back off and started as usual.
+  *
+  * The supply is PM8005 S1. The only voltage this port can set there is 772 mV, see sagit_gfx_supply() in sweet_keys.c: the highest value the phone's own
+  * table allows for 342 MHz. The GPU's clock stays at the 19.2 MHz crystal here. CX and MX are left as they are and only read.
+@@ -60,6 +63,30 @@ static int gpu_chan;
+ static thread_t probe_worker;
+ static void guard_thread(void *arg, wait_result_t result);
+ 
++/*
++ * The renderer's startup ladder. Every variant keeps 772 mV, 19.2 MHz, the thermal gate, the guard and verified
++ * shutdown; they differ only in what earlier handset runs left open. V1 is the path of the last handset images plus
++ * adoption of an inherited supply. V2 starts from a supply this boot switched off, without the soft reset (Linux's cold
++ * start has none). V3 repeats V1's sequence with the long pauses of the g2c/g3 handset runs.
++ */
++struct gpu_variant {
++	const char *name;
++	bool adopt, soft_reset;
++	unsigned pause_ms;
++};
++static const struct gpu_variant gpu_variants[] = {
++	{ "V1", true, true, 100 },
++	{ "V2", false, false, 100 },
++	{ "V3", false, true, 1000 },
++};
++#define GPU_VARIANTS (sizeof(gpu_variants) / sizeof(gpu_variants[0]))
++static struct {
++	const char *died;
++	bool off, run;
++} ladder[GPU_VARIANTS];
++static unsigned ladder_at;                      /* variant being run, or the last one */
++static const char *rail_note = "";              /* how the attempt found the supply */
++
+ static uint32_t
+ rd(vm_offset_t base, uint32_t off)
+ {
+@@ -184,32 +211,60 @@ gpu_off(bool emergency)
+ }
+ 
+ static bool
+-gpu_on(const char **failure)
++gpu_on(const char **failure, const struct gpu_variant *variant)
+ {
+ 	uint32_t v;
+ 
+ 	v = rd(gcc, 0x004);
+ 	if (!say("bus clock of the GPU clock controller is on", (v & 1u) && !(v >> 31), v)) {
+ 		*failure = "GCC AHB off";
++		sagit_ladder_stop = true;
+ 		return false;                           /* reading the controller without it can hang the bus */
+ 	}
+ 	printf("SAGIT GPU: as found: CX %#x/%#x GX %#x clamp %#x PLL %#x clocks %#x %#x %#x\n", rd(cc1, 0x004), rd(cc1, 0x008), rd(cc1, 0x094), rd(cc0, 0x130),
+ 	    rd(cc0, 0), rd(cc1, 0x020), rd(cc1, 0x098), rd(cc1, 0x0d0));
+-	uint8_t enable;
+-	if (!sweet_pmic_read_n(0x514, 0x46, &enable, 1)) {
++	struct sagit_gfx_state sup;
++	bool adopted = false;
++	if (!sagit_gfx_snapshot(&sup)) {
+ 		*failure = "S1 observer unavailable";
++		sagit_ladder_stop = true;
+ 		return false;
+ 	}
+-	if (enable & 0x80u) {
+-		*failure = "inherited S1 already on";
+-		return false;
++	printf("SAGIT GPU: GPU supply PM8005 S1 as found: type %#x/%#x set %u mV mode %#x enable %#x status %#x\n",
++	    sup.type, sup.subtype, sup.mv, sup.mode, sup.enable, sup.status);
++	rail_note = "";
++	if (sup.enable & 0x80u) {
++		/* Left on by an earlier boot. This is the GPU's own rail, not CX (PM8998 S1, only read above). */
++		if (!variant) {
++			*failure = "inherited S1 already on";
++			return false;
++		}
++		if (rd(cc1, 0x094) >> 31 || ((rd(cc1, 0x098) | rd(cc1, 0x0d0)) & 1u)) {
++			*failure = "inherited S1 with GX or clocks on";
++			sagit_ladder_stop = true;
++			return false;
++		}
++		own(GPU_SUPPLY);
++		if (variant->adopt && sagit_gfx_adopt()) {
++			adopted = true;
++			rail_note = "S1 adopted";
++		} else {
++			if (!sagit_gfx_release_inherited()) {
++				*failure = sup.mv == 772 ? "inherited S1 would not switch off" : "inherited S1 not 772 mV, off failed";
++				return false;
++			}
++			rail_note = sup.mv == 772 ? "S1 cycled" : "S1 cycled (was not 772 mV)";
++			gpu_ms(50);                     /* let the rail discharge before it is set again */
++		}
+ 	}
+ 	if (rd(cc1, 0x094) >> 31) {
+ 		*failure = "inherited GX already on";
++		sagit_ladder_stop = true;
+ 		return false;
+ 	}
+ 	if ((rd(cc1, 0x098) | rd(cc1, 0x0d0)) & 1u) {
+ 		*failure = "inherited GPU branch enabled";
++		sagit_ladder_stop = true;
+ 		return false;
+ 	}
+ 	/* 1. crystal clock and CX domain */
+@@ -233,16 +288,20 @@ gpu_on(const char **failure)
+ 		return false;
+ 	}
+ 	/* 3. the supply, then GX */
+-	printf("SAGIT GPU: now the supply: 772 mV\n");
+-	gpu_ms(500);
+-	own(GPU_SUPPLY);
+-	if (!sagit_gfx_supply(true)) {
+-		*failure = "S1 enable/readback refused";
+-		printf("SAGIT GPU: the supply did not come up as asked: FAILED\n");
+-		return false;
++	if (adopted) {
++		printf("SAGIT GPU: the supply is the adopted one at 772 mV\n");
++	} else {
++		printf("SAGIT GPU: now the supply: 772 mV\n");
++		gpu_ms(variant ? 100 : 500);
++		own(GPU_SUPPLY);
++		if (!sagit_gfx_supply(true)) {
++			*failure = "S1 enable/readback refused";
++			printf("SAGIT GPU: the supply did not come up as asked: FAILED\n");
++			return false;
++		}
+ 	}
+ 	printf("SAGIT GPU: now the GX domain\n");
+-	gpu_ms(500);
++	gpu_ms(variant ? 100 : 500);
+ 	if (sagit_gpu_dead) {
+ 		return false;
+ 	}
+@@ -298,6 +357,7 @@ guard_thread(void *arg, wait_result_t result)
+ 			char step = __atomic_load_n(&sagit_gpu_substep, __ATOMIC_RELAXED);
+ 			__atomic_store_n(&sagit_gpu_dead, true, __ATOMIC_RELEASE);
+ 			if (sagit_renderer) { sagit_renderer_retire("watchdog stall"); }
++			__atomic_store_n(&sagit_ladder_running, false, __ATOMIC_RELEASE);
+ 			unsigned expected = GPU_CLEAN_NONE;
+ 			bool off;
+ 			if (__atomic_compare_exchange_n(&cleanup_owner, &expected, GPU_CLEAN_GUARD, false,
+@@ -331,87 +391,48 @@ guard_thread(void *arg, wait_result_t result)
+ }
+ 
+ 
+-static void
+-gpu_thread(void *arg, wait_result_t result)
++/*
++ * One attempt: power, the first register read, the memory branches and the guarded command processor. The caller
++ * owns the cleanup. variant is NULL outside the renderer's ladder.
++ */
++static const char *
++gpu_attempt(const struct gpu_variant *variant, bool first_only, uint32_t *vbif, uint32_t *khz, bool *ok)
+ {
+-	(void)arg;
+-	(void)result;
+-	probe_worker = current_thread();
+-	const bool first_only = level == 4 || sagit_renderer;
+ 	const char *status = "probe refused";
+-	bool ok = false, jobs = false, off = false;
+-	uint32_t vbif = 0, khz = 0;
+-	gpu_ms(15000);                                  /* after the other boot messages */
+-	uint32_t rw = 0;
+-	if (PE_parse_boot_argn("ufsrw", &rw, sizeof(rw)) && rw) {
+-		status = "refused storage-write mode";
+-		goto finish;
+-	}
+-	if (gpu_diag && level != 1 && !first_only) {
+-		status = "combined GPU probe requires mode 1 or 4";
+-		goto finish;
+-	}
+-	/* Start on the standalone probe's schedule. The iOS overlay
+-	 * publishes the result independently of the GPU worker. */
+-	gcc = ml_io_map(sagit_gpupwr_pa[0], 0x1000);
+-	cc0 = ml_io_map(sagit_gpupwr_pa[1], 0x1000);
+-	cc1 = ml_io_map(sagit_gpupwr_pa[2], 0x1000);
+-	gpu0 = ml_io_map(sagit_gpupwr_pa[3], 0x2000);
+-	gpu3 = ml_io_map(sagit_gpupwr_pa[4], 0x1000);
+-	gcc46 = ml_io_map(sagit_gpupwr_pa[5], 0x1000);
+-	if (!gcc || !cc0 || !cc1 || !gpu0 || !gpu3 || !gcc46) {
+-		status = "mapping failed";
+-		goto finish;
+-	}
+-	rail("CX, PM8998 S1", 0x114);
+-	rail("MX, PM8998 S9", 0x12c);
+-	int t = sagit_temp_for_gpu();
+-	if (t <= 0 || t > 550) {
+-		status = t <= 0 ? "SoC temperature unreadable" : "hottest SoC sensor exceeds 55 C";
+-		goto finish;
+-	}
+-	sagit_gpu_careful = level >= 3 || gpu_diag;
+-	if (sagit_gpu_careful) {
+-		thread_t guard;
+-		if (kernel_thread_start(guard_thread, NULL, &guard) != KERN_SUCCESS) {
+-			status = "guard unavailable";
+-			goto finish;
+-		}
+-		thread_deallocate(guard);
+-	}
++	*ok = false;
+ 	__atomic_store_n(&sagit_gpu_last, (uint32_t)'g' << 24 | 0x090u, __ATOMIC_RELAXED);
+-	if (!gpu_on(&status)) {
+-		goto finish;
++	if (!gpu_on(&status, variant)) {
++		return status;
+ 	}
+ 	printf("SAGIT GPU: now the first read of a GPU register\n");
+-	gpu_ms(1000);
++	gpu_ms(variant ? 200 : 1000);
+ 	if (sagit_gpu_dead) {
+-		goto finish;
++		return status;
+ 	}
+ 	uint32_t rbbm = rd(gpu0, 0x4f5 * 4);
+-	vbif = rd(gpu3, 0);
++	*vbif = rd(gpu3, 0);
+ 	uint32_t counter = rd(gpu0, 0x4d2 * 4);
+ 	uint64_t t0 = mach_absolute_time(), ns;
+ 	gpu_ms(100);
+ 	if (sagit_gpu_dead) {
+-		goto finish;
++		return status;
+ 	}
+ 	uint32_t b = rd(gpu0, 0x4d2 * 4);
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	khz = ns ? (uint32_t)((uint64_t)(b - counter) * 1000000ull / ns) : 0;
++	*khz = ns ? (uint32_t)((uint64_t)(b - counter) * 1000000ull / ns) : 0;
+ 	printf("SAGIT GPU: status %#x, bus interface version %#x, its own counter %u -> %u: %u kHz\n",
+-	    rbbm, vbif, counter, b, khz);
+-	if (!vbif || vbif == 0xffffffffu) {
++	    rbbm, *vbif, counter, b, *khz);
++	if (!*vbif || *vbif == 0xffffffffu) {
+ 		status = "VBIF version unreadable";
+-	} else if (khz == 0) {
++	} else if (*khz == 0) {
+ 		status = "counter did not advance";
+-	} else if (khz <= 19000 || khz >= 19400) {
++	} else if (*khz <= 19000 || *khz >= 19400) {
+ 		status = "counter rate outside 19.2 MHz range";
+ 	} else {
+-		ok = true;
++		*ok = true;
+ 		status = "THE GPU ANSWERS";
+ 	}
+-	if (level >= 2 && ok && !sagit_gpu_dead) {
++	if (level >= 2 && *ok && !sagit_gpu_dead) {
+ 		__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
+ 		m0_was = rd(gcc, 0x010) & 1u;
+ 		m1_was = rd(gcc46, 0x040) & 1u;
+@@ -424,8 +445,7 @@ gpu_thread(void *arg, wait_result_t result)
+ 		/* Linux marks these two branches BRANCH_HALT_SKIP. Verify our
+ 		 * enable bits without interpreting their halt status. */
+ 		if (first_only && (!(rd(gcc, 0x010) & 1u) || !(rd(gcc46, 0x040) & 1u))) {
+-			status = "GPU memory clock branch inactive";
+-			goto finish;
++			return "GPU memory clock branch inactive";
+ 		}
+ 		uint32_t requested = 2;
+ 		if (first_only) {
+@@ -437,16 +457,124 @@ gpu_thread(void *arg, wait_result_t result)
+ 		if (first_only && requested != max_step) {
+ 			printf("SAGIT GPU: requested step %u unavailable; stopping at step 2\n", requested);
+ 		}
+-		jobs = sagit_gpu_jobs(first_only, max_step);
++		bool jobs = sagit_gpu_jobs(first_only, max_step);
+ 		status = jobs ? (first_only && max_step == 2 ? "FIRST COMMAND PASSED" : "GPU JOBS PASSED") : "GPU TEST FAILED";
+ 	}
+-finish:
++	return status;
++}
++
++static void
++gpu_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	probe_worker = current_thread();
++	const bool first_only = level == 4 || sagit_renderer;
++	const char *status = "probe refused";
++	bool ok = false, off = false, attempted = false;
++	uint32_t vbif = 0, khz = 0;
++	/* After the other boot messages. The compositor's open waits for the
++	 * renderer's verdict, so its ladder starts early. */
++	gpu_ms(sagit_renderer ? 3000 : 15000);
++	uint32_t rw = 0;
++	if (PE_parse_boot_argn("ufsrw", &rw, sizeof(rw)) && rw) {
++		status = "refused storage-write mode";
++		goto refused;
++	}
++	if (gpu_diag && level != 1 && !first_only) {
++		status = "combined GPU probe requires mode 1 or 4";
++		goto refused;
++	}
++	/* Start on the standalone probe's schedule. The iOS overlay
++	 * publishes the result independently of the GPU worker. */
++	gcc = ml_io_map(sagit_gpupwr_pa[0], 0x1000);
++	cc0 = ml_io_map(sagit_gpupwr_pa[1], 0x1000);
++	cc1 = ml_io_map(sagit_gpupwr_pa[2], 0x1000);
++	gpu0 = ml_io_map(sagit_gpupwr_pa[3], 0x2000);
++	gpu3 = ml_io_map(sagit_gpupwr_pa[4], 0x1000);
++	gcc46 = ml_io_map(sagit_gpupwr_pa[5], 0x1000);
++	if (!gcc || !cc0 || !cc1 || !gpu0 || !gpu3 || !gcc46) {
++		status = "mapping failed";
++		goto refused;
++	}
++	for (unsigned i = 0; sagit_renderer && i < 100 && !sagit_gfx_ready(); i++) {
++		gpu_ms(100);                            /* the PMIC driver starts with the input profile */
++	}
++	rail("CX, PM8998 S1", 0x114);
++	rail("MX, PM8998 S9", 0x12c);
++	int t = sagit_temp_for_gpu();
++	if (t <= 0 || t > 550) {
++		status = t <= 0 ? "SoC temperature unreadable" : "hottest SoC sensor exceeds 55 C";
++		goto refused;
++	}
++	sagit_gpu_careful = level >= 3 || gpu_diag;
++	if (sagit_gpu_careful) {
++		thread_t guard;
++		if (kernel_thread_start(guard_thread, NULL, &guard) != KERN_SUCCESS) {
++			status = "guard unavailable";
++			goto refused;
++		}
++		thread_deallocate(guard);
++	}
++	for (unsigned v = 0;; ++v) {
++		const struct gpu_variant *variant = sagit_renderer ? &gpu_variants[v] : NULL;
++		if (variant) {
++			ladder_at = v;
++			ladder[v].run = true;
++			sagit_ladder_soft_reset = variant->soft_reset;
++			sagit_ladder_pause_ms = variant->pause_ms;
++			printf("SAGIT GPU: LADDER %s: %s, %s soft reset, %u ms pauses\n", variant->name,
++			    variant->adopt ? "adopt or cycle an inherited supply" : "cycle an inherited supply",
++			    variant->soft_reset ? "with" : "without", variant->pause_ms);
++		}
++		status = gpu_attempt(variant, first_only, &vbif, &khz, &ok);
++		if (sagit_renderer && !sagit_gpu_dead) {
++			sagit_renderer_retire(status);
++			status = __atomic_load_n(&sagit_renderer_reason, __ATOMIC_ACQUIRE);
++		}
++		if (sagit_gpu_dead) {
++			goto out;                          /* the guard reports its cleanup */
++		}
++		unsigned expected = GPU_CLEAN_NONE;
++		if (!__atomic_compare_exchange_n(&cleanup_owner, &expected, GPU_CLEAN_WORKER, false,
++		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			goto out;
++		}
++		__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
++		attempted = attempted || __atomic_load_n(&resources, __ATOMIC_ACQUIRE) != 0;
++		off = gpu_off(false);
++		if (sagit_renderer) { off = off && sagit_dma_closed; }
++		if (!variant) {
++			break;
++		}
++		ladder[v].died = status;
++		ladder[v].off = off;
++		printf("SAGIT GPU: LADDER %s ended: %s%s%s; shutdown %s\n", variant->name, status,
++		    *rail_note ? "; " : "", rail_note, off ? "verified" : "UNCONFIRMED");
++		if (!off || sagit_ladder_stop || sagit_renderer_published() || v + 1 >= GPU_VARIANTS) {
++			break;
++		}
++		/* Everything this attempt owned is off and read back: the next variant starts clean. */
++		gpu_ms(1000);
++		t = sagit_temp_for_gpu();
++		if (t <= 0 || t > 550) {
++			printf("SAGIT GPU: LADDER stops before %s: %s\n", gpu_variants[v + 1].name,
++			    t <= 0 ? "SoC temperature unreadable" : "hottest SoC sensor exceeds 55 C");
++			break;
++		}
++		__atomic_store_n(&resources, 0, __ATOMIC_RELEASE);
++		__atomic_store_n(&cleanup_owner, GPU_CLEAN_NONE, __ATOMIC_RELEASE);
++		sagit_renderer_rearm();
++	}
++	goto report;
++refused:
++	/* Nothing was acquired: no attempt ran. */
+ 	if (sagit_renderer && !sagit_gpu_dead) {
+ 		sagit_renderer_retire(status);
+ 		status = __atomic_load_n(&sagit_renderer_reason, __ATOMIC_ACQUIRE);
+ 	}
+ 	if (sagit_gpu_dead) {
+-		goto out;                                  /* the guard reports its cleanup */
++		goto out;
+ 	}
+ 	unsigned expected = GPU_CLEAN_NONE;
+ 	if (!__atomic_compare_exchange_n(&cleanup_owner, &expected, GPU_CLEAN_WORKER, false,
+@@ -456,12 +584,18 @@ finish:
+ 	__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
+ 	off = gpu_off(false);
+ 	if (sagit_renderer) { off = off && sagit_dma_closed; }
++report:
+ 	__atomic_store_n(&jobs_over, true, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_ladder_running, false, __ATOMIC_RELEASE);
+ 	if (gpu_diag) {
+-		sagit_gpu_diag_result(status, vbif, khz, ok,
+-		    __atomic_load_n(&resources, __ATOMIC_ACQUIRE) != 0, off);
++		sagit_gpu_diag_result(status, vbif, khz, ok, attempted, off);
+ 	}
+ 	printf("SAGIT GPU: RESULT: %s; shutdown %s\n", status, off ? "verified" : "UNCONFIRMED");
++	if (sagit_renderer) {
++		char line[120];
++		sagit_ladder_lines(NULL, 0, line, sizeof(line));
++		printf("SAGIT GPU: LADDER SUMMARY: %s\n", line);
++	}
+ 	if (level >= 2 && !gpu_diag) {
+ 		for (unsigned i = 0; i < 36; ++i) {
+ 			gpu_ms(15000);
+@@ -470,10 +604,74 @@ finish:
+ 		}
+ 	}
+ out:
++	__atomic_store_n(&sagit_ladder_running, false, __ATOMIC_RELEASE);
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/* Overlay tags for the reasons of sweet_gpu.c and this file: at most 14 characters. */
++static const char *
++ladder_tag(const char *why, char *buf, size_t size)
++{
++	static const struct { const char *prefix, *tag; } tags[] = {
++		{ "inherited S1", "S1 inherited" }, { "S1 ", "S1 refused" }, { "GCC AHB", "GCC AHB off" },
++		{ "inherited GX", "GX inherited" }, { "inherited GPU", "clk inherited" },
++		{ "XO clock", "XO timeout" }, { "CX power", "CX timeout" }, { "root clock", "root timeout" },
++		{ "GX power", "GX timeout" }, { "GPU branch", "clk timeout" }, { "VBIF version", "VBIF unread" },
++		{ "counter", "counter bad" }, { "GPU memory clock", "mem branch" }, { "step 0d", "0d reset" },
++		{ "first cmd blocked", "SMMU setup" }, { "step 2", "first cmd" }, { "VBIF drain", "VBIF drain" },
++		{ "CP register", "CP protect" }, { "protected queue", "queue setup" }, { "awaiting", "LIVE" },
++		{ "compositor did not", "no submit" }, { "compositor disc", "disconnected" }, { "submit", "GPU fault" },
++		{ "GPU or SMMU", "GPU fault" }, { "mapping TLB", "TLB timeout" }, { "unmap TLB", "TLB timeout" },
++		{ "thermal", "thermal" }, { "watchdog", "WATCHDOG" }, { "CP firmware", "firmware" },
++		{ "renderer check", "render check" }, { "hottest", "too hot" },
++	};
++	if (!why) {
++		return "-";
++	}
++	if (strncmp(why, "first cmd OK; secure mode", 25) == 0) {
++		snprintf(buf, size, "secure %#x", __atomic_load_n(&sagit_gpu_trust, __ATOMIC_ACQUIRE));
++		return buf;
++	}
++	for (unsigned i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
++		if (strncmp(why, tags[i].prefix, strlen(tags[i].prefix)) == 0) {
++			return tags[i].tag;
++		}
++	}
++	strlcpy(buf, why, MIN(size, 15));
++	return buf;
++}
++
++/* "V1 0d reset | V2 first cmd! | V3 -": the last state of every variant, "!" for an unverified shutdown. */
++void
++sagit_ladder_lines(char *big, size_t big_size, char *line, size_t size)
++{
++	if (big != NULL && big_size != 0) {
++		/* The banner's short state: the variant being run or the last one, and why it ended. */
++		char buf[16];
++		unsigned v = ladder_at;
++		const char *why = !ladder[v].run ? "waiting" : !ladder[v].died ? "running" : ladder_tag(ladder[v].died, buf, sizeof(buf));
++		snprintf(big, big_size, "%s %s", gpu_variants[v].name, why);
++	}
++	if (line == NULL || size == 0) {
++		return;
++	}
++	size_t n = 0;
++	line[0] = 0;
++	for (unsigned v = 0; v < GPU_VARIANTS && n < size; v++) {
++		char buf[16];
++		const char *why = !ladder[v].run ? "-" : v == ladder_at && __atomic_load_n(&sagit_ladder_running, __ATOMIC_ACQUIRE) &&
++		    !ladder[v].died ? "running" : ladder_tag(ladder[v].died, buf, sizeof(buf));
++		int w = snprintf(line + n, size - n, "%s%s %s%s", v ? " | " : "", gpu_variants[v].name, why,
++		    ladder[v].run && ladder[v].died && !ladder[v].off ? "!" : "");
++		n += w > 0 ? (size_t)w : 0;
++	}
++	if (*rail_note && n < size) {
++		snprintf(line + n, size - n, " (%s)", rail_note);
++	}
++}
++
++
+ void
+ sagit_gpu_init(void)
+ {
+@@ -484,10 +682,12 @@ sagit_gpu_init(void)
+ 	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && on >= 1 && on <= 5) {
+ 		level = on;
+ 		sagit_renderer = on == 5;
++		__atomic_store_n(&sagit_ladder_running, sagit_renderer, __ATOMIC_RELEASE);
+ 		if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
+ 			thread_deallocate(thread);
+ 		} else {
+ 			if (sagit_renderer) { sagit_renderer_retire("worker unavailable"); }
++			__atomic_store_n(&sagit_ladder_running, false, __ATOMIC_RELEASE);
+ 			printf("SAGIT GPU: off again: worker unavailable; no resources acquired\n");
+ 			if (gpu_diag) {
+ 				sagit_gpu_diag_result("worker unavailable", 0, 0, false, false, true);
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 506e90b..fbccd37 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -234,9 +234,18 @@ bool sagit_dma_closed = true;
+ const char *sagit_renderer_reason = "waiting for startup";
+ unsigned sagit_renderer_faults;
+ uint32_t sagit_completed_seq;
+-static bool render_live, render_claimed;
++static bool render_live, render_claimed, render_published;
+ static const char *render_error;
+ extern int sagit_temp_now(void);
++/* Startup ladder (sagit_gpu.c): set per attempt by the worker. */
++bool sagit_ladder_soft_reset = true;
++unsigned sagit_ladder_pause_ms = 1000;
++bool sagit_ladder_stop;
++volatile bool sagit_ladder_running;
++uint32_t sagit_gpu_trust = ~0u;
++const char *sagit_open_reason = "no open yet";
++static char trust_reason[48];
++static int open_chan;
+ 
+ bool
+ sagit_renderer_live(void)
+@@ -269,6 +278,70 @@ sagit_renderer_release(void)
+ 	sagit_renderer_retire("compositor disconnected");
+ }
+ 
++/* True once the service was offered to a client on this boot. */
++bool
++sagit_renderer_published(void)
++{
++	return __atomic_load_n(&render_published, __ATOMIC_ACQUIRE);
++}
++
++/*
++ * Another startup attempt may follow a failed one only while no client can
++ * have used the GPU: never after the service was offered or claimed.
++ */
++void
++sagit_renderer_rearm(void)
++{
++	if (__atomic_load_n(&render_published, __ATOMIC_ACQUIRE) || __atomic_load_n(&render_claimed, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	__atomic_store_n(&render_error, NULL, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_renderer_reason, "next startup attempt", __ATOMIC_RELEASE);
++}
++
++/*
++ * The compositor's open (SweetGPU.cpp) waits here until the ladder offers
++ * the service, ends without it, or the shared deadline passes, so an open
++ * that comes before the first command no longer fails at once. NULL means
++ * claimed; otherwise the reason it was refused.
++ */
++const char *
++sagit_renderer_wait_claim(unsigned max_seconds)
++{
++	static uint64_t wait_end;
++	uint64_t expected = 0, candidate;
++	clock_interval_to_deadline(max_seconds, NSEC_PER_SEC, &candidate);
++	(void)__atomic_compare_exchange_n(&wait_end, &expected, candidate, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++	const uint64_t end = __atomic_load_n(&wait_end, __ATOMIC_ACQUIRE);
++	for (;;) {
++		if (sagit_renderer_claim()) {
++			return NULL;
++		}
++		if (__atomic_load_n(&render_claimed, __ATOMIC_ACQUIRE)) {
++			return "another client holds the GPU";
++		}
++		const char *err = __atomic_load_n(&render_error, __ATOMIC_ACQUIRE);
++		if (__atomic_load_n(&render_published, __ATOMIC_ACQUIRE) && err) {
++			return err;
++		}
++		if (!__atomic_load_n(&sagit_ladder_running, __ATOMIC_ACQUIRE)) {
++			return err ? err : "GPU service never started";
++		}
++		if (mach_absolute_time() >= end) {
++			return "GPU service not ready in time";
++		}
++		uint64_t deadline;
++		clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
++		wait_result_t wr = assert_wait_deadline(&open_chan, THREAD_ABORTSAFE, deadline);
++		if (wr == THREAD_WAITING) {
++			wr = thread_block(THREAD_CONTINUE_NULL);
++		}
++		if (wr == THREAD_INTERRUPTED) {
++			return "open interrupted";
++		}
++	}
++}
++
+ static bool a540;       /* MSM8998, set by sagit_gpu_jobs() */
+ /* GPU, its SMMU, zap shader (mainline msm8998-xiaomi-sagit.dts), free memory for its signature. Not const and not static: the VM test changes them. */
+ uint32_t sagit_gpujob_pa[4] = { 0x05000000u, 0x05040000u, 0xf7900000u, 0xf7a00000u };
+@@ -345,6 +418,18 @@ gpu_sleep(unsigned secs)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/* A diagnostic pause of the startup ladder: 1 s per unit in the standalone
++ * probes, shorter in the renderer's fast variants (sagit_ladder_pause_ms). */
++static void
++gpu_pause(unsigned units)
++{
++	uint64_t deadline;
++	__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
++	clock_interval_to_deadline(units * sagit_ladder_pause_ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&gpu_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static int g_level;     /* the sweetgpu boot-arg */
+ 
+ /*
+@@ -816,8 +901,13 @@ smmu_a540(vm_offset_t smmu, const uint64_t *used, const uint32_t *sizes)
+ 		return false;
+ 	}
+ 	if (rd(smmu, cb) & 1u) {
+-		printf("SAGIT GPU: context bank 0 is already enabled\n");
+-		return false;
++		/* The previous startup attempt of this boot leaves bank 0 enabled behind a removed
++		 * stream entry. Anything else is somebody else's bank. */
++		if (!g_l1_pa || rd(smmu, cb + 0x20) != (uint32_t)g_l1_pa || rd(smmu, cb + 0x24) != (uint32_t)(g_l1_pa >> 32)) {
++			printf("SAGIT GPU: context bank 0 is already enabled\n");
++			return false;
++		}
++		printf("SAGIT GPU: context bank 0 is this boot's previous attempt; reprogrammed\n");
+ 	}
+ 	for (uint32_t i = 0; i < groups; i++) {
+ 		uint32_t smr = rd(smmu, 0x800 + 4 * i), mask = (smr >> 16) & 0x7fff;
+@@ -2789,8 +2879,8 @@ a540_stop(vm_offset_t gpu, vm_offset_t smmu)
+ static void
+ a540_quiet(const char *what)
+ {
+-	printf("\nSAGIT GPU: %s. Now 2 s without any access\n", what);
+-	gpu_sleep(2);
++	printf("\nSAGIT GPU: %s. Now %u ms without any access\n", what, 2 * sagit_ladder_pause_ms);
++	gpu_pause(2);
+ 	printf("SAGIT GPU: the phone still runs\n");
+ }
+ 
+@@ -2802,7 +2892,7 @@ static bool
+ a540_reset(vm_offset_t gpu)
+ {
+ 	printf("\nSAGIT GPU: step 0a, inner blocks on\n");
+-	gpu_sleep(1);
++	gpu_pause(1);
+ 	gw(gpu, R_GPMU_RBCCU_POWER_CNTL, 0x778000);
+ 	bool on = poll(gpu, R_GPMU_RBCCU_PWR_CLK_STATUS * 4, 1u << 20, 1u << 20, 1);
+ 	gw(gpu, R_GPMU_SP_POWER_CNTL, 0x778000);
+@@ -2819,13 +2909,20 @@ a540_reset(vm_offset_t gpu)
+ 	if (!on || !idle || (halt & 0x303) != 0x303) {
+ 		return false;
+ 	}
+-	gpu_sleep(1);
+-	gw(gpu, 0x0043, 1);                             /* RBBM_SW_RESET_CMD */
+-	/* The read orders the reset write. The command bit can read as zero. */
+-	uint32_t assert_read = gr(gpu, 0x0043);
+-	delay(1000);
+-	gw(gpu, 0x0043, 0);
+-	delay(1000);
++	gpu_pause(1);
++	uint32_t assert_read = 0;
++	if (sagit_ladder_soft_reset) {
++		gw(gpu, 0x0043, 1);                     /* RBBM_SW_RESET_CMD */
++		/* The read orders the reset write. The command bit can read as zero. */
++		assert_read = gr(gpu, 0x0043);
++		delay(1000);
++		gw(gpu, 0x0043, 0);
++		delay(1000);
++	} else {
++		/* Linux's a5xx_hw_init has no soft reset after a cold GX power-up: the
++		 * collapsed domain already came up in reset. Only the checks remain. */
++		printf("\nSAGIT GPU: step 0d without the soft reset (fresh GX power-up)\n");
++	}
+ 	gw(gpu, R_CP_PFP_ME_CNTL, 0x303);
+ 	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0xf);
+ 	idle = poll(gpu, R_VBIF_XIN_HALT_CTRL1 * 4, 0xf, 0xf, 100);
+@@ -2834,8 +2931,9 @@ a540_reset(vm_offset_t gpu)
+ 	uint32_t status = gr(gpu, R_RBBM_STATUS);
+ 	bool ok = !sagit_gpu_dead && assert_read != 0xffffffffu && left == 0 &&
+ 	    halt != 0xffffffffu && (halt & 0x303u) == 0x303u && status != 0xffffffffu && idle;
+-	printf("\nSAGIT GPU: step 0d reset %s: assert %#x clear %#x CP %#x VBIF %s status %#x\n",
+-	    ok ? "PASSED" : "FAILED", assert_read, left, halt, idle ? "idle" : "NOT idle", status);
++	printf("\nSAGIT GPU: step 0d reset %s%s: assert %#x clear %#x CP %#x VBIF %s status %#x\n",
++	    ok ? "PASSED" : "FAILED", sagit_ladder_soft_reset ? "" : " (no soft reset)", assert_read, left, halt,
++	    idle ? "idle" : "NOT idle", status);
+ 	note(" reset0d %s %x/%x", ok ? "PASS" : "FAIL", assert_read, left);
+ 	return ok;
+ }
+@@ -2891,26 +2989,26 @@ a540_first(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32_
+ 	    gr(gpu, R_RBBM_STATUS), gr(gpu, R_CP_RB_RPTR), gr(gpu, R_CP_RB_WPTR), gr(gpu, R_CP_HW_FAULT));
+ 	a540_substep('b');
+ 	printf("\nSAGIT GPU: step 2b, now the bus interface may work\n");
+-	gpu_sleep(1);
++	gpu_pause(1);
+ 	gw(gpu, R_VBIF_XIN_HALT_CTRL0, 0);
+ 	a540_quiet("step 2b done");
+ 	a540_substep('c');
+ 	printf("\nSAGIT GPU: step 2c, now the engines start, without a command\n");
+-	gpu_sleep(1);
++	gpu_pause(1);
+ 	gw(gpu, R_CP_PFP_ME_CNTL, 0);
+ 	a540_quiet("step 2c done");
+ 	a540_substep('d');
+ 	printf("\nSAGIT GPU: step 2d, now reading the SMMU\n");
+-	gpu_sleep(1);
++	gpu_pause(1);
+ 	bool clean = smmu_clean(smmu, "step 2d");
+ 	a540_substep('e');
+ 	printf("\nSAGIT GPU: step 2e, memory access %s, now reading the GPU\n", clean ? "clean" : "REFUSED");
+-	gpu_sleep(1);
++	gpu_pause(1);
+ 	uint32_t st = gr(gpu, R_RBBM_STATUS), hf = gr(gpu, R_CP_HW_FAULT);
+ 	a540_substep('f');
+ 	printf("\nSAGIT GPU: step 2f, status %#x fault %#x, now the first packet\n", st, hf);
+ 	note(" 2f %x %x", st, hf);
+-	gpu_sleep(1);
++	gpu_pause(1);
+ 	if (!clean) {
+ 		return false;
+ 	}
+@@ -2926,7 +3024,7 @@ a540_first(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32_
+ 		if (fake && *(volatile uint32_t *)fake == 4u) {
+ 			printf("SAGIT GPU: VM step 2 stalled at 2f\n");
+ 			while (!__atomic_load_n(&sagit_gpu_dead, __ATOMIC_ACQUIRE)) {
+-				gpu_sleep(1);
++				gpu_pause(1);
+ 			}
+ 			return false;
+ 		}
+@@ -2938,7 +3036,7 @@ a540_first(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32_
+ 	a540_substep('g');
+ 	printf("\nSAGIT GPU: step 2g, read %u of %u, status %#x fault %#x, now a write to memory\n", at, rb_n, st, hf);
+ 	note(" 2g %u/%u %x %x", at, rb_n, st, hf);
+-	gpu_sleep(1);
++	gpu_pause(1);
+ 	if (!clean || at != rb_n) {
+ 		return false;
+ 	}
+@@ -3127,8 +3225,16 @@ a540_followup(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch,
+ static bool
+ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offset_t kva)
+ {
+-	if (gr(gpu, R_SECVID_TRUST_CNTL) != 0) {
+-		sagit_renderer_retire("first cmd passed; normal mode unavailable");
++	uint32_t trust = gr(gpu, R_SECVID_TRUST_CNTL);
++	__atomic_store_n(&sagit_gpu_trust, trust, __ATOMIC_RELEASE);
++	printf("SAGIT GPU: after the first command RBBM_SECVID_TRUST_CNTL = %#x (%s)\n", trust,
++	    trust == 0 ? "normal mode" : "secure mode: only the signed zap shader can leave it");
++	if (trust != 0) {
++		/* The A5xx powers up secure and renders only to secure buffers until the signed zap
++		 * shader runs (TrustZone, not authorized). No other startup variant changes this. */
++		snprintf(trust_reason, sizeof(trust_reason), "first cmd OK; secure mode, TRUST %#x", trust);
++		sagit_ladder_stop = true;
++		sagit_renderer_retire(trust_reason);
+ 		return false;
+ 	}
+ 	static const struct { uint32_t base, log_words; } deny[] = {
+@@ -3157,6 +3263,7 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 	g_fence_va = kva + 64;
+ 	g_fence_pa = scratch + 64;
+ 	__atomic_store_n(&sagit_renderer_reason, "awaiting compositor", __ATOMIC_RELEASE);
++	__atomic_store_n(&render_published, true, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&render_live, true, __ATOMIC_RELEASE);
+ 	uint64_t claim_by;
+ 	clock_interval_to_deadline(180, NSEC_PER_SEC, &claim_by);
+@@ -3201,11 +3308,13 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+ 	rb_pa = gpu_page(&ring_va);
+ 	if (!gpu || !smmu || !rb_pa || !scratch) {
+ 		printf("SAGIT GPU: no memory for the test\n");
++		if (sagit_renderer) { sagit_ladder_stop = true; sagit_renderer_retire("no memory for the GPU queue"); }
+ 		return false;
+ 	}
+ 	if (!blob("GPU-PM4", &pm4, &pm4_len) || !blob("GPU-PFP", &pfp, &pfp_len) ||
+ 	    (!first_only && (!blob("GPU-ZAP-MDT", &x, &n) || !blob("GPU-ZAP-SEG", &x, &n)))) {
+ 		printf("SAGIT GPU: the firmware is missing in this image or damaged\n");
++		if (sagit_renderer) { sagit_ladder_stop = true; sagit_renderer_retire("CP firmware missing or damaged"); }
+ 		return false;
+ 	}
+ 	/* the GPU sees two gigabytes from 0x100000000, see smmu_a540() */
+@@ -3216,6 +3325,7 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+ 		    (used[i] & (A540_DMA_PAGE - 1)) ||
+ 		    sizes[i] > (6ull << 30) - used[i]) {
+ 			printf("SAGIT GPU: a buffer is outside the GPU's memory: %#llx\n", used[i]);
++			if (sagit_renderer) { sagit_renderer_retire("GPU buffer outside its window"); }
+ 			return false;
+ 		}
+ 	}
+@@ -3228,6 +3338,7 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+ 		    !a540_fw_match(pfp, pfp_len, 16816,
+ 		    "2c8e6fda281d52cdb0f624dad9f91b08985cb6420bbb3dbe5c11036eed8eee97")) {
+ 			printf("SAGIT GPU: firmware differs from the known PM4/PFP pair\n");
++			if (sagit_renderer) { sagit_ladder_stop = true; sagit_renderer_retire("CP firmware hash mismatch"); }
+ 			return false;
+ 		}
+ 	} else {
+@@ -3244,7 +3355,7 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+ 		return false;
+ 	}
+ 	printf("\nSAGIT GPU: step 1 of 5, now the GPU's memory access (SMMU)\n");
+-	gpu_sleep(2);
++	gpu_pause(2);
+ 	if (sagit_renderer) { sagit_dma_closed = false; }
+ 	if (!smmu_a540(smmu, first_only ? used : NULL, sizes)) {
+ 		bool detached = a540_smmu_off(smmu);
+@@ -3265,7 +3376,7 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+ 		goto out;
+ 	}
+ 	printf("\nSAGIT GPU: step 2 of 5, now the firmware (%u and %u bytes) and the first command\n", pm4_len, pfp_len);
+-	gpu_sleep(3);
++	gpu_pause(3);
+ 	volatile uint32_t *sv = (volatile uint32_t *)scratch_va;
+ 	bool read;
+ 	if (sagit_gpu_careful) {
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 5a9a14b..f91a62f 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -9,6 +9,7 @@
+ #include <sys/cdefs.h>
+ #include <stdint.h>
+ #include <stdbool.h>
++#include <stddef.h>
+ 
+ __BEGIN_DECLS
+ 
+@@ -62,6 +63,31 @@ bool sagit_renderer_unmap(uint64_t va);
+ extern unsigned sagit_renderer_faults;
+ extern uint32_t sagit_completed_seq;
+ 
++/*
++ * SAGIT A540 startup ladder (sagit_gpu=5): one boot tries up to three
++ * startup variants, each ending in verified shutdown before the next, and
++ * finally leaves the compositor on the CPU. sagit_gpu.c runs it.
++ */
++struct sagit_gfx_state {
++	uint8_t type, subtype, mode, enable, status;
++	uint16_t mv;
++	bool read;
++};
++bool sagit_gfx_ready(void);                             /* sweet_keys.c */
++bool sagit_gfx_snapshot(struct sagit_gfx_state *s);     /* reads only */
++bool sagit_gfx_adopt(void);                             /* no write: exactly 772 mV, on, VREG_OK */
++bool sagit_gfx_release_inherited(void);                 /* enable bit off, read back */
++extern bool sagit_ladder_soft_reset;    /* RBBM_SW_RESET at step 0d */
++extern unsigned sagit_ladder_pause_ms;  /* pause between diagnostic sub-steps */
++extern bool sagit_ladder_stop;          /* a failure no other variant can change */
++extern volatile bool sagit_ladder_running;
++extern uint32_t sagit_gpu_trust;        /* last RBBM_SECVID_TRUST_CNTL, ~0u before a read */
++extern const char *sagit_open_reason;
++void sagit_renderer_rearm(void);
++bool sagit_renderer_published(void);
++const char *sagit_renderer_wait_claim(unsigned max_seconds);
++void sagit_ladder_lines(char *big, size_t big_size, char *ladder, size_t ladder_size);
++
+ 
+ /*
+  * Map npages pages (PAGE_SIZE each) at a new GPU VA; 0 on failure. A
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 4255ad7..1516c50 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -28,6 +28,7 @@
+ #include <kern/locks.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include "sweet_gpu.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+@@ -398,6 +399,74 @@ sagit_gfx_supply(bool on)
+ 	return ok;
+ }
+ 
++/*
++ * SAGIT: the GPU supply as the renderer's startup ladder finds it (sagit_gpu.c). A supply that is already on at boot
++ * was left on by an earlier boot: a reset that keeps the PMIC's state also keeps this enable. Only two things can
++ * happen to it here, and neither writes a new value: it is adopted when it already has exactly the approved setting
++ * (FTS426, 772 mV, enabled, VREG_OK), or its enable bit is cleared through the same write as gfx_power_off() and
++ * read back off, after which sagit_gfx_supply(true) sets 772 mV while it is off, as always. CX and MX are never written.
++ */
++bool
++sagit_gfx_ready(void)
++{
++	return sagit_keys && keys_core != 0 && keys_cnfg != 0;
++}
++
++static bool
++gfx_gate(void)
++{
++	uint32_t arg = 0, rw = 0;
++	return sagit_gfx_ready() && PE_parse_boot_argn("sagit_gpu", &arg, sizeof(arg)) && arg &&
++	       !(PE_parse_boot_argn("ufsrw", &rw, sizeof(rw)) && rw);
++}
++
++bool
++sagit_gfx_snapshot(struct sagit_gfx_state *s)
++{
++	uint8_t type[2] = {0}, v[2] = {0};
++	bzero(s, sizeof(*s));
++	s->read = sagit_gfx_ready() && sweet_pmic_read_n(GFX_PPID, 0x04, type, 2) && sweet_pmic_read_n(GFX_PPID, 0x40, v, 2) &&
++	    sweet_pmic_read_n(GFX_PPID, 0x45, &s->mode, 1) && sweet_pmic_read_n(GFX_PPID, 0x46, &s->enable, 1) &&
++	    sweet_pmic_read_n(GFX_PPID, 0x08, &s->status, 1);
++	s->type = type[0];
++	s->subtype = type[1];
++	s->mv = (uint16_t)((uint32_t)v[1] << 8 | v[0]);
++	return s->read;
++}
++
++bool
++sagit_gfx_adopt(void)
++{
++	struct sagit_gfx_state s;
++	if (!gfx_gate() || !sagit_gfx_snapshot(&s) || s.type != 0x1cu || s.subtype != 0x0au ||
++	    !(s.enable & 0x80u) || !(s.status & 0x80u) || s.mv != GFX_MV ||
++	    __atomic_load_n(&gfx_enable_state, __ATOMIC_ACQUIRE) == GFX_ENABLE_OWNED) {
++		return false;
++	}
++	gfx_disable_value = s.enable & 0x7fu;
++	__atomic_store_n(&gfx_enable_state, GFX_ENABLE_OWNED, __ATOMIC_RELEASE);
++	printf("SAGIT GPU: supply adopted as found: 772 mV, enable %#x, status %#x, mode %#x\n", s.enable, s.status, s.mode);
++	return true;
++}
++
++bool
++sagit_gfx_release_inherited(void)
++{
++	struct sagit_gfx_state s;
++	if (!gfx_gate() || !sagit_gfx_snapshot(&s) || s.type != 0x1cu || s.subtype != 0x0au) {
++		return false;
++	}
++	if (!(s.enable & 0x80u)) {
++		return true;
++	}
++	gfx_disable_value = s.enable & 0x7fu;
++	__atomic_store_n(&gfx_enable_state, GFX_ENABLE_OWNED, __ATOMIC_RELEASE);
++	bool off = gfx_power_off();
++	printf("SAGIT GPU: inherited supply (%u mV, enable %#x, status %#x) switched off: %s\n",
++	    s.mv, s.enable, s.status, off ? "verified" : "UNCONFIRMED");
++	return off;
++}
++
+ /*
+  * SAGIT: the other PMIC writes of this port, backlight (PMI8998 WLED sinks, SID 3, 0xd900). Two functions, and nothing else can be expressed here:
+  *   - the level of one string, two registers, refused outside of 16..4095
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 6cd5ce2..17db599 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -635,6 +635,8 @@ static bool sagit_hwdiag;
+ uint32_t sagit_center_snapshot(void);
+ uint32_t sagit_center_wiring_snapshot(void);
+ void sagit_gpu_diag_lines(char *registry, char *probe, size_t size);
++void sagit_gpu_renderer_lines(char *big, char *ladder, char *open, size_t size);
++extern bool sagit_renderer;
+ 
+ static const char *
+ sagit_center_pin_mode(uint32_t wire)
+@@ -671,15 +673,25 @@ static void
+ sagit_input_overlay(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+-	const char *rows[INPUT_ROWS + 4];
++	const char *rows[INPUT_ROWS + 7];
+ 	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1];
++	char big[OV_COLS + 1], ladder[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
+ 	if (sagit_hwdiag) {
+ 		uint32_t state = sagit_center_snapshot(), wires = sagit_center_wiring_snapshot();
+ 		sagit_gpu_diag_lines(registry, probe, sizeof(registry));
++		if (sagit_renderer) {
++			/* Banner first: GPU or CPU, the rate, and the ladder's variant and state. */
++			sagit_gpu_renderer_lines(big, ladder, open, sizeof(ladder));
++			rows[0] = big;
++		}
+ 		rows[offset++] = registry;
+ 		rows[offset++] = probe;
++		if (sagit_renderer) {
++			rows[offset++] = ladder;
++			rows[offset++] = open;
++		}
+ 		snprintf(center, sizeof(center), "FPC IRQ121 %s edges %u | EN %s | RESET %s",
+ 		    !(state >> 31) ? "?" : (state & 1u) ? "1" : "0",
+ 		    (state & 0x7fffffffu) >> 1, sagit_center_pin_mode(wires),
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4e8a9c6..47fc40b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -488,6 +488,26 @@ sagit_gpu_diag_lines(char *registry, char *probe, size_t size)
+ 	snprintf(probe, size, "GPU probe | %s | %s", r.status, shutdown);
+ }
+ 
++/* The renderer's banner, ladder and open rows (bsd/dev/sweet_perf.c). */
++extern "C" void
++sagit_gpu_renderer_lines(char *big, char *ladder, char *open, size_t size)
++{
++	char state[24];
++	sagit_ladder_lines(state, sizeof(state), ladder, size);
++	uint64_t ms = __atomic_load_n(&renderer_ms, __ATOMIC_RELAXED);
++	bool gpu = __atomic_load_n(&last_frame_gpu, __ATOMIC_RELAXED) && sagit_renderer_live();
++	uint64_t fps10 = ms ? 10000 / ms : 0;
++	snprintf(big, MIN(size, (size_t)35), "\x01%s %llu.%llu fps %s", gpu ? "GPU" : "CPU", fps10 / 10, fps10 % 10, state);
++	const char *trust = "";
++	char t[24];
++	uint32_t tv = __atomic_load_n(&sagit_gpu_trust, __ATOMIC_ACQUIRE);
++	if (tv != ~0u) {
++		snprintf(t, sizeof(t), " | TRUST %#x", tv);
++		trust = t;
++	}
++	snprintf(open, size, "open: %s%s", __atomic_load_n(&sagit_open_reason, __ATOMIC_ACQUIRE), trust);
++}
++
+ extern "C" void
+ sagit_gpu_diag_result(const char *status, uint32_t vbif, uint32_t khz, bool answers, bool attempted, bool off)
+ {
+@@ -1029,20 +1049,37 @@ sagit_dim_set(uint32_t dim)
+ void
+ AppleCLCD::overlay(const char *const *lines, uint32_t count)
+ {
++	/* A row that starts with \x01 is a banner: 32x64 characters, green when it
++	 * starts with "GPU", red otherwise. Other rows keep 16x32 on dark blue. */
++	uint32_t height = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		height += lines[i][0] == '\x01' ? 64 : 32;
++	}
+ 	IOLockLock(fPresentLock);
+-	if (fScaled && fPanelBpp == 4 && !fGpu && !fBlanked && fConsolePaused && count * 32 < fPanelH) {
+-		sagit_overlay_rows = count * 32;
+-		for (uint32_t y = 0; y < count * 32; y++) {
+-			uint32_t *o = (uint32_t *)fOut;
+-			const char *c = lines[y / 32];
+-			for (uint32_t x = 0; x < fPanelW; x++) {
+-				if (x != 0 && x % 16 == 0 && *c != 0) {
+-					c++;
++	if (fScaled && fPanelBpp == 4 && !fGpu && !fBlanked && fConsolePaused && height < fPanelH) {
++		sagit_overlay_rows = height;
++		uint32_t y = 0;
++		for (uint32_t i = 0; i < count; i++) {
++			const char *text = lines[i];
++			uint32_t scale = 1, bg = 0xff000060u;
++			if (text[0] == '\x01') {
++				scale = 2;
++				text++;
++				bg = strncmp(text, "GPU", 3) == 0 ? 0xff006000u : 0xff700000u;
++			}
++			const uint32_t cw = 16 * scale, ch = 32 * scale;
++			for (uint32_t r = 0; r < ch; r++, y++) {
++				uint32_t *o = (uint32_t *)fOut;
++				const char *c = text;
++				for (uint32_t x = 0; x < fPanelW; x++) {
++					if (x != 0 && x % cw == 0 && *c != 0) {
++						c++;
++					}
++					bool on = iso_font[(uint8_t)*c * 16 + r / (2 * scale)] >> (x % cw / (2 * scale)) & 1;
++					o[x] = *c != 0 && on ? 0xffffffffu : bg;
+ 				}
+-				bool on = iso_font[(uint8_t)*c * 16 + y % 32 / 2] >> (x % 16 / 2) & 1;
+-				o[x] = *c != 0 && on ? 0xffffffffu : 0xff000060u;
++				memcpy((void *)(fPanel + (uint64_t)y * fPanelStride), fOut, (size_t)fPanelW * 4);
+ 			}
+-			memcpy((void *)(fPanel + (uint64_t)y * fPanelStride), fOut, (size_t)fPanelW * 4);
+ 		}
+ 		sweet_fbcon_kick(true);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index af69538..3d3355d 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -177,11 +177,32 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ 	}
+ 	fTask = owningTask;
+ 	if (sagit_renderer) {
++		/*
++		 * Any false return here reaches the caller as kIOReturnBadArgument
++		 * (0xe00002c2, IOService::newUserClient). Name the reason: k21g's
++		 * backboardd open failed this way while no service was live.
++		 */
+ 		const char *identity = csproc_get_identity(current_proc());
+-		if (current_task() != owningTask || !csproc_get_platform_binary(current_proc()) ||
+-		    !identity || strcmp(identity, "com.apple.backboardd") != 0 || !sagit_renderer_claim()) {
++		const char *why = NULL;
++		char who[32];
++		proc_selfname(who, sizeof(who));
++		if (current_task() != owningTask) {
++			why = "open for another task";
++		} else if (!csproc_get_platform_binary(current_proc())) {
++			why = "caller is not a platform binary";
++		} else if (!identity || strcmp(identity, "com.apple.backboardd") != 0) {
++			why = "caller is not com.apple.backboardd";
++		} else {
++			/* The ladder may still be starting the GPU: wait for its verdict. */
++			why = sagit_renderer_wait_claim(75);
++		}
++		if (why != NULL) {
++			__atomic_store_n(&sagit_open_reason, why, __ATOMIC_RELEASE);
++			IOLog("SAGIT GPU: open by %s (%s) refused: %s\n", who, identity ? identity : "no identity", why);
+ 			return false;
+ 		}
++		__atomic_store_n(&sagit_open_reason, "backboardd holds the GPU", __ATOMIC_RELEASE);
++		IOLog("SAGIT GPU: open by %s granted\n", who);
+ 		fRenderer = true;
+ 	}
+ 	bzero(fMaps, sizeof(fMaps));
+-- 
+2.53.0
+
