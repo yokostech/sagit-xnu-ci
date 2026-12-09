@@ -1,0 +1,447 @@
+From ae6e5b1a47b401f308913fa495c2d788d1757ba9 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 17:05:14 +0100
+Subject: [PATCH] Name every A540 renderer stop and show the renderer's log on
+ the overlay
+
+"Mesa renderer failed" said nothing about the failure. SweetGPU selector
+18 now takes the renderer library's reason as a short string, shown as
+"Mesa: <reason>" (printable characters, the first call wins; without a
+string: "no reason given"). Kernel stops carry their numbers: SMMU faults
+with sGFSR, FSR and FAR (saved by smmu_clean before it clears them), CP
+faults with CP_HW_FAULT and the interrupt status, a fence timeout with
+the submit, fence and ring positions, an undrained ring. Each is formatted
+once, before the renderer retires, into its own buffer.
+
+backboardd's sweet_drm_log lines already reach the console through the
+/dev/null tee; sweetgl's lines (not per-call traces or shader sources)
+now also fill four GL rows under the overlay's open row, and freeze two
+lines after a stop so the photo keeps the cause. An IOSurface import
+refusal names its reason there: no surface, size, prepare, no GPU
+address, or a page not mapped in the caller (the mapping is entered
+lazily, without kIOMapPrefault), mapping another page, or unmanaged.
+
+The presenter drops the CPU cache lines over a surface a completed GPU
+submission wrote before it copies it to the panel: the GPU writes
+memory, and an earlier copy can leave lines of an older frame in the
+cached kernel alias.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/mem.c                         |   4 +
+ bsd/dev/sagit_gpu.c                   |   8 +-
+ bsd/dev/sweet_gpu.c                   | 134 ++++++++++++++++++++++++--
+ bsd/dev/sweet_gpu.h                   |   9 ++
+ bsd/dev/sweet_perf.c                  |  13 ++-
+ iokit/Kernel/arm/SweetFramebuffer.cpp |   8 ++
+ iokit/Kernel/arm/SweetGPU.cpp         |  47 ++++++++-
+ 7 files changed, 208 insertions(+), 15 deletions(-)
+
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 291a546..e566162 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -164,6 +164,7 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+  */
+ static char sweet_null_names[128];
+ static int sweet_null_parsed;
++void sagit_gles_note(const char *text, size_t len);    /* sweet_gpu.c: the overlay's GL rows */
+ 
+ static bool
+ sweet_null_tee(char *name, size_t len)
+@@ -266,6 +267,9 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ 					}
+ 					printf("|%s| %.*s%s", name, (int)c, buf,
+ 					    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
++					if (strcmp(name, "backboardd") == 0) {
++						sagit_gles_note(buf, (size_t)c);   /* sweetgl's lines only */
++					}
+ 					continue;
+ 				}
+ 			}
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 86a8049..956104d 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -785,7 +785,13 @@ ladder_tag(const char *why, char *buf, size_t size)
+ 		{ "counter", "counter" }, { "GPU memory clock", "mem branch" }, { "step 0d", "0d reset" },
+ 		{ "first cmd blocked", "SMMU setup" }, { "step 2", "first cmd" }, { "VBIF drain", "VBIF drain" },
+ 		{ "CP register", "CP protect" }, { "protected queue", "queue" }, { "awaiting", "LIVE" },
+-		{ "compositor did not", "no submit" }, { "compositor disc", "disconnect" }, { "submit", "GPU fault" },
++		{ "compositor did not", "no submit" }, { "compositor disc", "disconnect" },
++		{ "SMMU fault", "SMMU fault" }, { "GPU fault", "GPU fault" }, { "fence timeout", "fence wait" },
++		{ "ring not drained", "ring stuck" }, { "submit", "submit" }, { "Mesa: check", "Mesa check" },
++		{ "Mesa: import", "Mesa imprt" }, { "Mesa: submit", "Mesa submt" }, { "Mesa: screen", "Mesa scrn" },
++		{ "Mesa: context", "Mesa ctx" }, { "Mesa: surface", "Mesa surf" }, { "Mesa: draw", "Mesa draw" },
++		{ "Mesa: attach", "Mesa attch" }, { "Mesa: GLI slot", "Mesa slot" }, { "Mesa: hook", "Mesa hook" },
++		{ "Mesa: GPU info", "Mesa lost" }, { "Mesa: cpu prep", "Mesa cache" }, { "Mesa", "Mesa fail" },
+ 		{ "GPU or SMMU", "GPU fault" }, { "mapping TLB", "TLB wait" }, { "unmap TLB", "TLB wait" },
+ 		{ "thermal", "thermal" }, { "watchdog", "WATCHDOG" }, { "CP firmware", "firmware" },
+ 		{ "renderer check", "rend check" }, { "hottest", "too hot" }, { "CP preflight", "preflight" },
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index b722551..23fae28 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -254,6 +254,10 @@ bool sagit_zap_resume;                  /* the V0 retry after a heat stop: Linux
+ volatile bool sagit_gpu_heat_stop;      /* the renderer's last stop was the 55 C gate or a dead sensor */
+ static bool zap_loaded;                 /* auth and reset accepted on this boot */
+ static char heat_reason[64];
++static char submit_reason[64], service_reason[64], mesa_reason[64];   /* named stops, written once */
++static bool mesa_reason_set;
++static uint32_t smmu_last_gf, smmu_last_fsr;    /* the last fault smmu_clean() saw, before it cleared it */
++static uint64_t smmu_last_far;
+ static uint32_t render_gpu_frames;      /* presented surfaces written by a completed GPU submission */
+ 
+ /* The overlay's ZAP row: double-buffered, written by the worker, copied once a second. */
+@@ -305,6 +309,99 @@ sagit_renderer_retire(const char *reason)
+ 	}
+ }
+ 
++/* A stop with its numbers, in its own buffer: written only while nothing retired the renderer. */
++static void __printflike(2, 3)
++retire_with(char *buf, const char *fmt, ...)
++{
++	if (__atomic_load_n(&render_error, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(buf, 64, fmt, ap);
++	va_end(ap);
++	printf("SAGIT GPU: renderer stops: %s\n", buf);
++	sagit_renderer_retire(buf);
++}
++
++/* SweetGPU selector 18: the dylib's own reason, printable characters only. */
++void
++sagit_renderer_mesa_failed(const void *text, size_t len)
++{
++	if (__atomic_exchange_n(&mesa_reason_set, true, __ATOMIC_ACQ_REL)) {
++		return;         /* the first call names it and retires */
++	}
++	char why[58] = "no reason given (old dylib)";
++	if (text != NULL && len > 0) {
++		size_t n = 0;
++		for (const char *c = text; n < len && n < sizeof(why) - 1 && c[n] != 0; n++) {
++			why[n] = c[n] >= 0x20 && c[n] < 0x7f ? c[n] : '?';
++		}
++		why[n] = 0;
++	}
++	snprintf(mesa_reason, sizeof(mesa_reason), "Mesa: %s", why);
++	printf("SAGIT GLES: renderer failed: %s\n", why);
++	sagit_renderer_retire(mesa_reason);
++}
++
++/* The overlay's GL rows: the renderer's last log lines, frozen two lines after a stop. */
++#define GLES_ROWS 4
++static LCK_GRP_DECLARE(sagit_gles_grp, "sagit gles");
++static LCK_MTX_DECLARE(sagit_gles_lock, &sagit_gles_grp);
++static char gles_ring[GLES_ROWS][68];
++static uint32_t gles_seq, gles_after_stop;
++
++static bool
++gles_starts(const char *text, size_t len, const char *prefix)
++{
++	size_t n = strlen(prefix);
++	return len >= n && strncmp(text, prefix, n) == 0;
++}
++
++void
++sagit_gles_note(const char *text, size_t len)
++{
++	if (!sagit_renderer || text == NULL) {
++		return;
++	}
++	if (gles_starts(text, len, "sweetgl: ")) {
++		text += 9;
++		len -= 9;
++	} else if (gles_starts(text, len, "sagit GLES: ")) {
++		text += 12;
++		len -= 12;
++	} else {
++		return;         /* other output of backboardd stays in the log only */
++	}
++	/* Per-call traces and source dumps stay in the log: they would push the reason out. */
++	if (gles_starts(text, len, "trace ") || gles_starts(text, len, "first call of slot") ||
++	    gles_starts(text, len, "  ") || gles_starts(text, len, "shader ") || gles_starts(text, len, "program ")) {
++		return;
++	}
++	while (len > 0 && (text[len - 1] == '\n' || text[len - 1] == '\r')) {
++		len--;
++	}
++	lck_mtx_lock(&sagit_gles_lock);
++	if (!(__atomic_load_n(&render_error, __ATOMIC_ACQUIRE) && __atomic_load_n(&render_published, __ATOMIC_ACQUIRE) &&
++	    gles_after_stop++ >= 2)) {
++		uint32_t seq = gles_seq++;
++		snprintf(gles_ring[seq % GLES_ROWS], sizeof(gles_ring[0]), "GL%u %.*s", seq + 1, (int)MIN(len, 64u), text);
++	}
++	lck_mtx_unlock(&sagit_gles_lock);
++}
++
++unsigned
++sagit_gles_rows(char rows[][68], unsigned max)
++{
++	lck_mtx_lock(&sagit_gles_lock);
++	unsigned n = MIN(MIN(gles_seq, (uint32_t)GLES_ROWS), max);
++	for (unsigned i = 0; i < n; i++) {
++		memcpy(rows[i], gles_ring[(gles_seq - n + i) % GLES_ROWS], sizeof(gles_ring[0]));
++	}
++	lck_mtx_unlock(&sagit_gles_lock);
++	return n;
++}
++
+ bool
+ sagit_renderer_claim(void)
+ {
+@@ -1045,6 +1142,9 @@ smmu_clean(vm_offset_t smmu, const char *when)
+ 	if ((fsr & 0xc00001feu) == 0 && gf == 0) {
+ 		return true;
+ 	}
++	smmu_last_gf = gf;
++	smmu_last_fsr = fsr;
++	smmu_last_far = ((uint64_t)rd(smmu, 0x8064) << 32) | rd(smmu, 0x8060);
+ 	printf("SAGIT GPU: %s: the GPU asked for memory it may not use: %#x %#x address %#x%08x\n", when, gf, fsr, rd(smmu, 0x8064), rd(smmu, 0x8060));
+ 	note(" FAULT %x %x %x.%08x", gf, fsr, rd(smmu, 0x8064), rd(smmu, 0x8060));
+ 	wr(smmu, 0x8058, 0xffffffffu);
+@@ -2366,7 +2466,8 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 		if (!sagit_renderer_live()) {
+ 			ret = ENXIO;
+ 		} else if (!smmu_clean(g_smmu, "submit")) {
+-			sagit_renderer_retire("submit SMMU fault");
++			retire_with(submit_reason, "SMMU fault before submit %u: FSR %#x FAR %#llx",
++			    g_submit_seq + 1, smmu_last_fsr, smmu_last_far);
+ 			ret = EIO;
+ 		}
+ 	} else {
+@@ -2403,11 +2504,23 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 			    fence_now() != seq) {
+ 				delay(50);
+ 			}
+-			if (!sagit_renderer_live() || sagit_gpu_dead || fence_now() != seq ||
+-			    !smmu_clean(g_smmu, "completion") || gr(g_gpu, R_CP_HW_FAULT) ||
+-			    (gr(g_gpu, R_CP_INTERRUPT_STATUS) & 0x3fu) ||
+-			    gr(g_gpu, R_CP_RB_RPTR) != rb_n) {
+-				sagit_renderer_retire("submit fence or GPU fault");
++			uint32_t fence = sagit_renderer_live() && !sagit_gpu_dead ? fence_now() : 0, hw = 0, irq = 0, rptr = 0;
++			if (!sagit_renderer_live() || sagit_gpu_dead) {
++				retire_with(submit_reason, "submit %u: GPU stopped meanwhile", seq);
++				ret = EIO;
++			} else if (!smmu_clean(g_smmu, "completion")) {
++				retire_with(submit_reason, "SMMU fault in submit %u: FSR %#x FAR %#llx", seq,
++				    smmu_last_fsr, smmu_last_far);
++				ret = EIO;
++			} else if (((hw = gr(g_gpu, R_CP_HW_FAULT)) | ((irq = gr(g_gpu, R_CP_INTERRUPT_STATUS)) & 0x3fu)) != 0) {
++				retire_with(submit_reason, "GPU fault in submit %u: CP_HW_FAULT %#x INT %#x", seq, hw, irq);
++				ret = EIO;
++			} else if (fence != seq) {
++				rptr = gr(g_gpu, R_CP_RB_RPTR);
++				retire_with(submit_reason, "fence timeout 4 s: submit %u, fence %u, RPTR %#x/%#x", seq, fence, rptr, rb_n);
++				ret = EIO;
++			} else if ((rptr = gr(g_gpu, R_CP_RB_RPTR)) != rb_n) {
++				retire_with(submit_reason, "ring not drained after submit %u: RPTR %#x/%#x", seq, rptr, rb_n);
+ 				ret = EIO;
+ 			} else {
+ 				__atomic_store_n(&sagit_completed_seq, seq, __ATOMIC_RELEASE);
+@@ -3353,9 +3466,12 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 				printf("SAGIT GPU: renderer stops: %s\n", heat_reason);
+ 				__atomic_store_n(&sagit_gpu_heat_stop, true, __ATOMIC_RELEASE);
+ 				sagit_renderer_retire(heat_reason);
+-			} else if (!smmu_clean(smmu, "renderer") || gr(gpu, R_CP_HW_FAULT) ||
+-			    (gr(gpu, R_CP_INTERRUPT_STATUS) & 0x3fu)) {
+-				sagit_renderer_retire("GPU or SMMU fault");
++			} else if (!smmu_clean(smmu, "renderer")) {
++				retire_with(service_reason, "SMMU fault: sGFSR %#x FSR %#x FAR %#llx", smmu_last_gf,
++				    smmu_last_fsr, smmu_last_far);
++			} else if (gr(gpu, R_CP_HW_FAULT) || (gr(gpu, R_CP_INTERRUPT_STATUS) & 0x3fu)) {
++				retire_with(service_reason, "GPU fault: CP_HW_FAULT %#x INT %#x", gr(gpu, R_CP_HW_FAULT),
++				    gr(gpu, R_CP_INTERRUPT_STATUS));
+ 			} else if (!__atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) && mach_absolute_time() > claim_by) {
+ 				sagit_renderer_retire("compositor did not submit");
+ 			} else if (frame_seen && !clock_tried) {
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 64387cf..27120af 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -117,6 +117,15 @@ bool sagit_zap_loaded(void);
+ extern bool sagit_zap_resume;                  /* the V0 retry: resume, no load */
+ extern volatile bool sagit_gpu_heat_stop;      /* the renderer stopped on heat */
+ bool sagit_renderer_rearm_unclaimed(void);
++/*
++ * Why the renderer stopped (owner, 2026-12-09): the dylib names its failure
++ * (SweetGPU selector 18, "Mesa: ..."), faults carry their registers, and the
++ * renderer's own log lines (backboardd's sweet_drm_log, teed from /dev/null
++ * by mem.c) fill the overlay's GL rows. Two lines after a stop, the rows freeze.
++ */
++void sagit_renderer_mesa_failed(const void *text, size_t len);
++void sagit_gles_note(const char *text, size_t len);
++unsigned sagit_gles_rows(char rows[][68], unsigned max);
+ 
+ 
+ /*
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index daed333..a98521d 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -636,6 +636,7 @@ uint32_t sagit_center_snapshot(void);
+ uint32_t sagit_center_wiring_snapshot(void);
+ void sagit_gpu_diag_lines(char *registry, char *probe, size_t size);
+ void sagit_gpu_renderer_lines(char *big, char *ladder, char *zap, char *open, size_t size);
++unsigned sagit_gles_rows(char rows[][68], unsigned max);       /* sweet_gpu.c */
+ extern bool sagit_renderer;
+ 
+ static const char *
+@@ -673,7 +674,8 @@ static void
+ sagit_input_overlay(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+-	const char *rows[INPUT_ROWS + 8];
++	char gles[4][68];
++	const char *rows[INPUT_ROWS + 12];
+ 	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1];
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+@@ -692,6 +694,15 @@ sagit_input_overlay(void)
+ 			rows[offset++] = ladder;
+ 			rows[offset++] = zap;
+ 			rows[offset++] = open;
++			/* The renderer's last log lines (owner, 2026-12-09): the photo shows why it stopped. */
++			unsigned n = sagit_gles_rows(gles, 4);
++			if (n == 0) {
++				strlcpy(gles[0], "GL no renderer log yet", sizeof(gles[0]));
++				n = 1;
++			}
++			for (unsigned i = 0; i < n; i++) {
++				rows[offset++] = gles[i];
++			}
+ 		}
+ 		snprintf(center, sizeof(center), "FPC IRQ121 %s edges %u | EN %s | RESET %s",
+ 		    !(state >> 31) ? "?" : (state & 1u) ? "1" : "0",
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 33a48e1..5399290 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -100,6 +100,7 @@ extern "C" void sweet_fbcon_blank(bool blank);
+ extern "C" bool sweet_fbcon_dcs(uint8_t cmd, uint8_t param);
+ #include "../../../bsd/dev/sweet_gpu.h"
+ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);   /* osfmk/arm64: by VA when !phys */
+ /* Read by bsd/dev/sweet_perf.c. */
+ extern "C" uint64_t sweet_fb_stat_swaps, sweet_fb_stat_presents, sweet_fb_stat_present_abs;
+ uint64_t sweet_fb_stat_swaps, sweet_fb_stat_presents, sweet_fb_stat_present_abs;
+@@ -1304,6 +1305,13 @@ AppleCLCD::present(const uint8_t *rec)
+ 			copied = true;
+ 			if (sagit_renderer && __atomic_exchange_n(&s->rendererFence, 0, __ATOMIC_ACQ_REL)) {
+ 				rendered = true;
++				/*
++				 * The GPU wrote memory, not this cached alias: drop the lines an
++				 * earlier copy left, or the panel shows parts of an older frame
++				 * (gpufix 2026-12-09). The submit already waited for its fence.
++				 */
++				flush_dcache64((addr64_t)(src + s->offset + (uint64_t)sy * s->bytesPerRow),
++				    (unsigned)((uint64_t)h * s->bytesPerRow), FALSE);
+ 			}
+ 			blitScaled(src + s->offset, s->bytesPerRow, sx, sy, dx, dy, w, h);
+ 		} else if (src != 0 && bpe == 4) {
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 3d3355d..eb6023f 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -29,6 +29,8 @@
+  *   15 info             out: chip id, GMEM size, GMEM base, max Hz, 0
+  *   16 bo cpu prep      in: handle (after its last submit completed: drops
+  *                       the CPU's cached lines, so the CPU sees GPU writes)
++ *   18 renderer failed  struct in (optional): the dylib's reason, at most
++ *                       57 characters, shown as "Mesa: <reason>"
+  * The CPU cache is cleaned and invalidated over every bo a submit lists.
+  * The GPU executes these streams as they are, with access to every GPU VA
+  * mapping (one address space): a client can read and write other clients'
+@@ -447,12 +449,31 @@ SweetGPUUserClient::boNew(uint64_t size, uint64_t *out)
+ 	return kIOReturnSuccess;
+ }
+ 
++/* An import refusal, named on the console and in the overlay's GL rows (the first 8). */
++static void __printflike(1, 2)
++import_refused(const char *fmt, ...)
++{
++	static uint32_t refusals;
++	if (!sagit_renderer || __atomic_fetch_add(&refusals, 1u, __ATOMIC_RELAXED) >= 8) {
++		return;
++	}
++	char line[96];
++	int n = snprintf(line, sizeof(line), "sagit GLES: ");
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(line + n, sizeof(line) - n, fmt, ap);
++	va_end(ap);
++	printf("%s\n", line);
++	sagit_gles_note(line, strlen(line));
++}
++
+ /* out: handle, GPU VA, size. */
+ IOReturn
+ SweetGPUUserClient::boImport(uint32_t id, uint64_t userVA, uint64_t *out)
+ {
+ 	SweetSurface *s = sweet_surface_copy(id);
+ 	if (s == NULL || s->memory == NULL) {
++		import_refused("import %u: no such surface", id);
+ 		OSSafeReleaseNULL(s);
+ 		return kIOReturnNotFound;
+ 	}
+@@ -461,6 +482,7 @@ SweetGPUUserClient::boImport(uint32_t id, uint64_t userVA, uint64_t *out)
+ 	uint32_t handle;
+ 	struct sweet_gpu_bo *b = (size && !(size & PAGE_MASK) && size <= SWEET_GPU_MAX_BO_BYTES) ? newBo(&handle) : NULL;
+ 	if (b == NULL || md->prepare() != kIOReturnSuccess) {
++		import_refused("import %u: %s (size %#llx)", id, b == NULL ? "size or no slot" : "prepare failed", size);
+ 		s->release();
+ 		return b == NULL ? kIOReturnNoResources : kIOReturnVMError;
+ 	}
+@@ -471,10 +493,24 @@ SweetGPUUserClient::boImport(uint32_t id, uint64_t userVA, uint64_t *out)
+ 		IOByteCount seg = 0;
+ 		pa[p] = md->getPhysicalSegment((IOByteCount)p * PAGE_SIZE, &seg, kIOMemoryMapperNone);
+ 		ok = pa[p] != 0 && (pa[p] & PAGE_MASK) == 0 && seg >= PAGE_SIZE;
++		if (!ok) {
++			import_refused("import %u: page %u of %u has no physical page", id, p, npages);
++		}
+ 		if (ok && fRenderer) {
+-			ok = userVA && !(userVA & PAGE_MASK) && userVA <= UINT64_MAX - size &&
+-			    pmap_valid_page((ppnum_t)(pa[p] >> PAGE_SHIFT)) &&
+-			    pmap_find_phys(get_task_pmap(fTask), userVA + (uint64_t)p * PAGE_SIZE) == (pa[p] >> PAGE_SHIFT);
++			/*
++			 * The caller's mapping must hold exactly these pages. It is
++			 * entered lazily (no kIOMapPrefault): a page the caller never
++			 * touched is not in its pmap yet, and sweetgl reads every page
++			 * first (gpufix 2026-12-09).
++			 */
++			ppnum_t got = userVA && !(userVA & PAGE_MASK) && userVA <= UINT64_MAX - size ?
++			    pmap_find_phys(get_task_pmap(fTask), userVA + (uint64_t)p * PAGE_SIZE) : 0;
++			ok = got == (pa[p] >> PAGE_SHIFT) && pmap_valid_page((ppnum_t)(pa[p] >> PAGE_SHIFT));
++			if (!ok) {
++				import_refused("import %u: page %u of %u at %#llx %s", id, p, npages,
++				    userVA + (uint64_t)p * PAGE_SIZE, got == 0 ? "not mapped in the caller yet" :
++				    got != (pa[p] >> PAGE_SHIFT) ? "maps another page" : "not a managed page");
++			}
+ 		}
+ 		if (ok) {
+ 			/* lines left by the zero-fill or earlier CPU use; submits flush only written pages */
+@@ -485,6 +521,9 @@ SweetGPUUserClient::boImport(uint32_t id, uint64_t userVA, uint64_t *out)
+ 		}
+ 	}
+ 	uint64_t gva = ok ? sweet_gpu_vm_map(pa, npages, fRenderer && s->readOnly) : 0;
++	if (ok && gva == 0) {
++		import_refused("import %u: no GPU address for %u pages", id, npages);
++	}
+ 	if (gva == 0) {
+ 		if (pa != NULL) {
+ 			IOFreeData(pa, npages * sizeof(uint64_t));
+@@ -582,7 +621,7 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	switch (selector) {
+ 	case 18:
+ 		if (fRenderer) {
+-			sagit_renderer_retire("Mesa renderer failed");
++			sagit_renderer_mesa_failed(args->structureInput, args->structureInputSize);
+ 			ret = kIOReturnSuccess;
+ 		}
+ 		break;
+-- 
+2.53.0
+
