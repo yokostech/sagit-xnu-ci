@@ -1,0 +1,294 @@
+From cb74670d39691c4538227371fcba0a01d1d1caad Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 21:42:11 +0100
+Subject: [PATCH] SAGIT: R0 at the front of the renderer setting ladder (GMEM
+ rendering), named gl/fault ends, a re-armed life may name its own stop
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_crash.c         | 88 +++++++++++++++++++++--------------
+ bsd/dev/sagit_gpu.c           | 12 ++---
+ bsd/dev/sweet_gpu.c           |  1 +
+ bsd/dev/sweet_gpu.h           |  4 +-
+ iokit/Kernel/arm/SweetGPU.cpp |  2 +-
+ 5 files changed, 63 insertions(+), 44 deletions(-)
+
+diff --git a/bsd/dev/sagit_crash.c b/bsd/dev/sagit_crash.c
+index a625bd8..5b650a1 100644
+--- a/bsd/dev/sagit_crash.c
++++ b/bsd/dev/sagit_crash.c
+@@ -17,13 +17,15 @@
+  * Every copyin is from the crashing task's own map and fails safely; nothing is written.
+  *
+  * Ladder (Job 2): one renderer setting per compositor life, so one boot tests every suspect.
++ *   R0 R1 with GMEM rendering: the dylib leaves out FD_MESA_DEBUG=sysmem (owner, 2026-12-10 evening)
+  *   R1 everything on: async submits, no-wait flush and TestObjectAPPLE, blur, sampler, 1728 MHz
+  *   R2 synchronous submits and glFinish flushes, blur on
+  *   R3 async on, the blur's texture functions off
+  *   R4 both off, no sampler, 1497 MHz while live: as gpu.img 03b0a020, which was stable
+  * A life that ends within 60 s moves the next one to the next setting (sagit_gpu.c power-cycles the
+  * GPU with a verified shutdown and starts V0 again with only the zap resume call); the first
+- * setting that survives 60 s is kept for the rest of the boot (marked * on the R row). sagit_rladder=0: R1 only,
++ * setting that survives 60 s is kept for the rest of the boot (marked * on the R row). The ladder starts at
++ * R0; a GMEM fault, a failed pixel check or a crash moves on to R1 (sysmem). sagit_rladder=0: R1 only,
+  * no retry.
+  */
+ #include <sys/param.h>
+@@ -78,7 +80,8 @@ struct life {
+ };
+ static struct life lives[LIVES];
+ static unsigned nlives;
+-static uint32_t rlevel = 1, rkept;      /* the current setting; the one that survived 60 s */
++#define RNONE           0xffu
++static uint32_t rlevel = RNONE, rkept = RNONE;  /* the current setting (unset: R0, or R1 with the ladder off); the one that survived 60 s */
+ static int rladder = -1;
+ static void settle_locked(void);
+ static const char *end_reason;                          /* sagit_life_end, settled by the readers */
+@@ -107,22 +110,23 @@ ladder_on(void)
+ uint32_t
+ sagit_rlevel(void)
+ {
+-	return __atomic_load_n(&rlevel, __ATOMIC_ACQUIRE);
++	uint32_t l = __atomic_load_n(&rlevel, __ATOMIC_ACQUIRE);
++	return l != RNONE ? l : ladder_on() ? 0u : 1u;
+ }
+ 
+ bool
+ sagit_rlevel_async(void)
+ {
+ 	uint32_t l = sagit_rlevel();
+-	return l == 1 || l == 3;
++	return l == 0 || l == 1 || l == 3;
+ }
+ 
+-/* Bits for the dylib (selector 21): 1 async (no-wait flush, TestObjectAPPLE), 2 blur, 4 sampler, 8 1497 MHz. */
++/* Bits for the dylib (selector 21): 1 async (no-wait flush, TestObjectAPPLE), 2 blur, 4 sampler, 8 1497 MHz, 16 GMEM (no sysmem). */
+ uint32_t
+ sagit_rlevel_flags(void)
+ {
+ 	uint32_t l = sagit_rlevel();
+-	return (sagit_rlevel_async() ? 1u : 0) | (l <= 2 ? 2u : 0) | (l != 4 ? 4u : 0) | (l == 4 ? 8u : 0);
++	return (sagit_rlevel_async() ? 1u : 0) | (l <= 2 ? 2u : 0) | (l != 4 ? 4u : 0) | (l == 4 ? 8u : 0) | (l == 0 ? 16u : 0);
+ }
+ 
+ /* ---------------------------------------------------------------- the compositor */
+@@ -417,7 +421,7 @@ sagit_life_begin(void)
+ 	if (nlives < LIVES) {
+ 		struct life *l = &lives[nlives++];
+ 		bzero(l, sizeof(*l));
+-		l->level = (uint8_t)rlevel;
++		l->level = (uint8_t)sagit_rlevel();
+ 		l->start_s = now_s();
+ 	}
+ 	lck_mtx_unlock(&sagit_crash_lock);
+@@ -469,6 +473,10 @@ settle_locked(void)
+ 			} else {
+ 				snprintf(l->what, sizeof(l->what), "e%d", (st >> 8) & 0xff);
+ 			}
++		} else if (reason != NULL && strncmp(reason, "Mesa: ", 6) == 0) {
++			strlcpy(l->what, "gl", sizeof(l->what));    /* the dylib named it (pixel check, Mesa stop) */
++		} else if (reason != NULL && strncmp(reason, "SMMU fault", 10) == 0) {
++			strlcpy(l->what, "fault", sizeof(l->what));
+ 		} else if (reason != NULL && strcmp(reason, "compositor disconnected") == 0) {
+ 			strlcpy(l->what, "gone", sizeof(l->what));
+ 		} else if (reason != NULL && strncmp(reason, "too hot", 7) == 0) {
+@@ -481,28 +489,28 @@ settle_locked(void)
+ }
+ 
+ /*
+- * sagit_gpu.c, after a claimed service ended and the GPU is verified off: the next setting, or 0
++ * sagit_gpu.c, after a claimed service ended and the GPU is verified off: the next setting, or -1
+  * for no retry. Under 60 s: the next setting (none after R4). 60 s or more: that setting is kept.
+  * At most LIVES lives per boot.
+  */
+-uint32_t
++int32_t
+ sagit_rladder_next(void)
+ {
+ 	if (!ladder_on()) {
+-		return 0;
++		return -1;
+ 	}
+-	uint32_t next = 0;
++	int32_t next = -1;
+ 	lck_mtx_lock(&sagit_crash_lock);
+ 	settle_locked();
+ 	struct life *l = nlives ? &lives[nlives - 1] : NULL;
+ 	if (l != NULL && l->ended && nlives < LIVES && strcmp(l->what, "hot") != 0) {
+-		if (rkept == 0 && l->end_s - l->start_s >= 60) {
++		if (rkept == RNONE && l->end_s - l->start_s >= 60) {
+ 			rkept = l->level;
+ 		}
+-		if (rkept != 0) {
+-			next = rkept;
++		if (rkept != RNONE) {
++			next = (int32_t)rkept;
+ 		} else if (l->level < 4) {
+-			next = l->level + 1u;
++			next = (int32_t)l->level + 1;
+ 		}
+ 	}
+ 	lck_mtx_unlock(&sagit_crash_lock);
+@@ -512,7 +520,7 @@ sagit_rladder_next(void)
+ void
+ sagit_rlevel_set(uint32_t level)
+ {
+-	if (level >= 1 && level <= 4) {
++	if (level <= 4) {
+ 		__atomic_store_n(&rlevel, level, __ATOMIC_RELEASE);
+ 	}
+ }
+@@ -522,7 +530,7 @@ static void
+ note_survivor(void)
+ {
+ 	struct life *l = nlives ? &lives[nlives - 1] : NULL;
+-	if (l != NULL && !l->ended && rkept == 0 && now_s() - l->start_s >= 60) {
++	if (l != NULL && !l->ended && rkept == RNONE && now_s() - l->start_s >= 60) {
+ 		rkept = l->level;
+ 	}
+ }
+@@ -559,33 +567,43 @@ ns_word(uint32_t ns)
+ 	}
+ }
+ 
+-/* "R1 x11 41s|R2 ok 12.3fps|R3 -|R4 -" */
++/*
++ * "R0 gl 8s 4|R1 x11 41s 6|R2* live 140s|R3 -|R4 -": the latest life of each setting, * on the
++ * setting kept after 60 s; the presenter's fps at the end as a whole number. If the row would not
++ * fit the overlay's 67 columns, the fps are left out.
++ */
+ void
+ sagit_rladder_line(char *line, size_t size)
+ {
+ 	lck_mtx_lock(&sagit_crash_lock);
+ 	settle_locked();
+ 	note_survivor();
+-	char lv[4][24];
+-	for (unsigned k = 0; k < 4; k++) {
+-		snprintf(lv[k], sizeof(lv[k]), "R%u -", k + 1);
+-	}
+-	for (unsigned i = 0; i < nlives; i++) {
+-		const struct life *l = &lives[i];
+-		unsigned k = l->level - 1u;
+-		if (k > 3) {
+-			continue;
++	for (int with_fps = 1; with_fps >= 0; with_fps--) {
++		char lv[5][24];
++		for (unsigned k = 0; k < 5; k++) {
++			snprintf(lv[k], sizeof(lv[k]), "R%u -", k);
+ 		}
+-		uint32_t secs = (l->ended ? l->end_s : now_s()) - l->start_s;
+-		/* the latest life of each setting; * marks the setting kept after 60 s */
+-		const char *kept = rkept == l->level ? "*" : "";
+-		if (!l->ended) {
+-			snprintf(lv[k], sizeof(lv[k]), "R%u%s live %us", k + 1, kept, secs);
+-		} else {
+-			snprintf(lv[k], sizeof(lv[k]), "R%u%s %s %us %u.%u", k + 1, kept, l->what, secs, l->fps10 / 10, l->fps10 % 10);
++		for (unsigned i = 0; i < nlives; i++) {
++			const struct life *l = &lives[i];
++			unsigned k = l->level;
++			if (k > 4) {
++				continue;
++			}
++			uint32_t secs = (l->ended ? l->end_s : now_s()) - l->start_s;
++			const char *kept = rkept == l->level ? "*" : "";
++			if (!l->ended) {
++				snprintf(lv[k], sizeof(lv[k]), "R%u%s live %us", k, kept, secs);
++			} else if (with_fps) {
++				snprintf(lv[k], sizeof(lv[k]), "R%u%s %s %us %u", k, kept, l->what, secs, (l->fps10 + 5) / 10);
++			} else {
++				snprintf(lv[k], sizeof(lv[k]), "R%u%s %s %us", k, kept, l->what, secs);
++			}
++		}
++		int n = snprintf(line, size, "%s|%s|%s|%s|%s%s", lv[0], lv[1], lv[2], lv[3], lv[4], ladder_on() ? "" : " off");
++		if (n <= 67 || !with_fps) {
++			break;
+ 		}
+ 	}
+-	snprintf(line, size, "%s|%s|%s|%s%s", lv[0], lv[1], lv[2], lv[3], ladder_on() ? "" : " off");
+ 	lck_mtx_unlock(&sagit_crash_lock);
+ }
+ 
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index bac8ca3..6ec2cb5 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -833,25 +833,25 @@ gpu_thread(void *arg, wait_result_t result)
+ 		}
+ 		/*
+ 		 * Owner, 2026-12-10 (Job 2): a compositor that claimed this service and died moves the next
+-		 * one to the next renderer setting (R1-R4, sagit_crash.c), or keeps the setting that lived
++		 * one to the next renderer setting (R0-R4, sagit_crash.c), or keeps the setting that lived
+ 		 * 60 s. Same path as the heat retry: the GPU is verified off, its client gives the claim back
+ 		 * once its buffers are freed, then V0 again with only the zap resume call.
+ 		 */
+-		uint32_t rnext = 0;
++		int32_t rnext = -1;
+ 		if (off && variant->zap && sagit_zap_loaded() && !sagit_ladder_stop &&
+ 		    !__atomic_load_n(&sagit_gpu_heat_stop, __ATOMIC_ACQUIRE) && sagit_renderer_published() &&
+-		    (rnext = sagit_rladder_next()) != 0) {
+-			printf("SAGIT GPU: LADDER R%u ended (%s); next compositor gets R%u\n", sagit_rlevel(), status, rnext);
++		    (rnext = sagit_rladder_next()) >= 0) {
++			printf("SAGIT GPU: LADDER R%u ended (%s); next compositor gets R%d\n", sagit_rlevel(), status, rnext);
+ 			bool cool = gpu_cool_for_retry(), rearmed = false;
+ 			for (unsigned w = 0; cool && w < 20 && !(rearmed = sagit_renderer_rearm_for("next renderer setting")); w++) {
+ 				__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
+ 				gpu_ms(1000);
+ 			}
+ 			if (cool && !rearmed) {
+-				printf("SAGIT GPU: LADDER R%u: the compositor still holds the retired service; no retry\n", rnext);
++				printf("SAGIT GPU: LADDER R%d: the compositor still holds the retired service; no retry\n", rnext);
+ 			}
+ 			if (rearmed) {
+-				sagit_rlevel_set(rnext);
++				sagit_rlevel_set((uint32_t)rnext);
+ 				v0_retried = true;      /* the zap stays loaded: resume only */
+ 				__atomic_store_n(&v0_again, true, __ATOMIC_RELEASE);
+ 				ladder[v].died = NULL;
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index c137892..4bc84fe 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -642,6 +642,7 @@ sagit_renderer_rearm_for(const char *reason)
+ 	__atomic_store_n(&render_error, NULL, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&sagit_renderer_reason, reason, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&wait_end, 0, __ATOMIC_RELEASE);     /* the next compositor's open waits anew */
++	__atomic_store_n(&mesa_reason_set, false, __ATOMIC_RELEASE);  /* the next life's dylib may name its own stop */
+ 	return true;
+ }
+ 
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 1ac7483..887ed7c 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -272,12 +272,12 @@ void sweet_gpu_set_fence_page(uintptr_t kva, uint64_t pa);
+ #define SAGIT_SOC_342_C         65
+ int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);      /* sagit_thermal.c */
+ 
+-/* sagit_crash.c (owner, 2026-12-10, Jobs 1 and 2): the compositor's death, and the R1-R4 ladder. */
++/* sagit_crash.c (owner, 2026-12-10, Jobs 1 and 2): the compositor's death, and the R0-R4 ladder. */
+ uint32_t sagit_rlevel(void);
+ bool sagit_rlevel_async(void);
+ uint32_t sagit_rlevel_flags(void);
+ void sagit_rlevel_set(uint32_t level);
+-uint32_t sagit_rladder_next(void);
++int32_t sagit_rladder_next(void);       /* -1: no further life */
+ void sagit_rladder_line(char *line, size_t size);
+ void sagit_crash_owner(int pid);
+ void sagit_crash_register(int pid, const void *in, size_t len);
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 75b4cb7..fb86aa3 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -814,7 +814,7 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	if (sagit_renderer && fRenderer && current_task() == fTask && selector == 21) {
+ 		/*
+ 		 * Owner, 2026-12-10 (Jobs 1 and 2): the dylib's code and symbol table, for naming its frames
+-		 * if this compositor crashes; out: the renderer setting of this life (R1-R4) and its bits.
++		 * if this compositor crashes; out: the renderer setting of this life (R0-R4) and its bits.
+ 		 */
+ 		sagit_crash_register(proc_selfpid(), args->structureInput, args->structureInputSize);
+ 		if (args->scalarOutputCount >= 2) {
+-- 
+2.53.0
+
