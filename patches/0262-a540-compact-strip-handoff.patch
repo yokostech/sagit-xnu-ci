@@ -1,0 +1,654 @@
+From a93065ab309e27dc69cd97a52d971a8088e2f3fb Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 22:32:40 +0100
+Subject: [PATCH] SAGIT: compact two-row status strip by default (full rows 20
+ s after a crash, Volume Up 2 s toggle, sagit_ovfull=1); a re-armed service
+ never blocks a restarted compositor's open; the dead compositor's service
+ ends at close
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/conf/files                        |   1 +
+ bsd/dev/sagit_crash.c                 |  24 ++++++
+ bsd/dev/sagit_gpu.c                   |   3 +-
+ bsd/dev/sagit_status.c                |  87 ++++++++++++++++++++
+ bsd/dev/sagit_status.h                |  28 +++++++
+ bsd/dev/sweet_gpu.c                   |  10 +++
+ bsd/dev/sweet_keys.c                  |  11 ++-
+ bsd/dev/sweet_perf.c                  | 114 +++++++++++++++++++++++++-
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 110 +++++++++++++++++++++++++
+ iokit/Kernel/arm/SweetGPU.cpp         |   8 ++
+ 10 files changed, 393 insertions(+), 3 deletions(-)
+ create mode 100644 bsd/dev/sagit_status.c
+ create mode 100644 bsd/dev/sagit_status.h
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index f55426f..f0e3b08 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -117,6 +117,7 @@ bsd/dev/sagit_wled.c			standard
+ bsd/dev/sagit_info.c			standard
+ bsd/dev/sagit_fpc.c			standard
+ bsd/dev/sagit_crash.c			standard
++bsd/dev/sagit_status.c			standard
+ bsd/dev/sagit_power.c			standard
+ bsd/dev/sweet_perf.c			standard
+ bsd/dev/sweet_gpu.c			standard
+diff --git a/bsd/dev/sagit_crash.c b/bsd/dev/sagit_crash.c
+index 5b650a1..cbca993 100644
+--- a/bsd/dev/sagit_crash.c
++++ b/bsd/dev/sagit_crash.c
+@@ -39,6 +39,7 @@
+ #include <stdint.h>
+ #include <string.h>
+ #include "sweet_gpu.h"
++#include "sagit_status.h"
+ 
+ #define CRASH_FRAMES    6
+ #define LIVES           8
+@@ -84,6 +85,20 @@ static unsigned nlives;
+ static uint32_t rlevel = RNONE, rkept = RNONE;  /* the current setting (unset: R0, or R1 with the ladder off); the one that survived 60 s */
+ static int rladder = -1;
+ static void settle_locked(void);
++static unsigned deaths;                 /* compositor crashes and kills this boot (the compact strip) */
++
++int
++sagit_rlevel_kept(void)
++{
++	uint32_t k = __atomic_load_n(&rkept, __ATOMIC_ACQUIRE);
++	return k == RNONE ? -1 : (int)k;
++}
++
++unsigned
++sagit_crash_count(void)
++{
++	return __atomic_load_n(&deaths, __ATOMIC_ACQUIRE);
++}
+ static const char *end_reason;                          /* sagit_life_end, settled by the readers */
+ static uint32_t end_at, end_fps10, end_pending;         /* 0 none, 1 writing, 2 noted */
+ 
+@@ -319,6 +334,8 @@ sagit_crash_capture(const char *name, int pid, int sig, uint64_t exc_code, uint6
+ 	if (!is_compositor(name, pid)) {
+ 		return;
+ 	}
++	__atomic_add_fetch(&deaths, 1, __ATOMIC_RELEASE);
++	sagit_overlay_alert();                  /* full rows for 20 s */
+ 	struct crash c;
+ 	bzero(&c, sizeof(c));
+ 	strlcpy(c.name, name, sizeof(c.name));
+@@ -382,6 +399,12 @@ sagit_crash_exit(const char *name, int pid, int status, uint32_t ns, uint64_t rc
+ 	if (!is_compositor(name, pid)) {
+ 		return;
+ 	}
++	if ((status & 0x7f) == 9) {
++		__atomic_add_fetch(&deaths, 1, __ATOMIC_RELEASE);      /* a kill: no crash report counts it */
++	}
++	if ((status & 0x7f) != 0 || ((status >> 8) & 0xff) != 75) {
++		sagit_overlay_alert();          /* not the dylib's own restart */
++	}
+ 	struct crash c;
+ 	bzero(&c, sizeof(c));
+ 	strlcpy(c.name, name, sizeof(c.name));
+@@ -447,6 +470,7 @@ sagit_life_end(const char *reason)
+ 		end_fps10 = sagit_present_fps10();
+ 		end_reason = reason;
+ 		__atomic_store_n(&end_pending, 2, __ATOMIC_RELEASE);
++		sagit_overlay_alert();
+ 	}
+ }
+ 
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index 6ec2cb5..c29f54f 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -843,7 +843,8 @@ gpu_thread(void *arg, wait_result_t result)
+ 		    (rnext = sagit_rladder_next()) >= 0) {
+ 			printf("SAGIT GPU: LADDER R%u ended (%s); next compositor gets R%d\n", sagit_rlevel(), status, rnext);
+ 			bool cool = gpu_cool_for_retry(), rearmed = false;
+-			for (unsigned w = 0; cool && w < 20 && !(rearmed = sagit_renderer_rearm_for("next renderer setting")); w++) {
++			/* the dead client frees its buffers first (one verified-off wait): up to 60 s */
++			for (unsigned w = 0; cool && w < 60 && !(rearmed = sagit_renderer_rearm_for("next renderer setting")); w++) {
+ 				__atomic_add_fetch(&sagit_gpu_beat, 1, __ATOMIC_RELAXED);
+ 				gpu_ms(1000);
+ 			}
+diff --git a/bsd/dev/sagit_status.c b/bsd/dev/sagit_status.c
+new file mode 100644
+index 0000000..0f40c29
+--- /dev/null
++++ b/bsd/dev/sagit_status.c
+@@ -0,0 +1,87 @@
++/*
++ * SAGIT compact status strip (owner, 2026-12-10 overnight, Priority 1: "I can barely see iOS").
++ * By default the overlay is at most two rows of 12x24 characters at the bottom edge, drawn over
++ * iOS's picture (SweetFramebuffer.cpp stripCompose). This file only formats the text, so the host
++ * fixture (gpufix-20261209/check-status.py) can test it:
++ *   row 1: "GPU@414 24.0fps R1* 41C CPU1728 crash1 | up 512s"   (daily: "iOS 24.0fps 41C CPU1728 | up 512s")
++ *   row 2: the last key event and the extra states (FPC, ...), only if there is any.
++ * Full diagnostics: 20 s after a crash, fault or retire, while toggled by Volume Up held 2 s, or
++ * always with boot-arg sagit_ovfull=1 (sweet_perf.c).
++ */
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++#if defined(SAGIT_STATUS_HOST)
++#include <stdio.h>
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#endif
++#include "sagit_status.h"
++
++static void
++add(char *row, size_t size, size_t *used, const char *piece)
++{
++	if (piece == NULL || piece[0] == 0 || *used >= size - 1) {
++		return;
++	}
++	size_t n = strlcpy(row + *used, piece, size - *used);
++	*used = n >= size - *used ? size - 1 : *used + n;
++}
++
++unsigned
++sagit_status_format(const struct sagit_status_in *in, char rows[SAGIT_STATUS_ROWS][SAGIT_STATUS_COLS + 1])
++{
++	char piece[48];
++	size_t used = 0;
++	char *r = rows[0];
++	const size_t size = SAGIT_STATUS_COLS + 1;
++	r[0] = 0;
++	if (in->gpu_live) {
++		snprintf(piece, sizeof(piece), "GPU@%u", in->gpu_mhz);
++	} else {
++		strlcpy(piece, in->renderer ? "CPU-draw" : "iOS", sizeof(piece));
++	}
++	add(r, size, &used, piece);
++	snprintf(piece, sizeof(piece), " %u.%ufps", in->fps10 / 10, in->fps10 % 10);
++	add(r, size, &used, piece);
++	if (in->renderer && in->rlevel >= 0) {
++		snprintf(piece, sizeof(piece), " R%d%s", in->rlevel, in->rkept == in->rlevel ? "*" : "");
++		add(r, size, &used, piece);
++	}
++	if (in->temp10 > 0) {
++		snprintf(piece, sizeof(piece), " %dC", in->temp10 / 10);
++		add(r, size, &used, piece);
++	}
++	if (in->cpu_mhz) {
++		snprintf(piece, sizeof(piece), " CPU%u%s", in->cpu_mhz, in->cpu_capped ? "c" : "");
++		add(r, size, &used, piece);
++	}
++	if (in->extra1 != NULL && in->extra1[0]) {
++		snprintf(piece, sizeof(piece), " %.24s", in->extra1);
++		add(r, size, &used, piece);
++	}
++	if (in->crashes) {
++		snprintf(piece, sizeof(piece), " crash%u", in->crashes);
++		add(r, size, &used, piece);
++	}
++	snprintf(piece, sizeof(piece), " | up %us", in->up_s);
++	add(r, size, &used, piece);
++
++	/* row 2: the last key (Home works?) and the extra states */
++	r = rows[1];
++	r[0] = 0;
++	used = 0;
++	if (in->last_key != NULL && in->last_key[0]) {
++		snprintf(piece, sizeof(piece), "%.40s", in->last_key);
++		add(r, size, &used, piece);
++	}
++	if (in->extra2 != NULL && in->extra2[0]) {
++		if (used) {
++			add(r, size, &used, " | ");
++		}
++		snprintf(piece, sizeof(piece), "%.44s", in->extra2);
++		add(r, size, &used, piece);
++	}
++	return used ? 2u : 1u;
++}
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+new file mode 100644
+index 0000000..003ac1e
+--- /dev/null
++++ b/bsd/dev/sagit_status.h
+@@ -0,0 +1,28 @@
++#ifndef SAGIT_STATUS_H
++#define SAGIT_STATUS_H
++#include <stdbool.h>
++#include <stdint.h>
++
++#define SAGIT_STATUS_ROWS 2
++#define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
++
++struct sagit_status_in {
++	bool renderer;          /* gpu.img: the GPU renderer service exists */
++	bool gpu_live;          /* frames drawn by the GPU now */
++	uint32_t gpu_mhz;
++	uint32_t fps10;         /* frames shown per second, x10 */
++	uint32_t cpu_mhz;
++	bool cpu_capped;
++	int temp10;             /* hottest sensor, 0.1 C; 0: unknown */
++	int rlevel, rkept;      /* renderer setting and the kept one, -1: none */
++	unsigned crashes;       /* compositor deaths this boot */
++	uint32_t up_s;
++	const char *last_key;   /* the last key event ("F1A key 1 DOWN mask 02 Home yes") */
++	const char *extra1;     /* short states on row 1 (DDR vote, scaler) */
++	const char *extra2;     /* row 2 (FPC, ...) */
++};
++
++unsigned sagit_status_format(const struct sagit_status_in *in, char rows[SAGIT_STATUS_ROWS][SAGIT_STATUS_COLS + 1]);
++void sagit_overlay_alert(void);         /* sweet_perf.c: full diagnostics for 20 s */
++void sagit_overlay_toggle(void);        /* sweet_perf.c: Volume Up held 2 s */
++#endif
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 4bc84fe..29ce8c6 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -268,6 +268,7 @@ static uint32_t render_gpu_frames;      /* presented surfaces written by a compl
+ static uint32_t service_gen, off_gen;
+ static uint64_t frames_since;           /* the first GPU frame of the live service, 0 before */
+ static uint64_t wait_end;               /* the compositor's open waits until then; 0: not set */
++static bool rearmed;                    /* a later service of this boot (V0 retry, R ladder): opens never block */
+ 
+ /* The overlay's ZAP row: double-buffered, written by the worker, copied once a second. */
+ static char zap_rows[2][68];
+@@ -642,6 +643,7 @@ sagit_renderer_rearm_for(const char *reason)
+ 	__atomic_store_n(&render_error, NULL, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&sagit_renderer_reason, reason, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&wait_end, 0, __ATOMIC_RELEASE);     /* the next compositor's open waits anew */
++	__atomic_store_n(&rearmed, true, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&mesa_reason_set, false, __ATOMIC_RELEASE);  /* the next life's dylib may name its own stop */
+ 	return true;
+ }
+@@ -668,6 +670,14 @@ const char *
+ sagit_renderer_wait_claim(unsigned max_seconds)
+ {
+ 	uint64_t expected = 0, candidate;
++	if (__atomic_load_n(&rearmed, __ATOMIC_ACQUIRE) && !sagit_renderer_live()) {
++		/*
++		 * Owner, 2026-12-10 overnight (handoff fix): a restarted backboardd must not block its launch
++		 * in this open while the next service starts; it draws with the CPU and its watcher
++		 * (status client) restarts it once the service is live and unclaimed.
++		 */
++		max_seconds = 0;
++	}
+ 	clock_interval_to_deadline(max_seconds, NSEC_PER_SEC, &candidate);
+ 	(void)__atomic_compare_exchange_n(&wait_end, &expected, candidate, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+ 	const uint64_t end = __atomic_load_n(&wait_end, __ATOMIC_ACQUIRE);
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index d586dee..020e6f0 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -33,6 +33,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+ extern void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
++extern void sagit_overlay_toggle(void);         /* sweet_perf.c */
+ void sweet_keys_init(void);
+ bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+ bool sweet_pmic_read_n(uint16_t ppid, uint8_t addr, uint8_t *out, unsigned n);
+@@ -620,7 +621,7 @@ keys_thread(void *arg, wait_result_t result)
+ {
+ 	const int code[3] = {KEY_POWER, KEY_VOLUP, sagit_volume_down ? KEY_VOLDOWN : KEY_HOME};
+ 	int state[3] = {0, 0, 0};
+-	unsigned errors = 0;
++	unsigned errors = 0, volup_polls = 0;
+ 	(void)arg;
+ 	(void)result;
+ 	for (;;) {
+@@ -636,6 +637,14 @@ keys_thread(void *arg, wait_result_t result)
+ 			uint8_t gpio6 = 1;
+ 			now[1] = sweet_pmic_read(0x0c5, 0x10, &gpio6) ? !(gpio6 & 1u) : state[1];
+ 		}
++		/* Owner, 2026-12-10 overnight: Volume Up held 2 s toggles the full diagnostic overlay. */
++		if (now[1]) {
++			if (++volup_polls == 100) {
++				sagit_overlay_toggle();
++			}
++		} else {
++			volup_polls = 0;
++		}
+ 		if (!pok && keys_pon_apid != KEYS_NO_APID && (errors++ % 250u) == 0) {
+ 			printf("SWEET KEYS: PON read error arb-status=%#x\n", status);
+ 		}
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index ce421de..6c39d10 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -622,6 +622,19 @@ fastboot_thread(void *arg, wait_result_t result)
+  */
+ extern volatile int sagit_temp_hot, sagit_temp_cores;   /* sagit_thermal.c */
+ extern void sagit_overlay(const char *const *lines, uint32_t count);    /* SweetFramebuffer.cpp */
++extern void sagit_overlay_compact(const char *const *lines, uint32_t count);
++#include "sagit_status.h"
++uint32_t sagit_rlevel(void);
++int sagit_rlevel_kept(void);
++unsigned sagit_crash_count(void);
++bool sagit_renderer_live(void);
++extern volatile uint32_t sagit_gpu_mhz;
++/*
++ * Owner, 2026-12-10 overnight (Priority 1): the compact strip by default; the full rows for 20 s after
++ * a crash, fault or retire (sagit_overlay_alert), while Volume Up held 2 s toggled them
++ * (sagit_overlay_toggle, sweet_keys.c), or always with sagit_ovfull=1.
++ */
++static char last_key[68];
+ 
+ #define OV_COLS 67      /* 1080 / 16 */
+ #define OV_ROWS 5
+@@ -676,11 +689,106 @@ sagit_input_note(const char *fmt, ...)
+ 	lck_mtx_lock(&sagit_input_trace_lock);
+ 	uint32_t seq = input_seq++;
+ 	snprintf(input_trace[seq % INPUT_ROWS], sizeof(input_trace[0]), "%u %s", seq + 1, event);
++	if (strncmp(event, "F1A", 3) == 0 || strncmp(event, "PMIC", 4) == 0) {
++		strlcpy(last_key, event, sizeof(last_key));     /* the compact strip shows the last key */
++	}
+ 	lck_mtx_unlock(&sagit_input_trace_lock);
+ }
+ 
++static uint64_t ov_alert_abs;
++static bool ov_toggled;
++static int ov_forced = -1;
++
++void
++sagit_overlay_alert(void)
++{
++	__atomic_store_n(&ov_alert_abs, mach_absolute_time(), __ATOMIC_RELEASE);
++}
++
++void
++sagit_overlay_toggle(void)
++{
++	bool was = __atomic_load_n(&ov_toggled, __ATOMIC_ACQUIRE);
++	__atomic_store_n(&ov_toggled, !was, __ATOMIC_RELEASE);
++}
++
++static bool
++ov_full(void)
++{
++	if (ov_forced < 0) {
++		int v = 0;
++		ov_forced = PE_parse_boot_argn("sagit_ovfull", &v, sizeof(v)) && v == 1;
++	}
++	uint64_t at = __atomic_load_n(&ov_alert_abs, __ATOMIC_ACQUIRE), ns = ~0ull;
++	if (at) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - at, &ns);
++	}
++	return ov_forced || __atomic_load_n(&ov_toggled, __ATOMIC_ACQUIRE) || ns < 20 * NSEC_PER_SEC;
++}
++
++/* The compact strip: fps from the shown frames since the last call. */
++static void
++ov_compact(const char *extra2)
++{
++	static uint64_t last_abs, last_presents;
++	static uint32_t fps10;
++	uint64_t now = mach_absolute_time(), p = sweet_fb_stat_presents;
++	if (last_abs) {
++		uint64_t ns = perf_ns(now - last_abs);
++		if (ns >= NSEC_PER_SEC / 2) {
++			fps10 = (uint32_t)((p - last_presents) * 10 * NSEC_PER_SEC / ns);
++			last_abs = now;
++			last_presents = p;
++		}
++	} else {
++		last_abs = now;
++		last_presents = p;
++	}
++	struct sagit_status_in in;
++	bzero(&in, sizeof(in));
++	char key[68];
++	lck_mtx_lock(&sagit_input_trace_lock);
++	memcpy(key, last_key, sizeof(key));
++	lck_mtx_unlock(&sagit_input_trace_lock);
++	clock_sec_t sec;
++	clock_nsec_t nsec;
++	clock_get_system_nanotime(&sec, &nsec);
++	in.renderer = sagit_renderer;
++	in.gpu_live = sagit_renderer && sagit_renderer_live();
++	in.gpu_mhz = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE);
++	in.fps10 = fps10;
++	in.cpu_mhz = sagit_cpu_mhz(&in.cpu_capped);
++	in.temp10 = sagit_temp_hot;
++	in.rlevel = sagit_renderer ? (int)sagit_rlevel() : -1;
++	in.rkept = sagit_rlevel_kept();
++	in.crashes = sagit_crash_count();
++	in.up_s = (uint32_t)sec;
++	in.last_key = key;
++	in.extra2 = extra2;
++	char rows[SAGIT_STATUS_ROWS][SAGIT_STATUS_COLS + 1];
++	unsigned n = sagit_status_format(&in, rows);
++	const char *lines[SAGIT_STATUS_ROWS] = {rows[0], rows[1]};
++	sagit_overlay_compact(lines, n);
++}
++
++static void sagit_input_overlay_full(void);
++
+ static void
+ sagit_input_overlay(void)
++{
++	if (ov_full()) {
++		sagit_input_overlay_full();
++		return;
++	}
++	char fpc[68] = "";
++	if (sagit_renderer && !sagit_fpc_line(fpc, sizeof(fpc))) {
++		fpc[0] = 0;
++	}
++	ov_compact(fpc);
++}
++
++static void
++sagit_input_overlay_full(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+ 	char gles[4][68], faults[3][68], frame_a[68], frame_b[68], disp[68], rpm[68], sub[68], dyl[3][68], fpc[68];
+@@ -815,6 +923,10 @@ sagit_overlay_show(uint64_t drew10, uint64_t shown10, uint64_t copy_us)
+ 	clock_sec_t sec;
+ 	clock_nsec_t nsec;
+ 
++	if (!ov_full()) {
++		ov_compact(NULL);
++		return;
++	}
+ 	clock_get_system_nanotime(&sec, &nsec);
+ 	snprintf(text[0], sizeof(text[0]), "drawn %llu.%llu/s shown %llu.%llu/s copy %llu.%llu ms  up %lu s", drew10 / 10, drew10 % 10,
+ 	    shown10 / 10, shown10 % 10, copy_us / 1000, copy_us / 100 % 10, (unsigned long)sec);
+@@ -891,7 +1003,7 @@ sweet_perf_init(void)
+ 	(void)PE_parse_boot_argn("sagit_overlay", &overlay, sizeof(overlay));
+ 	uint32_t diag = 0;
+ 	sagit_hwdiag = PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1;
+-	sagit_input_trace_on = overlay == 2 || sagit_hwdiag;
++	sagit_input_trace_on = overlay != 0 || sagit_hwdiag;     /* the compact strip shows the last key */
+ 	if (PE_parse_boot_argn("sagit_top", &top, sizeof(top)) && top > 0 &&
+ 	    kernel_thread_start(sagit_top_thread, (void *)(uintptr_t)top, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e6d1360..000e54d 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -170,6 +170,9 @@ public:
+ 	void presentPending(void);
+ 	void redraw(void);
+ 	void overlay(const char *const *lines, uint32_t count);
++	void overlayCompact(const char *const *lines, uint32_t count);
++	void stripRestore(void);
++	void stripCompose(void);
+ 	void setPower(bool on);
+ 	bool startScaled(void);
+ 	bool gpuStart(void);
+@@ -388,6 +391,21 @@ static AppleCLCD *sagit_fb;
+ static uint32_t sagit_overlay_rows;     /* panel rows at the top that belong to sagit_overlay(), 0 without boot-arg sagit_overlay */
+ extern "C" unsigned char iso_font[256 * 16];    /* osfmk/console, bit 0 is the left pixel */
+ extern "C" void sagit_overlay(const char *const *lines, uint32_t count);
++extern "C" void sagit_overlay_compact(const char *const *lines, uint32_t count);
++/*
++ * Owner, 2026-12-10 overnight (Priority 1): by default only a compact status strip, at most two rows
++ * of 12x24 characters at the bottom edge, drawn over iOS's picture with a darkened (semi-transparent)
++ * backing. The panel rows under it are kept in strip_back, so text updates never darken twice.
++ */
++#define STRIP_CH        24u
++#define STRIP_CW        12u
++#define STRIP_ROWS      2u
++#define STRIP_COLS      90u     /* 1080 / 12 */
++static char strip_text[STRIP_ROWS][STRIP_COLS + 1];
++static uint32_t strip_n;                /* rows of text wanted, 0: no strip */
++static uint32_t strip_drawn;            /* rows composed on the panel now (their picture is in strip_back) */
++static uint32_t *strip_back;            /* STRIP_ROWS * STRIP_CH panel rows */
++static bool strip_full_next;            /* the full overlay just went away: repaint the whole picture */
+ 
+ /* A board-specific registry node for discovery and probe status. It offers
+  * no accelerator class, command queues, client or display ownership. */
+@@ -1229,6 +1247,8 @@ AppleCLCD::overlay(const char *const *lines, uint32_t count)
+ 	}
+ 	IOLockLock(fPresentLock);
+ 	if (fScaled && fPanelBpp == 4 && !fGpu && !fBlanked && fConsolePaused && height < fPanelH) {
++		strip_n = 0;
++		stripRestore();                 /* the compact strip goes while the full overlay shows */
+ 		sagit_overlay_rows = height;
+ 		uint32_t y = 0;
+ 		for (uint32_t i = 0; i < count; i++) {
+@@ -1258,6 +1278,85 @@ AppleCLCD::overlay(const char *const *lines, uint32_t count)
+ 	IOLockUnlock(fPresentLock);
+ }
+ 
++/* fPresentLock held. Put iOS's picture back where the strip is drawn. */
++void
++AppleCLCD::stripRestore(void)
++{
++	if (strip_drawn == 0 || strip_back == NULL) {
++		strip_drawn = 0;
++		return;
++	}
++	uint32_t y0 = fPanelH - strip_drawn * STRIP_CH;
++	for (uint32_t r = 0; r < strip_drawn * STRIP_CH; r++) {
++		memcpy((void *)(fPanel + (uint64_t)(y0 + r) * fPanelStride), strip_back + (size_t)r * fPanelW, (size_t)fPanelW * 4);
++	}
++	strip_drawn = 0;
++}
++
++/* fPresentLock held. Save the picture under the strip, then draw the text over a darkened copy of it. */
++void
++AppleCLCD::stripCompose(void)
++{
++	uint32_t n = MIN(strip_n, STRIP_ROWS);
++	if (n == 0 || !fScaled || fPanelBpp != 4 || fGpu || fBlanked || !fConsolePaused || sagit_overlay_rows != 0 ||
++	    fPanelW > STRIP_COLS * STRIP_CW + STRIP_CW || fPanelH < 4 * STRIP_ROWS * STRIP_CH) {
++		return;
++	}
++	if (strip_back == NULL) {
++		strip_back = (uint32_t *)IOMalloc((size_t)STRIP_ROWS * STRIP_CH * fPanelW * 4);
++		if (strip_back == NULL) {
++			return;
++		}
++	}
++	uint32_t y0 = fPanelH - n * STRIP_CH;
++	for (uint32_t r = 0; r < n * STRIP_CH; r++) {
++		uint32_t *row = (uint32_t *)(fPanel + (uint64_t)(y0 + r) * fPanelStride);
++		memcpy(strip_back + (size_t)r * fPanelW, row, (size_t)fPanelW * 4);
++		const char *text = strip_text[r / STRIP_CH];
++		uint32_t fy = (r % STRIP_CH) * 2 / 3;   /* 8x16 font, nearest to 12x24 */
++		size_t len = strnlen(text, STRIP_COLS);
++		for (uint32_t x = 0; x < fPanelW; x++) {
++			uint32_t col = x / STRIP_CW;
++			uint8_t c = col >= 1 && col - 1 < len ? (uint8_t)text[col - 1] : 0;   /* one cell of margin */
++			bool on = c != 0 && (iso_font[c * 16 + fy] >> ((x % STRIP_CW) * 2 / 3) & 1);
++			row[x] = on ? 0xffffffffu : 0xff000000u | ((row[x] >> 2) & 0x003f3f3fu);
++		}
++	}
++	strip_drawn = n;
++}
++
++/* sweet_perf.c, once a second in compact mode: the status text. */
++void
++AppleCLCD::overlayCompact(const char *const *lines, uint32_t count)
++{
++	IOLockLock(fPresentLock);
++	if (sagit_overlay_rows != 0) {
++		sagit_overlay_rows = 0;         /* the full overlay's rows go back to iOS */
++		strip_full_next = true;
++	}
++	stripRestore();
++	strip_n = MIN(count, STRIP_ROWS);
++	for (uint32_t i = 0; i < strip_n; i++) {
++		strlcpy(strip_text[i], lines[i], sizeof(strip_text[i]));
++	}
++	stripCompose();
++	if (strip_drawn) {
++		sweet_fbcon_kick(true);
++	}
++	IOLockUnlock(fPresentLock);
++	if (strip_full_next) {
++		redraw();
++	}
++}
++
++extern "C" void
++sagit_overlay_compact(const char *const *lines, uint32_t count)
++{
++	if (sagit_fb) {
++		sagit_fb->overlayCompact(lines, count);
++	}
++}
++
+ extern "C" void
+ sagit_overlay(const char *const *lines, uint32_t count)
+ {
+@@ -1276,6 +1375,7 @@ AppleCLCD::setPower(bool on)
+ 		return;
+ 	}
+ 	fBlanked = !on;
++	strip_drawn = 0;                        /* the panel is cleared or redrawn: nothing of the strip stays */
+ 	sweet_fbcon_blank(!on);
+ 	if (fScaled && sweet_fbcon_inherited()) {
+ 		/* SAGIT: the display controller is left alone, so sleep is a black picture. */
+@@ -1315,6 +1415,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	bool full = strip_full_next;
++	strip_full_next = false;
++	stripRestore();
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -1357,6 +1460,12 @@ AppleCLCD::present(const uint8_t *rec)
+ 			w = (int32_t)s->width;
+ 			h = (int32_t)s->height;
+ 		}
++		if (full && layer == 0 && fScaled) {
++			/* the full overlay's rows went back to iOS: the whole frame, not only its damage */
++			sx = sy = dx = dy = 0;
++			w = (int32_t)s->width;
++			h = (int32_t)s->height;
++		}
+ 		if (sx < 0 || sy < 0) {
+ 			sx = sy = 0;
+ 		}
+@@ -1453,6 +1562,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		absolutetime_to_nanoseconds(now - entered, &draw_ns);
+ 		renderer_account(now, draw_ns, rendered && sagit_renderer_live());
+ 	}
++	stripCompose();
+ 	if (fGpu && !fGpuTest) {
+ 		static uint32_t flips;
+ 		if (flips++ < 3) {
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index fb86aa3..2ce8920 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -296,6 +296,14 @@ SweetGPUUserClient::free()
+ IOReturn
+ SweetGPUUserClient::clientClose(void)
+ {
++	if (fRenderer && sagit_renderer_live_gen(fGen)) {
++		/*
++		 * Owner, 2026-12-10 overnight (handoff fix): the compositor is gone (crash or exit). End its
++		 * service first, so its buffers are released after one verified GPU shutdown instead of a 2 s
++		 * wait each, and the claim goes back quickly for the next renderer setting.
++		 */
++		sagit_renderer_retire("compositor disconnected");
++	}
+ 	IOLockLock(fLock);
+ 	for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS; i++) {
+ 		unmapSlot(i);
+-- 
+2.53.0
+
