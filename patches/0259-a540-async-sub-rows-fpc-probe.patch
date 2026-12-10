@@ -1,0 +1,1140 @@
+From 848fdbe2d3f28794e1e888309ae3bf4af74f097b Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 12:43:12 +0100
+Subject: [PATCH] SAGIT: async A540 submissions with checked completion and a 4
+ s watchdog, SUB and dylib rows, 1728 MHz while live, read-only center-pad
+ trustlet probe
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/conf/files                        |   1 +
+ bsd/dev/sagit_fpc.c                   | 399 ++++++++++++++++++++++++++
+ bsd/dev/sweet_gpu.c                   | 289 ++++++++++++++++++-
+ bsd/dev/sweet_gpu.h                   |  17 +-
+ bsd/dev/sweet_perf.c                  |  16 +-
+ bsd/dev/sweet_ufs.c                   |  55 ++++
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  59 +++-
+ iokit/Kernel/arm/SweetGPU.cpp         |   1 +
+ iokit/Kernel/arm/SweetSurface.cpp     |   6 +
+ iokit/Kernel/arm/SweetSurface.h       |   1 +
+ 10 files changed, 823 insertions(+), 21 deletions(-)
+ create mode 100644 bsd/dev/sagit_fpc.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index d40a395..f8836a3 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -115,6 +115,7 @@ bsd/dev/sagit_cpuclk.c			standard
+ bsd/dev/sagit_battery.c			standard
+ bsd/dev/sagit_wled.c			standard
+ bsd/dev/sagit_info.c			standard
++bsd/dev/sagit_fpc.c			standard
+ bsd/dev/sagit_power.c			standard
+ bsd/dev/sweet_perf.c			standard
+ bsd/dev/sweet_gpu.c			standard
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+new file mode 100644
+index 0000000..7416349
+--- /dev/null
++++ b/bsd/dev/sagit_fpc.c
+@@ -0,0 +1,399 @@
++/*
++ * SAGIT, Job 4 (owner, 2026-12-10: "center Home button via the trustlet", YES): stage 1, a
++ * read-only probe for the stock route (FPC-TRUSTLET.md). Off unless boot-arg sagit_fpc=1
++ * (gpu.img sets it). It waits until sagit_fpc_at= seconds after boot (default 240), so the
++ * GPU's results are on the overlay before anything new happens, then:
++ *
++ *  1. Reads the GPT partition "modem" (NON-HLOS, a FAT file system) on the UFS LUN that holds
++ *     it, with the kernel's READ(10)-only path (sweet_ufs_part_read), and lists the stock
++ *     fingerprint apps in its IMAGE directory: fpcsgt.* (FPC) and goodixfp.* (Goodix), the
++ *     .mdt's ELF class and program header count, and the split segments .b00-.bNN with sizes.
++ *     Nothing else is read: no persist, no template, no other partition. Nothing is written.
++ *  2. Makes the first secure call stock makes for these apps, QSEOS_APP_LOOKUP (is it loaded?),
++ *     once for each name, printing "FPC: calling TrustZone" on the overlay 1.5 s before each
++ *     call and the return values after it. No app is loaded, started or sent a command; no
++ *     listener, no other secure service. A reset here comes after the GPU photo.
++ *
++ * Stage 2 (app start, the navigation commands, IRQ121, Home) needs this row from the phone
++ * first: which app exists, whether QSEE answers on the fastboot boot path. The side keys stay
++ * Home. Row: FPC <state> | <fpc files> <goodix files> | <lookups>.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <stdarg.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/kalloc.h>
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++
++int sweet_ufs_part_read(uint8_t lun, const char *part, uint64_t block, uint32_t count, void *out, uint64_t *nblocks);
++int64_t sagit_qsee_app_lookup(const char *name, uint64_t r[3], uint64_t *buf_pa);
++void sagit_fpc_start(void);
++bool sagit_fpc_line(char *line, size_t size);
++
++#define FPC_BLOCK 4096u
++
++static int fpc_on = -1;
++static char fpc_files[40] = "", fpc_tz[40] = "", fpc_state[64] = "waiting";
++static uint8_t fpc_lun = 0xff;
++static uint64_t fpc_nblocks;
++static uint8_t *fpc_buf;                /* one device block */
++static uint64_t fpc_buf_block = ~0ull;
++
++/* Bytes [off, off + len) of the modem partition into out (len <= FPC_BLOCK, may cross one block). */
++static int
++fpc_read(uint64_t off, uint32_t len, uint8_t *out)
++{
++	while (len > 0) {
++		uint64_t blk = off / FPC_BLOCK;
++		uint32_t in = (uint32_t)(off % FPC_BLOCK), n = MIN(len, FPC_BLOCK - in);
++		if (blk != fpc_buf_block) {
++			int e = sweet_ufs_part_read(fpc_lun, "modem", blk, 1, fpc_buf, &fpc_nblocks);
++			if (e) {
++				fpc_buf_block = ~0ull;
++				return e;
++			}
++			fpc_buf_block = blk;
++		}
++		memcpy(out, fpc_buf + in, n);
++		out += n;
++		off += n;
++		len -= n;
++	}
++	return 0;
++}
++
++struct fat {
++	uint32_t bps, spc, rsvd, nfats, root_ents, fatsz, rootclus, first_data, root_sec, root_secs;
++	bool fat32;
++};
++
++static inline uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
++static inline uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
++
++/* Boot sector -> layout; 0 or a short reason. */
++static const char *
++fat_open(struct fat *f)
++{
++	uint8_t bs[512];
++	if (fpc_read(0, sizeof(bs), bs)) {
++		return "boot sector read failed";
++	}
++	if (bs[510] != 0x55 || bs[511] != 0xaa) {
++		return "no FAT boot signature";
++	}
++	f->bps = le16(bs + 11);
++	f->spc = bs[13];
++	f->rsvd = le16(bs + 14);
++	f->nfats = bs[16];
++	f->root_ents = le16(bs + 17);
++	f->fatsz = le16(bs + 22);
++	f->fat32 = f->fatsz == 0;
++	if (f->fat32) {
++		f->fatsz = le32(bs + 36);
++		f->rootclus = le32(bs + 44);
++	}
++	if ((f->bps != 512 && f->bps != 1024 && f->bps != 2048 && f->bps != 4096) || f->spc == 0 ||
++	    (f->spc & (f->spc - 1)) || f->nfats == 0 || f->nfats > 2 || f->fatsz == 0 || f->rsvd == 0) {
++		return "unexpected FAT layout";
++	}
++	f->root_sec = f->rsvd + f->nfats * f->fatsz;
++	f->root_secs = (f->root_ents * 32 + f->bps - 1) / f->bps;
++	f->first_data = f->root_sec + f->root_secs;
++	return NULL;
++}
++
++static uint32_t
++fat_next(const struct fat *f, uint32_t clus)
++{
++	uint8_t e[4];
++	uint64_t off = (uint64_t)f->rsvd * f->bps + (uint64_t)clus * (f->fat32 ? 4 : 2);
++	if (fpc_read(off, f->fat32 ? 4 : 2, e)) {
++		return 0;
++	}
++	uint32_t v = f->fat32 ? le32(e) & 0x0fffffffu : le16(e);
++	return v;
++}
++
++static bool
++fat_end(const struct fat *f, uint32_t clus)
++{
++	return clus < 2 || clus >= (f->fat32 ? 0x0ffffff8u : 0xfff8u);
++}
++
++struct app {
++	const char *base;               /* 8 characters, space padded */
++	const char *show;
++	uint32_t segs, bytes, mdt, mdt_clus;
++	bool seen;
++};
++
++/* One directory entry of IMAGE. */
++static void
++fpc_entry(const uint8_t *d, struct app *apps, unsigned napps)
++{
++	if (d[11] == 0x0f || (d[11] & 0x18)) {
++		return;         /* long name part, volume label or directory */
++	}
++	for (unsigned a = 0; a < napps; a++) {
++		if (memcmp(d, apps[a].base, 8) != 0) {
++			continue;
++		}
++		uint32_t size = le32(d + 28);
++		apps[a].seen = true;
++		apps[a].bytes += size;
++		if (memcmp(d + 8, "MDT", 3) == 0) {
++			apps[a].mdt = size;
++			apps[a].mdt_clus = (uint32_t)le16(d + 26) | (uint32_t)le16(d + 20) << 16;
++		} else if (d[8] == 'B' && d[9] >= '0' && d[9] <= '9' && d[10] >= '0' && d[10] <= '9') {
++			apps[a].segs++;
++		}
++	}
++}
++
++/* Calls fn for each 32-byte entry of a directory (cluster chain, or the FAT16 root when clus is 0). */
++static const char *
++fat_dir(const struct fat *f, uint32_t clus, bool (*fn)(const uint8_t *d, void *ctx), void *ctx)
++{
++	uint8_t d[32];
++	uint32_t csize = f->spc * f->bps;
++	if (clus == 0 && !f->fat32) {
++		for (uint32_t i = 0; i < f->root_ents; i++) {
++			if (fpc_read((uint64_t)f->root_sec * f->bps + i * 32, 32, d)) {
++				return "root directory read failed";
++			}
++			if (d[0] == 0) {
++				return NULL;
++			}
++			if (d[0] != 0xe5 && !fn(d, ctx)) {
++				return NULL;
++			}
++		}
++		return NULL;
++	}
++	if (clus == 0) {
++		clus = f->rootclus;
++	}
++	for (unsigned hops = 0; !fat_end(f, clus) && hops < 4096; hops++) {
++		uint64_t base = ((uint64_t)f->first_data + (uint64_t)(clus - 2) * f->spc) * f->bps;
++		for (uint32_t o = 0; o < csize; o += 32) {
++			if (fpc_read(base + o, 32, d)) {
++				return "directory read failed";
++			}
++			if (d[0] == 0) {
++				return NULL;
++			}
++			if (d[0] != 0xe5 && !fn(d, ctx)) {
++				return NULL;
++			}
++		}
++		clus = fat_next(f, clus);
++	}
++	return NULL;
++}
++
++struct find { uint32_t clus; bool found; };
++
++static bool
++find_image(const uint8_t *d, void *ctx)
++{
++	struct find *x = ctx;
++	if (memcmp(d, "IMAGE      ", 11) == 0 && (d[11] & 0x10)) {
++		x->clus = (uint32_t)le16(d + 26) | (uint32_t)le16(d + 20) << 16;
++		x->found = true;
++		return false;
++	}
++	return true;
++}
++
++struct list { struct app *apps; unsigned n; };
++
++static bool
++list_image(const uint8_t *d, void *ctx)
++{
++	struct list *l = ctx;
++	fpc_entry(d, l->apps, l->n);
++	return true;
++}
++
++/* "ELF32 ph8" for the app's .mdt (its first bytes), or "no ELF". */
++static void
++mdt_kind(const struct fat *f, const struct app *a, char *out, size_t size)
++{
++	uint8_t h[64];
++	if (fat_end(f, a->mdt_clus) || a->mdt < 52) {
++		strlcpy(out, "no mdt", size);
++		return;
++	}
++	uint64_t base = ((uint64_t)f->first_data + (uint64_t)(a->mdt_clus - 2) * f->spc) * f->bps;
++	if (fpc_read(base, sizeof(h), h) || memcmp(h, "\x7f" "ELF", 4) != 0) {
++		strlcpy(out, "no ELF", size);
++		return;
++	}
++	bool e64 = h[4] == 2;
++	snprintf(out, size, "%s ph%u", e64 ? "ELF64" : "ELF32", e64 ? le16(h + 56) : le16(h + 44));
++}
++
++static void
++fpc_status(const char *fmt, ...) __printflike(1, 2);
++
++static void
++fpc_status(const char *fmt, ...)
++{
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(fpc_state, sizeof(fpc_state), fmt, ap);
++	va_end(ap);
++}
++
++static void
++fpc_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	static int chan;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++fpc_files_step(void)
++{
++	static const uint8_t luns[] = { 4, 1, 2, 3, 5, 0 };
++	uint64_t n = 0;
++	for (unsigned i = 0; i < sizeof(luns) && fpc_lun == 0xff; i++) {
++		if (sweet_ufs_part_read(luns[i], "modem", 0, 1, fpc_buf, &n) == 0) {
++			fpc_lun = luns[i];
++			fpc_buf_block = 0;
++			fpc_nblocks = n;
++		}
++	}
++	if (fpc_lun == 0xff) {
++		strlcpy(fpc_files, "no modem partition", sizeof(fpc_files));
++		printf("FPC: no GPT partition \"modem\" on LUN 0-5 (or UFS not ready)\n");
++		return;
++	}
++	struct fat f;
++	const char *why = fat_open(&f);
++	struct find img = { 0, false };
++	if (why == NULL) {
++		why = fat_dir(&f, 0, find_image, &img);
++	}
++	if (why == NULL && !img.found) {
++		why = "no IMAGE directory";
++	}
++	struct app apps[2] = {
++		{ .base = "FPCSGT  ", .show = "fpc" },
++		{ .base = "GOODIXFP", .show = "gdx" },
++	};
++	if (why == NULL) {
++		struct list l = { apps, 2 };
++		why = fat_dir(&f, img.clus, list_image, &l);
++	}
++	if (why != NULL) {
++		snprintf(fpc_files, sizeof(fpc_files), "LUN%u %s", fpc_lun, why);
++		printf("FPC: modem on LUN %u (%llu MiB): %s\n", fpc_lun, fpc_nblocks * FPC_BLOCK >> 20, why);
++		return;
++	}
++	char kinds[2][16];
++	for (int a = 0; a < 2; a++) {
++		mdt_kind(&f, &apps[a], kinds[a], sizeof(kinds[a]));
++		printf("FPC: modem LUN %u FAT%s: %s: %s, mdt %u B (%s), %u segments, %u B in all\n", fpc_lun,
++		    f.fat32 ? "32" : "16", apps[a].base, apps[a].seen ? "present" : "absent", apps[a].mdt, kinds[a],
++		    apps[a].segs, apps[a].bytes);
++	}
++	char part[2][20];
++	for (int a = 0; a < 2; a++) {
++		if (apps[a].seen) {
++			snprintf(part[a], sizeof(part[a]), "%s %u+%u %uK", apps[a].show, apps[a].mdt ? 1u : 0u, apps[a].segs,
++			    (apps[a].bytes + 1023) / 1024);
++		} else {
++			snprintf(part[a], sizeof(part[a]), "%s -", apps[a].show);
++		}
++	}
++	snprintf(fpc_files, sizeof(fpc_files), "%s %s", part[0], part[1]);
++}
++
++static void
++fpc_lookup_step(void)
++{
++	static const struct { const char *name, *tag; } apps[] = { { "fpcsgt", "f" }, { "goodixfp", "g" } };
++	size_t used = 0;
++	for (unsigned i = 0; i < sizeof(apps) / sizeof(apps[0]); i++) {
++		uint64_t r[3] = { ~0ull, ~0ull, ~0ull }, pa = 0;
++		fpc_status("FPC: calling TrustZone: lookup %s", apps[i].name);
++		printf("FPC: calling TrustZone: QSEOS_APP_LOOKUP \"%s\" (smc 0x72000103, arginfo 0x22)\n", apps[i].name);
++		fpc_sleep_ms(1500);             /* the overlay redraws once a second: the photo shows the call */
++		int64_t x0 = sagit_qsee_app_lookup(apps[i].name, r, &pa);
++		printf("FPC: TrustZone returned %lld: result %#llx type %#llx data %#llx (name at %#llx)\n",
++		    x0, r[0], r[1], r[2], pa);
++		/* "f 0 ffffffff": x0, then the result (0xffffffff: not loaded; 0 with type ee01: loaded, id) */
++		char id[24] = "";
++		if (r[1] == 0xee01) {
++			snprintf(id, sizeof(id), " id%llu", r[2]);
++		}
++		used += (size_t)snprintf(fpc_tz + used, sizeof(fpc_tz) - MIN(used, sizeof(fpc_tz)), "%s%s %lld %llx%s",
++		    i ? " " : "", apps[i].tag, x0, r[0] & 0xffffffffull, id);
++		if (used >= sizeof(fpc_tz)) {
++			break;
++		}
++	}
++	fpc_status("done");
++}
++
++static void
++fpc_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	unsigned at = 240;
++	(void)PE_parse_boot_argn("sagit_fpc_at", &at, sizeof(at));
++	at = MAX(at, 30u);
++	clock_sec_t sec;
++	clock_nsec_t nsec;
++	clock_get_system_nanotime(&sec, &nsec);
++	fpc_status("waits until %u s", at);
++	if (sec < at) {
++		fpc_sleep_ms((unsigned)(at - sec) * 1000);
++	}
++	fpc_buf = kalloc_data(FPC_BLOCK, Z_WAITOK | Z_ZERO);
++	if (fpc_buf == NULL) {
++		fpc_status("no memory");
++		return;
++	}
++	fpc_status("reading modem (read only)");
++	fpc_files_step();
++	fpc_lookup_step();
++}
++
++void
++sagit_fpc_start(void)
++{
++	int on = 0;
++	(void)PE_parse_boot_argn("sagit_fpc", &on, sizeof(on));
++	fpc_on = on == 1;
++	if (!fpc_on) {
++		return;
++	}
++	thread_t t;
++	if (kernel_thread_start(fpc_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	} else {
++		fpc_status("no thread");
++	}
++}
++
++/* The overlay's FPC row; false while sagit_fpc is off. */
++bool
++sagit_fpc_line(char *line, size_t size)
++{
++	if (fpc_on != 1) {
++		return false;
++	}
++	if (strncmp(fpc_state, "FPC: calling", 12) == 0) {
++		snprintf(line, size, "%s", fpc_state);
++	} else {
++		snprintf(line, size, "FPC %s | %s | %s", fpc_state, fpc_files[0] ? fpc_files : "-", fpc_tz[0] ? fpc_tz : "-");
++	}
++	return true;
++}
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 2bd5a28..99d14f9 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -385,7 +385,14 @@ sagit_gpu_cpu_cap(void)
+ 	/* only the SoC limit counts here (GPU limit 100 C); a failed read keeps the lower cap */
+ 	int t = sagit_gpu_heat(why, sizeof(why), 1000, (hot ? SAGIT_CAP_CALM_C : SAGIT_CAP_HOT_C) * 10);
+ 	hot = t != 0;
+-	return hot ? SAGIT_CAP_1132 : SAGIT_CAP_1497;
++	/* Owner, 2026-12-10 (Job 1f): 1728 MHz while live; sagit_livecpu=1497 brings back 0257's cap. */
++	static int live = -1;
++	if (live < 0) {
++		int mhz = 1728;
++		(void)PE_parse_boot_argn("sagit_livecpu", &mhz, sizeof(mhz));
++		live = mhz == 1497 ? SAGIT_CAP_1497 : SAGIT_CAP_1728;
++	}
++	return hot ? SAGIT_CAP_1132 : live;
+ }
+ 
+ bool
+@@ -1407,10 +1414,28 @@ emit_blit(uint32_t op, uint32_t sfmt, uint64_t src, uint32_t spitch, uint32_t sw
+  * INTERRUPTED (1: call again with x0 = 1, x6 as returned) or
+  * EBUSY (-12: retry later). Returns x0 (0 = ok); *r1 = x1.
+  */
++static LCK_GRP_DECLARE(sagit_scm_grp, "sagit scm");
++static LCK_MTX_DECLARE(sagit_scm_lock, &sagit_scm_grp);        /* one secure call at a time: the GPU's PAS calls, Job 4's lookups */
++static int64_t scm_call_fn(uint64_t fn, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t r[3]);
++
+ static int64_t
+ scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1)
+ {
+-	uint64_t fn = (1ull << 30) | (2ull << 24) | ((uint64_t)svc << 8) | cmd;
++	uint64_t r[3] = { ~0ull, ~0ull, ~0ull };
++	int64_t ret = scm_call_fn((1ull << 30) | (2ull << 24) | ((uint64_t)svc << 8) | cmd, arginfo, a, b, c, r);
++	if (r1) {
++		*r1 = r[0];
++	}
++	return ret;
++}
++
++/* Any owner: fn is the full SMC64 function id; r = x1, x2, x3 (qcom scm_call2: desc->ret[0..2]). */
++static int64_t
++scm_call_fn(uint64_t fn, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t r[3])
++{
++	lck_mtx_lock(&sagit_scm_lock);
++	int64_t ret = -1;
++	uint64_t *r1 = &r[0];
+ 	if (sagit_gpuscm_fake_pa) {                     /* VM only */
+ 		volatile uint32_t *m = (volatile uint32_t *)ml_io_map(sagit_gpuscm_fake_pa, 0x1000);
+ 		const uint64_t v[5] = { fn, arginfo, a, b, c };
+@@ -1427,8 +1452,9 @@ scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, u
+ 			delay(100);
+ 		}
+ 		*r1 = m[1];
+-		int64_t ret = m[0] == 2 ? (int32_t)m[12] : -1;
++		ret = m[0] == 2 ? (int32_t)m[12] : -1;
+ 		m[0] = 0;
++		lck_mtx_unlock(&sagit_scm_lock);
+ 		return ret;
+ 	}
+ 	for (int busy = 0;; busy++) {
+@@ -1445,15 +1471,51 @@ scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, u
+ 			a6 = x6;
+ 		} while (x0 == 1);
+ 		if ((int64_t)x0 != -12 || busy >= 20) {
+-			if (r1) {
+-				*r1 = x1;
+-			}
++			r[0] = x1;
++			r[1] = x2;
++			r[2] = x3;
++			lck_mtx_unlock(&sagit_scm_lock);
+ 			return (int64_t)x0;
+ 		}
+ 		delay(30000);
+ 	}
+ }
+ 
++/*
++ * Job 4 (owner, 2026-12-10, center pad via the stock trusted app): QSEOS_APP_LOOKUP_COMMAND as
++ * qseecom's ARMv8 path makes it (msm-4.4 qseecom.c, qseecomi.h): TZ_OS_APP_LOOKUP_ID = owner
++ * QSEE OS (50), service app manager (1), function 3; arginfo TZ_OS_APP_LOOKUP_ID_PARAM_ID 0x22
++ * (a read-write buffer, a value): the physical address of a zeroed page holding the name, and
++ * strlen(name). It only asks whether the app is loaded; nothing is loaded or started. r = result
++ * (0 success, 0xffffffff failure: not loaded), resp_type (0xee01: an app id follows), data.
++ */
++int64_t sagit_qsee_app_lookup(const char *name, uint64_t r[3], uint64_t *buf_pa);
++
++int64_t
++sagit_qsee_app_lookup(const char *name, uint64_t r[3], uint64_t *buf_pa)
++{
++	static vm_offset_t va;
++	static uint64_t pa;
++	size_t n = strlen(name);
++	if (pa == 0) {
++		/* below 4 GB like qseecom's buffers on 32-bit TZ paths; any page if none is free there */
++		if (kmem_alloc_contig(kernel_map, &va, PAGE_SIZE, PAGE_MASK, (ppnum_t)atop_64(0x100000000ull) - 1, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++			pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va));
++		} else {
++			pa = gpu_page(&va);
++		}
++	}
++	*buf_pa = pa;
++	if (pa == 0 || n == 0 || n >= 64) {
++		return -1000;
++	}
++	bzero((void *)va, PAGE_SIZE);
++	memcpy((void *)va, name, n);
++	flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);  /* to memory, as qseecom's dmac_flush_range */
++	return scm_call_fn((1ull << 30) | (50ull << 24) | (1ull << 8) | 3, 0x22, pa, n, 0, r);
++}
++
+ /* ELF32 program header */
+ struct zap_phdr {
+ 	uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
+@@ -2829,6 +2891,138 @@ smmu_report(void)
+ 	wr(cb, 0x58, fsr);      /* write-1-to-clear */
+ }
+ 
++/*
++ * Asynchronous renderer submissions (owner, 2026-12-10, Job 1c). sagit_async=0 keeps the
++ * synchronous path of 0257: every submission waited under the VM lock, polled with delay(50),
++ * for its fence and its checks. Now a submission rings the doorbell and returns; the same
++ * checks run on every completed range before sagit_completed_seq moves past it ("reap", VM
++ * lock held): no SMMU fault, no CP fault, the fence never ahead of the last submission, the
++ * ring drained when the GPU is idle. Waiters (selector 14, buffer frees, the presenter, the
++ * IOSurface lock, clock steps) spin 2 ms and then poll. The watchdog: no fence progress for
++ * 4 s with work queued retires the renderer, checked by every waiter and by the service loop
++ * once a second, so a hang is named even when nobody waits.
++ */
++static int g_async = -1;
++static uint64_t sub_count, sub_wait_n, sub_wait_abs, sub_wait_max_abs, sub_idle_n, sub_idle_miss;
++static uint32_t sub_fly_max;
++
++static bool
++renderer_async(void)
++{
++	if (g_async < 0) {
++		int v = 1;
++		(void)PE_parse_boot_argn("sagit_async", &v, sizeof(v));
++		g_async = v != 0;
++	}
++	return g_async;
++}
++
++static inline bool
++seq_done(uint32_t seq)
++{
++	return (int32_t)(__atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) - seq) >= 0;
++}
++
++/* VM lock held. */
++static void
++renderer_reap_locked(void)
++{
++	if (!sagit_renderer_live() || sagit_gpu_dead || g_fence_va == 0) {
++		return;
++	}
++	uint32_t done = __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE);
++	uint64_t now = mach_absolute_time();
++	if (done == g_submit_seq) {
++		g_fence_when = 0;
++		return;
++	}
++	uint32_t fence = fence_now(), hw = 0, irq = 0, rptr = 0;
++	uint32_t fly = g_submit_seq - done;
++	if (fly > sub_fly_max) {
++		sub_fly_max = fly;
++	}
++	if ((int32_t)(fence - done) <= 0) {
++		if (g_fence_when == 0) {
++			g_fence_when = now;
++		} else if (usecs(now - g_fence_when) > 4000000) {
++			rptr = gr(g_gpu, R_CP_RB_RPTR);
++			retire_with(submit_reason, "fence stuck 4 s: done %u, queued %u, RPTR %#x/%#x", done, g_submit_seq, rptr, rb_n);
++		}
++		return;
++	}
++	if ((int32_t)(fence - g_submit_seq) > 0) {
++		retire_with(submit_reason, "fence %u ahead of submit %u", fence, g_submit_seq);
++	} else if (!smmu_clean(g_smmu, "completion")) {
++		/* Named (owner, 2026-12-09 night): the buffer at or next to FAR, read or write. */
++		char what[48];
++		vm_fault_rows(what, sizeof(what));
++		retire_with(submit_reason, "SMMU fault submit %u-%u %c: %s", done + 1, fence,
++		    (smmu_last_fsynr & 0x10u) ? 'W' : 'R', what);
++	} else if (((hw = gr(g_gpu, R_CP_HW_FAULT)) | ((irq = gr(g_gpu, R_CP_INTERRUPT_STATUS)) & 0x3fu)) != 0) {
++		retire_with(submit_reason, "GPU fault in submit %u-%u: CP_HW_FAULT %#x INT %#x", done + 1, fence, hw, irq);
++	} else {
++		if (fence == g_submit_seq) {
++			/* idle: the CP has read the whole ring (it reads ahead, so this holds at the fence) */
++			for (int i = 0; i < 20 && (rptr = gr(g_gpu, R_CP_RB_RPTR)) != rb_n; i++) {
++				delay(50);
++			}
++			if (rptr != rb_n) {
++				retire_with(submit_reason, "ring not drained after submit %u: RPTR %#x/%#x", fence, rptr, rb_n);
++				return;
++			}
++		}
++		__atomic_store_n(&sagit_completed_seq, fence, __ATOMIC_RELEASE);
++		g_fence_when = fence == g_submit_seq ? 0 : now;
++	}
++}
++
++/* VM lock held: true once every submission completed and passed its checks (clock steps). */
++static bool
++renderer_idle_locked(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	for (;;) {
++		renderer_reap_locked();
++		if (!sagit_renderer_live() || sagit_gpu_dead) {
++			return false;
++		}
++		if (seq_done(g_submit_seq)) {
++			sub_idle_n++;
++			return true;
++		}
++		if (mach_absolute_time() > deadline) {
++			sub_idle_miss++;
++			return false;
++		}
++		delay(100);
++	}
++}
++
++/* The overlay's SUB row: the submissions and the waits of the last window. */
++void
++sagit_submit_line(char *line, size_t size)
++{
++	static uint64_t last_at, last_n, last_wn, last_wabs;
++	uint64_t now = mach_absolute_time(), n = sub_count, wn = sub_wait_n, wabs = sub_wait_abs;
++	uint64_t span = last_at ? usecs(now - last_at) : 0;
++	uint32_t fly = g_submit_seq - __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE);
++	if (span == 0) {
++		span = 1;
++	}
++	uint64_t wus = usecs(wabs - last_wabs), mx = usecs(sub_wait_max_abs);
++	snprintf(line, size, "SUB %llu/s fly %u max %u | wait %llu/s %llu ms/s max %llu.%llu | idle %llu/%llu %s",
++	    ((n - last_n) * 1000000 + span / 2) / span, fly, sub_fly_max, ((wn - last_wn) * 1000000 + span / 2) / span,
++	    (wus * 1000 + span / 2) / span,
++	    mx / 1000, mx / 100 % 10, sub_idle_n, sub_idle_miss, renderer_async() ? "async" : "sync");
++	last_at = now;
++	last_n = n;
++	last_wn = wn;
++	last_wabs = wabs;
++	sub_wait_max_abs = 0;
++	sub_fly_max = fly;
++}
++
+ int
+ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ {
+@@ -2848,6 +3042,9 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 		}
+ 	}
+ 	if (sagit_renderer) {
++		if (renderer_async()) {
++			renderer_reap_locked();
++		}
+ 		if (!sagit_renderer_live()) {
+ 			ret = ENXIO;
+ 		} else if (!smmu_clean(g_smmu, "submit")) {
+@@ -2863,6 +3060,20 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 	uint32_t need = 4 * n + 6 + 5;
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
++	if (sagit_renderer && renderer_async()) {
++		/* queued submissions fill the ring: wait for the GPU (reaped, so a hang is named) */
++		clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
++		while (ret == 0 && sagit_renderer_live() && rb_free() < need) {
++			renderer_reap_locked();
++			if (mach_absolute_time() > deadline) {
++				retire_with(submit_reason, "ring full 2 s: done %u, queued %u",
++				    __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE), g_submit_seq);
++				ret = EIO;
++			} else {
++				delay(50);
++			}
++		}
++	}
+ 	while (ret == 0 && g_ready && rb_free() < need) {
+ 		if (mach_absolute_time() > deadline) {
+ 			gpu_hung("submit: ring full");
+@@ -2880,12 +3091,18 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 			emit(ib[i].dwords);
+ 		}
+ 		emit(pkt7(CP_SET_RENDER_MODE, 5)); emit(0); emit(0); emit(0); emit(0); emit(0);
++		bool was_idle = seq_done(g_submit_seq);
+ 		uint32_t seq = ++g_submit_seq;
+ 		emit(pkt7(CP_EVENT_WRITE, 4)); emit(CACHE_FLUSH_TS);
+ 		emit((uint32_t)g_fence_pa); emit((uint32_t)(g_fence_pa >> 32)); emit(seq);
+ 		flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
+ 		gw(g_gpu, R_CP_RB_WPTR, rb_n);
+-		if (sagit_renderer) {
++		sub_count++;
++		if (sagit_renderer && renderer_async()) {
++			if (was_idle) {
++				g_fence_when = mach_absolute_time();    /* the watchdog counts from here */
++			}
++		} else if (sagit_renderer) {
+ 			clock_interval_to_deadline(4, NSEC_PER_SEC, &deadline);
+ 			while (sagit_renderer_live() && !sagit_gpu_dead && mach_absolute_time() < deadline &&
+ 			    fence_now() != seq) {
+@@ -2929,7 +3146,49 @@ sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
+ 		if (!sagit_renderer_live()) {
+ 			return ENXIO;
+ 		}
+-		return (int32_t)(__atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) - seqno) >= 0 ? 0 : ETIMEDOUT;
++		if (seq_done(seqno)) {
++			return 0;
++		}
++		/* Async (Job 1c): spin 2 ms, then poll every ~0.1 ms; every look reaps under the VM lock. */
++		uint64_t t0 = mach_absolute_time(), deadline, spin_until;
++		clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
++		clock_interval_to_deadline(2, NSEC_PER_MSEC, &spin_until);
++		int ret;
++		for (;;) {
++			lck_mtx_lock(&sweet_gpu_vm_lock);
++			bool future = (int32_t)(seqno - g_submit_seq) > 0;
++			if (!future) {
++				renderer_reap_locked();
++			}
++			lck_mtx_unlock(&sweet_gpu_vm_lock);
++			if (!sagit_renderer_live()) {
++				ret = ENXIO;
++				break;
++			}
++			if (seq_done(seqno)) {
++				ret = 0;
++				break;
++			}
++			if (future) {
++				ret = EINVAL;           /* never submitted */
++				break;
++			}
++			uint64_t now = mach_absolute_time();
++			if (now >= deadline) {
++				ret = ETIMEDOUT;
++				break;
++			}
++			if (now > spin_until) {
++				delay(100);
++			}
++		}
++		uint64_t took = mach_absolute_time() - t0;
++		sub_wait_n++;
++		sub_wait_abs += took;
++		if (took > sub_wait_max_abs) {
++			sub_wait_max_abs = took;
++		}
++		return ret;
+ 	}
+ 	if (g_fence_va == 0) {
+ 		return ENXIO;
+@@ -3859,6 +4118,8 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 				printf("SAGIT GPU: renderer stops: %s\n", heat_reason);
+ 				__atomic_store_n(&sagit_gpu_heat_stop, true, __ATOMIC_RELEASE);
+ 				sagit_renderer_retire(heat_reason);
++			} else if (renderer_async() && (renderer_reap_locked(), !sagit_renderer_live())) {
++				/* the watchdog and the completion checks named it (fence stuck 4 s, a fault) */
+ 			} else if (!smmu_clean(smmu, "renderer")) {
+ 				char what[48];
+ 				vm_fault_rows(what, sizeof(what));
+@@ -3870,9 +4131,12 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 			} else if (!__atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) && mach_absolute_time() > claim_by) {
+ 				sagit_renderer_retire("compositor did not submit");
+ 			} else if (frame_seen && !clock_tried) {
+-				clock_tried = true;     /* one clean check after the frame: the only attempt */
+-				a540_raise_clock(gpu);
+-				ladder_since = mach_absolute_time();
++				/* Async: nothing in flight while the clock changes; busy now: next second. */
++				if (renderer_idle_locked(200)) {
++					clock_tried = true;     /* one clean check after the frame: the only attempt */
++					a540_raise_clock(gpu);
++					ladder_since = mach_absolute_time();
++				}
+ 			} else if (clock_tried && __atomic_load_n(&sagit_gpu_clock_high, __ATOMIC_ACQUIRE)) {
+ 				a540_clock_ladder(gpu, &ladder_since);
+ 			} else if (!frame_seen && __atomic_load_n(&render_gpu_frames, __ATOMIC_ACQUIRE) &&
+@@ -4182,6 +4446,9 @@ a540_clock_ladder(vm_offset_t gpu, uint64_t *since)
+ 	if (to == 0) {
+ 		return;
+ 	}
++	if (!renderer_idle_locked(200)) {
++		return;         /* async: the GPU must be idle for a step; the next second tries again */
++	}
+ 	char step[64] = "";
+ 	bool ok = sagit_gpu_clock_step(to, step, sizeof(step));
+ 	uint32_t at = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE), khz = a540_core_khz(gpu);
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 8ae119f..e875caf 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -122,13 +122,16 @@ extern volatile uint32_t sagit_gpu_mhz, sagit_gpu_mv;
+ #define SAGIT_SOC_DOWN_C        70
+ #define SAGIT_GPU_UP_AFTER_S    30
+ /*
+- * gpu.img's Gold cap (owner, 2026-12-09 night, "try 1497 within the heat gates"): 1132 MHz while the
+- * ladder starts the GPU, 1497 MHz while the GPU is live, back to 1132 MHz from SoC 62 C until it is
+- * under 58 C again (8 C below the SoC stop). -1: no cap. Speed indexes of sagit_cpuclk.c.
++ * gpu.img's Gold cap (owner, 2026-12-09 night, "try 1497 within the heat gates"; 2026-12-10, Job 1f:
++ * 1728): 1132 MHz while the ladder starts the GPU, 1728 MHz while the GPU is live (sagit_livecpu=1497:
++ * 1497), back to 1132 MHz from SoC 62 C until it is under 58 C again (8 C below the SoC stop).
++ * -1: no cap. Speed indexes of sagit_cpuclk.c; 1728 MHz is the boot's top (sagit_cpuclk=1728,
++ * passed on the phone in s2c and k17c at the bootloader's 896 mV).
+  */
+ int sagit_gpu_cpu_cap(void);
+ #define SAGIT_CAP_1132          2
+ #define SAGIT_CAP_1497          3
++#define SAGIT_CAP_1728          4
+ #define SAGIT_CAP_HOT_C         62
+ #define SAGIT_CAP_CALM_C        58
+ /*
+@@ -138,6 +141,14 @@ int sagit_gpu_cpu_cap(void);
+  */
+ void sagit_frame_stats_note(const void *v, size_t len);
+ void sagit_frame_lines(char *a, char *b, size_t size);
++/*
++ * Job 1d (owner, 2026-12-10): the dylib may append up to 3 text rows of 68 bytes to selector 20's
++ * counters (GL slot times, its sampler of the render thread); shown while fresh (3 s).
++ * sagit_submit_line: the kernel's own SUB row (submissions, in flight, waits, async or sync).
++ */
++#define SAGIT_FRAME_TEXT_ROWS   3
++unsigned sagit_frame_text_rows(char rows[][68], unsigned max);
++void sagit_submit_line(char *line, size_t size);
+ /*
+  * Heat (owner, 2026-12-09): thermal stops name the hottest sensor (sagit_thermal.c). If V0
+  * stops on heat after the zap loaded, the worker waits below 45 C (GPU off, at most 3 min)
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 1c46add..e7b56f4 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -643,6 +643,7 @@ void sagit_home_line(char *line, size_t size);                  /* sweet_touch.c
+ void sagit_wlan_line(char *line, size_t size);                  /* sagit_info.c */
+ void sagit_rpm_line(char *line, size_t size);                   /* sagit_info.c, read only, late */
+ void sagit_disp_line(char *line, size_t size);
++bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
+ int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);       /* sagit_thermal.c */
+ uint32_t sagit_cpu_mhz(bool *capped);                           /* sagit_cpuclk.c */
+ extern bool sagit_renderer;
+@@ -682,8 +683,8 @@ static void
+ sagit_input_overlay(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+-	char gles[4][68], faults[3][68], frame_a[68], frame_b[68], disp[68], rpm[68];
+-	const char *rows[INPUT_ROWS + 22];
++	char gles[4][68], faults[3][68], frame_a[68], frame_b[68], disp[68], rpm[68], sub[68], dyl[3][68], fpc[68];
++	const char *rows[INPUT_ROWS + 27];
+ 	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1], heat[OV_COLS + 1], wlan[OV_COLS + 1];
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+@@ -720,6 +721,13 @@ sagit_input_overlay(void)
+ 			sagit_frame_lines(frame_a, frame_b, sizeof(frame_a));
+ 			rows[offset++] = frame_a;
+ 			rows[offset++] = frame_b;
++			/* Owner, 2026-12-10 (Job 1c/1d): the submissions and waits, the GL slot times and the sampler. */
++			sagit_submit_line(sub, sizeof(sub));
++			rows[offset++] = sub;
++			n = sagit_frame_text_rows(dyl, 3);
++			for (unsigned i = 0; i < n; i++) {
++				rows[offset++] = dyl[i];
++			}
+ 		}
+ 		(void)state;
+ 		(void)wires;
+@@ -748,6 +756,10 @@ sagit_input_overlay(void)
+ 			sagit_rpm_line(rpm, sizeof(rpm));
+ 			rows[offset++] = disp;
+ 			rows[offset++] = rpm;
++			/* Owner, 2026-12-10 (Job 4): the center pad's trusted app, read-only probe from 240 s. */
++			if (sagit_fpc_line(fpc, sizeof(fpc))) {
++				rows[offset++] = fpc;
++			}
+ 		}
+ 	}
+ 	lck_mtx_lock(&sagit_input_trace_lock);
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index d1d7404..be372a7 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -60,6 +60,7 @@ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_perf_init(void);
++extern void sagit_fpc_start(void);           /* sagit_fpc.c, Job 4: off unless sagit_fpc=1 */
+ extern void sweet_gpu_init(void);
+ extern void sweet_touch_init(void);
+ extern void sailfish_wlan_init(void);
+@@ -404,6 +405,59 @@ ufs_find_partition(const char *want)
+ 	return ENOENT;
+ }
+ 
++/*
++ * SAGIT, Job 4 (owner, 2026-12-10, "read-only access to the trustlet/firmware partitions only"):
++ * read blocks of a GPT partition on another LUN (the center pad's trusted app in the modem
++ * partition, sagit_fpc.c). The same READ(10) path and write gate, under the same lock; su.lun
++ * and the root partition's location are switched for these commands only and restored before
++ * the lock is released, so the root's I/O never sees them. block and count in 4 KiB device
++ * blocks of that partition; *nblocks gets its size.
++ */
++int sweet_ufs_part_read(uint8_t lun, const char *part, uint64_t block, uint32_t count, void *out, uint64_t *nblocks);
++
++int
++sweet_ufs_part_read(uint8_t lun, const char *part, uint64_t block, uint32_t count, void *out, uint64_t *nblocks)
++{
++	static uint8_t cached_lun = 0xff;
++	static char cached_part[37];
++	static uint64_t cached_first, cached_n;
++	if (!su.ready || lun > 7 || part == NULL || strlen(part) > 36 || count == 0 ||
++	    count > BOUNCE_SIZE / UFS_BLOCK) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	uint8_t root_lun = su.lun;
++	uint64_t root_first = su.first_block, root_n = su.nblocks;
++	int error = 0;
++	su.lun = lun;
++	if (cached_lun != lun || strcmp(cached_part, part) != 0) {
++		error = ufs_find_partition(part);
++		if (error == 0) {
++			cached_lun = lun;
++			strlcpy(cached_part, part, sizeof(cached_part));
++			cached_first = su.first_block;
++			cached_n = su.nblocks;
++		}
++		su.first_block = root_first;
++		su.nblocks = root_n;
++	}
++	if (error == 0 && (block >= cached_n || count > cached_n - block)) {
++		error = EINVAL;
++	}
++	if (error == 0) {
++		error = ufs_read_blocks(cached_first + block, count);
++	}
++	if (error == 0) {
++		memcpy(out, (const void *)(su.dma + DMA_BOUNCE), (size_t)count * UFS_BLOCK);
++		if (nblocks) {
++			*nblocks = cached_n;
++		}
++	}
++	su.lun = root_lun;
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return error;
++}
++
+ static int
+ ufs_take_over_host(void)
+ {
+@@ -921,6 +975,7 @@ sweet_ufs_init(bool probe_only)
+ 	sweet_touch_init();
+ 	sweet_usb_probe();
+ 	sweet_perf_init();
++	sagit_fpc_start();
+ 	sweet_gpu_init();
+ 	sailfish_wlan_init();
+ 	return 0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 34d770e..4cce8db 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -455,18 +455,54 @@ renderer_account(uint64_t now, uint64_t draw_ns, bool gpu)
+  */
+ static uint32_t frame_dylib[16], frame_dylib_n;
+ static uint64_t frame_dylib_at;
++/* Job 1d (owner, 2026-12-10): after the 64 bytes of counters, up to 3 text rows of 68 bytes. */
++static char frame_text[SAGIT_FRAME_TEXT_ROWS][68];
++static uint32_t frame_text_n;
+ 
+ extern "C" void
+ sagit_frame_stats_note(const void *v, size_t len)
+ {
+-	if (v == NULL || len < 12 || len > sizeof(frame_dylib) || (len & 3)) {
++	if (v == NULL || len < 12 || (len & 3)) {
+ 		return;
+ 	}
+-	memcpy(frame_dylib, v, len);
+-	__atomic_store_n(&frame_dylib_n, (uint32_t)(len / 4), __ATOMIC_RELEASE);
++	size_t nums = len, rows = 0;
++	if (len > sizeof(frame_dylib)) {
++		rows = (len - sizeof(frame_dylib)) / 68;
++		if (rows == 0 || rows > SAGIT_FRAME_TEXT_ROWS || len != sizeof(frame_dylib) + rows * 68) {
++			return;
++		}
++		nums = sizeof(frame_dylib);
++	}
++	memcpy(frame_dylib, v, nums);
++	for (size_t r = 0; r < rows; r++) {
++		const char *t = (const char *)v + sizeof(frame_dylib) + r * 68;
++		size_t i = 0;
++		for (; i < 67 && t[i] != 0; i++) {
++			frame_text[r][i] = t[i] >= 0x20 && t[i] < 0x7f ? t[i] : '?';
++		}
++		frame_text[r][i] = 0;
++	}
++	__atomic_store_n(&frame_text_n, (uint32_t)rows, __ATOMIC_RELEASE);
++	__atomic_store_n(&frame_dylib_n, (uint32_t)(nums / 4), __ATOMIC_RELEASE);
+ 	__atomic_store_n(&frame_dylib_at, mach_absolute_time(), __ATOMIC_RELEASE);
+ }
+ 
++/* The dylib's text rows of its last report, while it is fresh (3 s). */
++extern "C" unsigned
++sagit_frame_text_rows(char rows[][68], unsigned max)
++{
++	uint64_t at = __atomic_load_n(&frame_dylib_at, __ATOMIC_ACQUIRE), ns = ~0ull;
++	if (at) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - at, &ns);
++	}
++	unsigned n = ns > 3 * NSEC_PER_SEC ? 0 : MIN(__atomic_load_n(&frame_text_n, __ATOMIC_ACQUIRE), max);
++	for (unsigned r = 0; r < n; r++) {
++		memcpy(rows[r], frame_text[r], 68);
++		rows[r][67] = 0;
++	}
++	return n;
++}
++
+ /*
+  * a: where backboardd's last second went, in ms per second: ca = outside the GL paths below
+  * (CoreAnimation, the rest of GL, idle), gpu = glFinish (the GPU's work and its wait), drw = draws,
+@@ -1371,13 +1407,26 @@ AppleCLCD::present(const uint8_t *rec)
+ 				}
+ 			}
+ 		} else if (src != 0 && bpe == 4 && fScaled) {
++			uint32_t fence = sagit_renderer ? __atomic_exchange_n(&s->rendererFence, 0, __ATOMIC_ACQ_REL) : 0;
++			if (fence != 0 && sweet_gpu_wait(fence, 250) != 0) {
++				/*
++				 * Async submissions (Job 1c): the frame isn't finished (or the renderer
++				 * stopped). Keep the panel's last frame; the fallback redraws it.
++				 */
++				static uint32_t unfinished;
++				if (unfinished++ < 8) {
++					IOLog("SWEET FB: surface %u: GPU frame %u not finished, not shown\n", id, fence);
++				}
++				s->release();
++				continue;
++			}
+ 			copied = true;
+-			if (sagit_renderer && __atomic_exchange_n(&s->rendererFence, 0, __ATOMIC_ACQ_REL)) {
++			if (fence != 0) {
+ 				rendered = true;
+ 				/*
+ 				 * The GPU wrote memory, not this cached alias: drop the lines an
+ 				 * earlier copy left, or the panel shows parts of an older frame
+-				 * (gpufix 2026-12-09). The submit already waited for its fence.
++				 * (gpufix 2026-12-09). Its fence has passed (waited above).
+ 				 */
+ 				flush_dcache64((addr64_t)(src + s->offset + (uint64_t)sy * s->bytesPerRow),
+ 				    (unsigned)((uint64_t)h * s->bytesPerRow), FALSE);
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index d59a221..2cef92a 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -777,6 +777,7 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 		b->used = true;
+ 		if (fRenderer && b->surface && (handles[i] >> 31)) {
+ 			__atomic_store_n(&b->surface->rendererFence, seq, __ATOMIC_RELEASE);
++			__atomic_store_n(&b->surface->gpuWriteSeq, seq, __ATOMIC_RELEASE);
+ 		}
+ 	}
+ 	*seqOut = seq;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 53cbaad..2e2b3d7 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -30,6 +30,7 @@
+  * ignored (logged once per selector).
+  */
+ #include "SweetSurface.h"
++#include "../../../bsd/dev/sweet_gpu.h"
+ 
+ extern "C" void sweet_user_backtrace(const char *tag);   /* osfmk/kern/exception.c */
+ #define SWEET_FMT(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
+@@ -929,6 +930,11 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	/* Async GPU submissions (Job 1c): a CPU reader waits until the GPU finished writing it. */
++	uint32_t w = __atomic_load_n(&s->gpuWriteSeq, __ATOMIC_ACQUIRE);
++	if (sagit_renderer && w != 0) {
++		(void)sweet_gpu_wait(w, 250);
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 4610f4a..e4f90b1 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -30,6 +30,7 @@ class SweetSurface : public OSObject {
+ public:
+ 	uint32_t id;
+ 	uint32_t rendererFence;
++	uint32_t gpuWriteSeq;           /* last GPU submission writing it; the IOSurface lock waits for it (async, Job 1c) */
+ 	uint32_t width, height, bytesPerRow, offset, pixelFormat, allocSize;
+ 	uint16_t bytesPerElement;
+ 	uint8_t  elementWidth, elementHeight;
+-- 
+2.53.0
+
