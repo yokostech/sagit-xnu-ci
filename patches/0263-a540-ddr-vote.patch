@@ -1,0 +1,231 @@
+From 2ad7857ecdba2f91e0f5830e248f20e488b3ffe5 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 08:46:09 +0100
+Subject: [PATCH] SAGIT: GPU bus votes through the RPM over GLINK (MSM8998
+ message RAM and doorbell), boot-arg sagit_ddrvote=1, off by default; state on
+ the compact strip
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/sweet_perf.c |   4 ++
+ bsd/dev/sweet_rpm.c  | 124 ++++++++++++++++++++++++++++++++++++-------
+ 2 files changed, 110 insertions(+), 18 deletions(-)
+
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 6c39d10..e3bb8d9 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -627,6 +627,8 @@ extern void sagit_overlay_compact(const char *const *lines, uint32_t count);
+ uint32_t sagit_rlevel(void);
+ int sagit_rlevel_kept(void);
+ unsigned sagit_crash_count(void);
++const char *sagit_ddr_line(void);       /* sweet_rpm.c */
++void sagit_ddrvote_start(void);
+ bool sagit_renderer_live(void);
+ extern volatile uint32_t sagit_gpu_mhz;
+ /*
+@@ -765,6 +767,7 @@ ov_compact(const char *extra2)
+ 	in.up_s = (uint32_t)sec;
+ 	in.last_key = key;
+ 	in.extra2 = extra2;
++	in.extra1 = sagit_ddr_line();          /* NULL unless sagit_ddrvote=1 */
+ 	char rows[SAGIT_STATUS_ROWS][SAGIT_STATUS_COLS + 1];
+ 	unsigned n = sagit_status_format(&in, rows);
+ 	const char *lines[SAGIT_STATUS_ROWS] = {rows[0], rows[1]};
+@@ -1008,6 +1011,7 @@ sweet_perf_init(void)
+ 	    kernel_thread_start(sagit_top_thread, (void *)(uintptr_t)top, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	sagit_ddrvote_start();                  /* GPU bus votes through the RPM, only with sagit_ddrvote=1 */
+ 	(void)PE_parse_boot_argn("sweetperf", &enabled, sizeof(enabled));
+ 	if (!enabled) {
+ 		return;
+diff --git a/bsd/dev/sweet_rpm.c b/bsd/dev/sweet_rpm.c
+index 2433a0a..c666e59 100644
+--- a/bsd/dev/sweet_rpm.c
++++ b/bsd/dev/sweet_rpm.c
+@@ -57,6 +57,10 @@ struct rpm_fifo {
+ 	uint32_t len;
+ };
+ 
++/* MSM8996 by default; sagit_ddrvote_start() switches to MSM8998 (mainline msm8998.dtsi: rpm_msg_ram
++ * 0x778000 size 0x7000, apcs_glb 0x17911000, IPC at +8 bit 0). */
++static uint32_t rpm_ram_pa = RPM_MSGRAM_PA, rpm_ram_size = RPM_MSGRAM_SIZE, rpm_ipc_pa = RPM_IPC_PA, rpm_ipc_off = 0x10;
++
+ static struct {
+ 	struct rpm_fifo tx, rx;
+ 	vm_offset_t ipc;
+@@ -96,7 +100,7 @@ static void
+ rpm_kick(void)
+ {
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	*(volatile uint32_t *)(rpm.ipc + 0x10) = 1u;
++	*(volatile uint32_t *)(rpm.ipc + rpm_ipc_off) = 1u;
+ }
+ 
+ /* n is a multiple of 4; the message is padded to 8 bytes. */
+@@ -253,13 +257,13 @@ rpm_open(void)
+ 		return true;
+ 	}
+ 	if (!rpm.mapped) {
+-		vm_offset_t ram = ml_io_map(RPM_MSGRAM_PA, RPM_MSGRAM_SIZE);
+-		rpm.ipc = ml_io_map(RPM_IPC_PA, 0x1000);
++		vm_offset_t ram = ml_io_map(rpm_ram_pa, rpm_ram_size);
++		rpm.ipc = ml_io_map(rpm_ipc_pa, 0x1000);
+ 		if (!ram || !rpm.ipc) {
+ 			printf("SWEET RPM: MMIO mapping failed\n");
+ 			return false;
+ 		}
+-		volatile uint32_t *toc = (volatile uint32_t *)(ram + RPM_MSGRAM_SIZE - 256);
++		volatile uint32_t *toc = (volatile uint32_t *)(ram + rpm_ram_size - 256);
+ 		uint32_t count = toc[1];
+ 		if (toc[0] != RPM_TOC_MAGIC || count > 20) {
+ 			printf("SWEET RPM: bad TOC magic %#x count %u\n", toc[0], count);
+@@ -268,7 +272,7 @@ rpm_open(void)
+ 		for (uint32_t i = 0; i < count; i++) {
+ 			uint32_t id = toc[2 + 3 * i], off = toc[3 + 3 * i], size = toc[4 + 3 * i];
+ 			struct rpm_fifo *f = id == RPM_FIFO_AP2R ? &rpm.tx : id == RPM_FIFO_R2AP ? &rpm.rx : NULL;
+-			if (f == NULL || off + size > RPM_MSGRAM_SIZE || (size & 3u)) {
++			if (f == NULL || off + size > rpm_ram_size || (size & 3u)) {
+ 				continue;
+ 			}
+ 			f->tail = (volatile uint32_t *)(ram + off);
+@@ -301,26 +305,21 @@ rpm_open(void)
+  * without "err".
+  */
+ static bool
+-rpm_request(const char *what, uint32_t set, uint32_t type, uint32_t id, const uint32_t *kv, unsigned nkvp)
++rpm_request_kv(const char *what, uint32_t set, uint32_t type, uint32_t id, const uint32_t *kvw, unsigned nwords)
+ {
+-	if (!rpm_open()) {
++	if (nwords > 12 || !rpm_open()) {
+ 		return false;
+ 	}
+ 	uint32_t msg = ++rpm.msg_id;
+-	uint32_t w[11 + 3 * 4] = {
++	uint32_t w[11 + 12] = {
+ 		CMD_TX_DATA | (RPM_LCID << 16), 0, 0, 0,        /* chunk set below */
+-		0x00716572u, 20u + 12u * nkvp,                  /* "req", length */
+-		msg, set, type, id, 12u * nkvp,
++		0x00716572u, 20u + 4u * nwords,                 /* "req", length */
++		msg, set, type, id, 4u * nwords,
+ 	};
+-	if (nkvp > 4) {
+-		return false;
+-	}
+-	for (unsigned k = 0; k < nkvp; k++) {
+-		w[11 + 3 * k] = kv[2 * k];
+-		w[12 + 3 * k] = 4u;
+-		w[13 + 3 * k] = kv[2 * k + 1];
++	for (unsigned k = 0; k < nwords; k++) {
++		w[11 + k] = kvw[k];
+ 	}
+-	uint32_t bytes = (11u + 3u * nkvp) * 4u;
++	uint32_t bytes = (11u + nwords) * 4u;
+ 	w[2] = bytes - 16u;
+ 	rpm.resp_ready = false;
+ 	if (!rpm_send(w, bytes)) {
+@@ -348,6 +347,22 @@ rpm_request(const char *what, uint32_t set, uint32_t type, uint32_t id, const ui
+ 	return acked && !err;
+ }
+ 
++/* nkvp {key, 4, value} records */
++static bool
++rpm_request(const char *what, uint32_t set, uint32_t type, uint32_t id, const uint32_t *kv, unsigned nkvp)
++{
++	uint32_t w[12];
++	if (nkvp > 4) {
++		return false;
++	}
++	for (unsigned k = 0; k < nkvp; k++) {
++		w[3 * k] = kv[2 * k];
++		w[3 * k + 1] = 4u;
++		w[3 * k + 2] = kv[2 * k + 1];
++	}
++	return rpm_request_kv(what, set, type, id, w, 3u * nkvp);
++}
++
+ /* Vote PM8994 LDOn on at uv in the active set. */
+ bool
+ sweet_rpm_ldoa(unsigned ldo, uint32_t uv)
+@@ -516,4 +531,77 @@ sweet_rpm_clk_scaling(void)
+ 	printf("SWEET RPM: clock scaling on: %s\n", ok ? "ok" : "FAILED");
+ 	return ok;
+ }
++
++/*
++ * SAGIT (MSM8998) GPU bus votes (owner YES 2026-12-10/11; boot-arg sagit_ddrvote=1, off by default).
++ * As stock's msm_bus rpm-smd client: master GFX3D (ICBID 6) "bmas" and slave EBI (ICBID 0) "bslv",
++ * key "bw", 64-bit bytes/s, plus the BIMC clock "clk2" 0 in kHz (bw / 8-byte bus), active set only.
++ * 342 MHz -> 6.1 GB/s, 414 -> 8.1 GB/s, GPU off -> 0. The RPM's clock-scaling switch is NOT touched
++ * (it needs a full clock handoff), so an acked vote may still be ignored by the RPM (GUESS).
++ * Any failure: one try to vote 0, then no further vote this boot.
++ */
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++extern volatile uint32_t sagit_gpu_mhz;
++static const char *volatile ddr_line;
++
++const char *
++sagit_ddr_line(void)
++{
++	return ddr_line;
++}
++
++static bool
++ddr_vote(uint64_t bw)
++{
++	uint32_t kv_bw[4] = {0x00007762u, 8u, (uint32_t)bw, (uint32_t)(bw >> 32)};     /* "bw", 8 bytes */
++	uint32_t kv_clk[3] = {0x007a484bu, 4u, (uint32_t)(bw / 8u / 1000u)};          /* "KHz " */
++	lck_mtx_lock(&sweet_rpm_lock);
++	bool ok = rpm_request_kv("bmas gfx3d", 0, 0x73616d62u, 6, kv_bw, 4) &&
++	    rpm_request_kv("bslv ebi", 0, 0x766c7362u, 0, kv_bw, 4) &&
++	    rpm_request_kv("clk2 bimc", 0, 0x326b6c63u, 0, kv_clk, 3);
++	lck_mtx_unlock(&sweet_rpm_lock);
++	printf("SAGIT RPM: GPU bus vote %llu B/s, BIMC %u kHz: %s\n", bw, kv_clk[2], ok ? "acked" : "FAILED");
++	return ok;
++}
++
++static void
++ddr_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t cur = 0;
++	for (;;) {
++		uint32_t mhz = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE);
++		uint64_t want = mhz >= 414 ? 8100000000ull : mhz >= 342 ? 6100000000ull : 0;
++		if (want != cur) {
++			if (!ddr_vote(want)) {
++				bool undone = (cur == 0 && want == 0) || ddr_vote(0);
++				ddr_line = undone ? "DDR err, no vote" : "DDR err, undo failed";
++				return;
++			}
++			cur = want;
++			ddr_line = want == 8100000000ull ? "DDR 8.1G" : want ? "DDR 6.1G" : "DDR 0";
++		}
++		delay(500 * 1000);
++	}
++}
++
++void
++sagit_ddrvote_start(void)
++{
++	int v = 0;
++	if (!PE_parse_boot_argn("sagit_ddrvote", &v, sizeof(v)) || v != 1) {
++		return;
++	}
++	rpm_ram_pa = 0x00778000u;
++	rpm_ram_size = 0x7000u;
++	rpm_ipc_pa = 0x17911000u;
++	rpm_ipc_off = 0x8u;
++	ddr_line = "DDR wait";
++	thread_t t;
++	if (kernel_thread_start(ddr_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	} else {
++		ddr_line = "DDR err, no thread";
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+-- 
+2.53.0
+
