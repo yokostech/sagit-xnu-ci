@@ -1,0 +1,1059 @@
+From 23c54790fb15f5b355ebf53049bd1c3a6349d6af Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 02:33:00 +0100
+Subject: [PATCH] Drive IOMobileFramebuffer from the inherited display and
+ latch QSEED3 scanout
+
+---
+ bsd/dev/sweet_keys.c                  |   3 +
+ bsd/dev/sweet_perf.c                  |  13 +-
+ iokit/Kernel/arm/SagitPanel.h         | 367 ++++++++++++++++++++++++++
+ iokit/Kernel/arm/SagitScan.h          | 260 ++++++++++++++++++
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  96 ++++++-
+ iokit/Kernel/arm/SweetSurface.cpp     |  60 +++++
+ iokit/Kernel/arm/SweetSurface.h       |   3 +
+ 7 files changed, 788 insertions(+), 14 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitPanel.h
+ create mode 100644 iokit/Kernel/arm/SagitScan.h
+
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 020e6f0..5d2c928 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -33,6 +33,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+ extern void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
++extern void sagit_scan_rescue(void);
+ extern void sagit_overlay_toggle(void);         /* sweet_perf.c */
+ void sweet_keys_init(void);
+ bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+@@ -641,6 +642,8 @@ keys_thread(void *arg, wait_result_t result)
+ 		if (now[1]) {
+ 			if (++volup_polls == 100) {
+ 				sagit_overlay_toggle();
++			} else if (volup_polls == 250) {
++				sagit_scan_rescue(); /* 5 s: inherited scanout for this boot */
+ 			}
+ 		} else {
+ 			volup_polls = 0;
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index e3bb8d9..973c17d 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -658,6 +658,7 @@ void sagit_home_line(char *line, size_t size);                  /* sweet_touch.c
+ void sagit_wlan_line(char *line, size_t size);                  /* sagit_info.c */
+ void sagit_rpm_line(char *line, size_t size);                   /* sagit_info.c, read only, late */
+ void sagit_disp_line(char *line, size_t size);
++void sagit_scan_line(char *out, size_t size, bool full);
+ bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
+ int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);       /* sagit_thermal.c */
+ uint32_t sagit_cpu_mhz(bool *capped);                           /* sagit_cpuclk.c */
+@@ -767,7 +768,11 @@ ov_compact(const char *extra2)
+ 	in.up_s = (uint32_t)sec;
+ 	in.last_key = key;
+ 	in.extra2 = extra2;
+-	in.extra1 = sagit_ddr_line();          /* NULL unless sagit_ddrvote=1 */
++	char raster[20], summary[40];
++	sagit_scan_line(raster, sizeof(raster), false);
++	const char *ddr = sagit_ddr_line();
++	snprintf(summary, sizeof(summary), "%s%s%s", raster, ddr ? " " : "", ddr ? ddr : "");
++	in.extra1 = summary;
+ 	char rows[SAGIT_STATUS_ROWS][SAGIT_STATUS_COLS + 1];
+ 	unsigned n = sagit_status_format(&in, rows);
+ 	const char *lines[SAGIT_STATUS_ROWS] = {rows[0], rows[1]};
+@@ -799,7 +804,8 @@ sagit_input_overlay_full(void)
+ 	/* Owner, 2026-12-10 (Job 1): the renderer rows of the last live second, shown frozen after a life ends. */
+ 	static char keep_frame[68], keep_sub[68], keep_dyl[3][68];
+ 	static unsigned keep_dyl_n;
+-	const char *rows[INPUT_ROWS + 38];
++	const char *rows[INPUT_ROWS + 52];
++	char raster[68];
+ 	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1], heat[OV_COLS + 1], wlan[OV_COLS + 1];
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+@@ -905,6 +911,8 @@ sagit_input_overlay_full(void)
+ 			}
+ 		}
+ 	}
++	sagit_scan_line(raster, sizeof(raster), true);
++	rows[offset++] = raster;
+ 	lck_mtx_lock(&sagit_input_trace_lock);
+ 	uint32_t n = MIN(input_seq, INPUT_ROWS);
+ 	for (uint32_t i = 0; i < n; ++i) {
+@@ -941,6 +949,7 @@ sagit_overlay_show(uint64_t drew10, uint64_t shown10, uint64_t copy_us)
+ 	for (int r = 0; r < OV_ROWS; r++) {
+ 		rows[r] = text[r];
+ 	}
++	sagit_scan_line(text[OV_ROWS - 1], sizeof(text[0]), true);
+ 	sagit_overlay(rows, OV_ROWS);
+ }
+ 
+diff --git a/iokit/Kernel/arm/SagitPanel.h b/iokit/Kernel/arm/SagitPanel.h
+new file mode 100644
+index 0000000..43af311
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitPanel.h
+@@ -0,0 +1,367 @@
++/*
++ * Included by SweetFramebuffer.cpp. sagit_scan bit 0 selects panel timing,
++ * bit 1 enables QSEED3, bit 2 permits direct CPU IOSurfaces. Every path
++ * can return to the inherited console. No code here changes clocks.
++ */
++extern "C" bool sweet_spi_attach(uint32_t, bool, void (*)(void *), void *);
++extern "C" void sweet_spi_mask(uint32_t, bool);
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
++extern "C" void sagit_overlay_alert(void);
++extern "C" void sagit_scan_line(char *, size_t, bool);
++extern "C" void sagit_scan_rescue(void);
++
++struct ScanIO {
++	uintptr_t base;
++	uint32_t read(unsigned off) { return *(volatile uint32_t *)(base + off); }
++	void write(unsigned off, uint32_t value) { *(volatile uint32_t *)(base + off) = value; }
++	void barrier() {
++#ifdef SAGIT_SCAN_HOST
++		__atomic_thread_fence(__ATOMIC_SEQ_CST);
++#else
++		__asm__ volatile ("dsb sy" ::: "memory");
++#endif
++	}
++};
++
++static struct {
++	ScanIO io;
++	SagitScan::Plan plan;
++	SagitScan::Cadence cadence;
++	IOInterruptEventSource *source;
++	SweetSurface *front[2];
++	uint64_t stamp, lastSent, submitted, started, minIRQ;
++	uint32_t mask, saved, count, spurious, reason;
++	bool sync, masked, inFlight, allowSlots;
++} scan;
++
++static uint64_t
++scan_ns(uint64_t abs)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(abs, &ns);
++	return ns;
++}
++
++/* Level interrupt on SPI 83. Acknowledge only our edge. Never notify
++ * clients, hold an IOLock or poll a device from interrupt context. */
++static void
++scan_irq(void *)
++{
++	using namespace SagitScan;
++	ScanIO &io = scan.io;
++	uint32_t pending = io.read(Status) & scan.plan.edge;
++	uint64_t now = mach_absolute_time();
++	uint64_t last = __atomic_load_n(&scan.stamp, __ATOMIC_RELAXED);
++	if (pending) {
++		io.write(Clear, pending);
++		io.barrier();
++	}
++	if (!pending || now - last < scan.minIRQ) {
++		if (++scan.spurious >= 8) {
++			sweet_spi_mask(IRQ, true);
++			__atomic_store_n(&scan.masked, true, __ATOMIC_RELEASE);
++		}
++		return;
++	}
++	scan.spurious = 0;
++	__atomic_store_n(&scan.stamp, now, __ATOMIC_RELEASE);
++	__atomic_add_fetch(&scan.count, 1, __ATOMIC_RELAXED);
++	scan.source->interruptOccurred(NULL, NULL, 0);
++}
++
++static bool
++scan_clock(uintptr_t base, unsigned offset)
++{
++	return base && !(*(volatile uint32_t *)(base + offset) & 0x80000000u);
++}
++
++void
++AppleCLCD::scanStart(void)
++{
++	using namespace SagitScan;
++	uint32_t bits = 0;
++	if (!sweet_fbcon_inherited() || !fScaled || fPanelBpp != 4 ||
++	    fPanelW != 1080 || fPanelH != 1920 || fPanelStride != 4320 ||
++	    !PE_parse_boot_argn("sagit_scan", &bits, sizeof(bits)) || !(bits & 1) || bits > 7) {
++		return;
++	}
++#ifndef SAGIT_SCAN_HOST
++	/* The diagnostic VM has neither the MDSS nor this oscillator. */
++	if (__builtin_arm_rsr64("CNTFRQ_EL0") != 19200000) {
++		return;
++	}
++#endif
++	scan.reason = 1;
++	uintptr_t gcc = ml_io_map(0x00109000, 0x1000);
++	uintptr_t mm = ml_io_map(0x0c8c0000, 0x10000);
++	if (!scan_clock(gcc, 4) || !scan_clock(mm, 0x2308) || !scan_clock(mm, 0x2310)) {
++		return;
++	}
++	scan.reason = 2;
++	uintptr_t mdss = ml_io_map(0x0c900000, 0x74000);
++	if (!mdss || *(volatile uint32_t *)mdss != 0x30000001u) {
++		return;
++	}
++	scan.io.base = mdss + 0x1000;
++	ScanIO &io = scan.io;
++	scan.reason = 3;
++	if (!scan.plan.probe(io)) {
++		IOLog("SAGIT SCAN: unchanged CTL %x LM %x sync %x auto %x fmt %x\n",
++		    io.read(Ctl + 0x14), io.read(Ctl), io.read(Pp + 4), io.read(Pp + 0x30), io.read(Vig + 0x30));
++		return;
++	}
++	scan.saved = io.read(Enable);
++	scan.reason = 4;
++	if (scan.saved & ~(scan.plan.edge)) {
++		return; /* inherited interrupts belonging to another driver */
++	}
++	scan.source = IOInterruptEventSource::interruptEventSource(this, &AppleCLCD::scanFired);
++	if (!scan.source || fWorkLoop->addEventSource(scan.source) != kIOReturnSuccess) {
++		return;
++	}
++	scan.source->enable();
++	nanoseconds_to_absolutetime(7000000, &scan.minIRQ);
++	bool unrestricted = false;
++	uint32_t gpu = 0;
++	PE_parse_boot_argn("sagit_gpu", &gpu, sizeof(gpu));
++	if (!gpu && (bits & 6) == 6 && scan_clock(mm, 0x5024) &&
++	    scan_clock(mm, 0xe004) && scan_clock(mm, 0xe008)) {
++		ScanIO smmu = {ml_io_map(0x0cd00000, 0x40000)};
++		unrestricted = smmu.base && bypass(smmu);
++	}
++	if (bits & 2) {
++		scan.plan.build(io, unrestricted);
++	}
++	scan.reason = 5;
++	io.write(Clear, scan.plan.edge);
++	io.barrier();
++	if (!sweet_spi_attach(IRQ, false, scan_irq, NULL)) {
++		return;
++	}
++	scan.mask = bits;
++	scan.started = mach_absolute_time();
++	io.write(Enable, scan.saved | scan.plan.edge);
++	io.barrier();
++	scan.reason = 0;
++	/* If there is no separate strip we keep ordinary managed buffers.
++	 * GPU imports never have access to the direct display pool. */
++	__atomic_store_n(&scan.allowSlots, unrestricted && scan.plan.plane, __ATOMIC_RELEASE);
++	IOLog("SAGIT SCAN: ctl %x TE %x irq %u qseed %x slots %d\n", io.read(Ctl + 0x14),
++	    io.read(Pp + 4), IRQ, io.read(Q), unrestricted && scan.plan.plane);
++}
++
++/* Under fPresentLock. Keep the final scanout surfaces retained for at
++ * least two subsequent flips, even when rolling back on a timeout. */
++void
++AppleCLCD::scanRestore(unsigned error)
++{
++	if (scan.plan.active) {
++		if (!scan.plan.restore(scan.io)) {
++			error = 8;
++		}
++		strip_full_next = true;
++		strip_drawn = 0;
++		scan.inFlight = false;
++	}
++	if (error) {
++		scan.plan.stopped = true;
++		scan.reason = error;
++		__atomic_store_n(&scan.allowSlots, false, __ATOMIC_RELEASE);
++		__atomic_store_n(&sagit_scanout_enabled, false, __ATOMIC_RELEASE);
++		if (error != 9) {
++			sagit_overlay_alert();
++		}
++	}
++}
++
++/* Workloop, not the ISR. The timer only supplies missing edges. */
++void
++AppleCLCD::scanFired(OSObject *owner, IOInterruptEventSource *, int)
++{
++	AppleCLCD *fb = (AppleCLCD *)owner;
++	uint64_t t = __atomic_load_n(&scan.stamp, __ATOMIC_ACQUIRE);
++	if (__atomic_load_n(&scan.masked, __ATOMIC_ACQUIRE) ||
++	    !scan.cadence.tick(scan_ns(t)) || t <= scan.lastSent ||
++	    scan_ns(t - scan.lastSent) < 11000000) {
++		return;
++	}
++	if (__atomic_exchange_n(&scan.allowSlots, false, __ATOMIC_ACQ_REL)) {
++		__atomic_store_n(&sagit_scanout_enabled, true, __ATOMIC_RELEASE);
++	}
++	__atomic_store_n(&scan.sync, true, __ATOMIC_RELEASE);
++	fb->vsyncDeliver(t);
++	fb->fVsync->setTimeoutUS(21500);
++}
++
++void
++AppleCLCD::scanWatch(uint64_t t)
++{
++	using namespace SagitScan;
++	if (!scan.mask) {
++		return;
++	}
++	bool storm = __atomic_load_n(&scan.masked, __ATOMIC_ACQUIRE);
++	if (storm || (scan.started && scan_ns(t - scan.started) > NSEC_PER_SEC &&
++	    !__atomic_load_n(&scan.count, __ATOMIC_RELAXED))) {
++		sweet_spi_mask(IRQ, true);
++		scan.io.write(Enable, scan.saved);
++		scan.io.barrier();
++		scan.mask = 0;
++	}
++	uint64_t last = __atomic_load_n(&scan.stamp, __ATOMIC_ACQUIRE);
++	if (!scan.mask || (__atomic_load_n(&scan.sync, __ATOMIC_ACQUIRE) && t > last && scan_ns(t - last) > 50000000u)) {
++		__atomic_store_n(&scan.sync, false, __ATOMIC_RELEASE);
++		scan.cadence.good = 0;
++		IOLockLock(fPresentLock);
++		bool redrawFrame = scan.plan.active;
++		scanRestore(!scan.mask ? 6 : 0);
++		IOLockUnlock(fPresentLock);
++		if (redrawFrame) {
++			redraw();
++		}
++	}
++}
++
++/* The presenter checks latching even when the compositor next goes idle. */
++void
++AppleCLCD::scanCheck(void)
++{
++	using namespace SagitScan;
++	if (!scan.plan.active || !scan.inFlight) {
++		return;
++	}
++	ScanIO &io = scan.io;
++	if (!(io.read(Flush) & scan.plan.flush) &&
++	    io.read(Vig + 0x14) == scan.plan.address &&
++	    (scan.plan.edge != Te || (io.read(Status) & Done))) {
++		scan.inFlight = false;
++		return;
++	}
++	if (scan_ns(mach_absolute_time() - scan.submitted) > 55000000u) {
++		scanRestore(7);
++		redraw();
++	}
++}
++
++static void
++scan_strip(uintptr_t target, bool wide)
++{
++	/* A cached, opaque strip. No reads of write-combined pixel memory. */
++	uint32_t ch = wide ? 24 : 16, cw = wide ? 12 : 8;
++	uint32_t stride = wide ? 4320u : (uint32_t)SagitScan::Pitch;
++	uint32_t width = wide ? 1080u : (uint32_t)SagitScan::Width;
++	for (unsigned r = 0; r < 2; r++) {
++		const char *s = r < strip_n ? strip_text[r] : "";
++		size_t len = strnlen(s, STRIP_COLS);
++		for (unsigned y = 0; y < ch; y++) {
++			uint32_t *dst = (uint32_t *)(target + (r * ch + y) * stride);
++			for (unsigned x = 0; x < width; x++) {
++				uint32_t i = x / cw;
++				uint8_t c = i && i - 1 < len ? (uint8_t)s[i - 1] : 0;
++				bool on = c && ((iso_font[c * 16 + y * 16 / ch] >> (x % cw * 8 / cw)) & 1);
++				dst[x] = on ? 0xffffffffu : 0xff081220u;
++			}
++		}
++	}
++}
++
++/* Only a complete, aligned, single BGRA surface can replace the display.
++ * A damage rectangle at identical coordinates still names the full surface.
++ * Other layouts restore the old compositor before touching its framebuffer. */
++bool
++AppleCLCD::scanShow(SweetSurface *s, uintptr_t src)
++{
++	using namespace SagitScan;
++	Plan &p = scan.plan;
++	if (!p.count || p.stopped || !__atomic_load_n(&scan.sync, __ATOMIC_ACQUIRE) ||
++	    sagit_overlay_rows || sagit_dim != 256 || fBlanked || s->clientMemory ||
++	    s->width != Width || s->height != Height || s->bytesPerRow != Pitch ||
++	    s->pixelFormat != 0x42475241u || s->offset || s->planeCount ||
++	    s->memory->getLength() < Pitch * Height) {
++		return false;
++	}
++	/* Wait for the previous address latch and, in command mode, a
++	 * transfer completion. Never recycle storage on a pending flush. */
++	for (unsigned i = 0; i < 25 && (scan.inFlight || (scan.io.read(Flush) & p.flush)); i++) {
++		scanCheck();
++		if (scan.inFlight || (scan.io.read(Flush) & p.flush)) {
++			IOSleep(1);
++		}
++	}
++	if (p.stopped || scan.inFlight || (scan.io.read(Flush) & p.flush)) {
++		scanRestore(7);
++		return false;
++	}
++	bool direct = slot(s->scanoutPA) && (p.plane || !strip_n);
++	uint32_t pa = direct ? s->scanoutPA : (p.address == Base + Span ? Base : Base + Span);
++	if (!direct) {
++		uintptr_t dst = fPanel + pa - Base;
++		memcpy((void *)dst, (const void *)src, Pitch * Height);
++		if (!p.plane && strip_n) {
++			scan_strip(dst + (Height - 32u) * Pitch, false);
++		}
++	} else {
++		clean_dcache64((addr64_t)src, Pitch * Height, FALSE);
++	}
++	if (!p.active && p.plane) {
++		scan_strip(fPanel + Strip, true);
++	}
++	if (p.edge == Te) {
++		scan.io.write(Clear, Done);
++	}
++	scan.io.barrier();
++	if (!p.flip(scan.io, pa, direct)) {
++		strip_full_next = true;
++		scanRestore(8);
++		return false;
++	}
++	scan.submitted = mach_absolute_time();
++	scan.inFlight = true;
++	if (direct) {
++		s->retain();
++	}
++	OSSafeReleaseNULL(scan.front[1]);
++	scan.front[1] = scan.front[0];
++	scan.front[0] = direct ? s : NULL;
++	return true;
++}
++
++extern "C" void
++sagit_scan_rescue(void)
++{
++	AppleCLCD *fb = sagit_fb;
++	if (!fb) {
++		return;
++	}
++	IOLockLock(fb->fPresentLock);
++	fb->scanRestore(9);
++	IOLockUnlock(fb->fPresentLock);
++	fb->redraw();
++}
++
++extern "C" void
++sagit_scan_line(char *out, size_t size, bool full)
++{
++	using namespace SagitScan;
++	AppleCLCD *fb = sagit_fb;
++	if (!fb) {
++		strlcpy(out, "display pending", size);
++		return;
++	}
++	IOLockLock(fb->fPresentLock);
++	fb->scanCheck();
++	Plan &p = scan.plan;
++	const char *edge = !__atomic_load_n(&scan.sync, __ATOMIC_ACQUIRE) ? "tm" :
++	    p.edge == Video ? "VB" : p.external ? "TE" : "PP";
++	const char *mode = !p.active ? "cpu" : slot(p.address) ? "flip" : "q3";
++	if (full) {
++		snprintf(out, size, "SCAN %s %s irq%u flip%u direct%u err%u",
++		    edge, mode, __atomic_load_n(&scan.count, __ATOMIC_RELAXED), p.flips, p.direct, scan.reason);
++	} else if (scan.reason) {
++		snprintf(out, size, "%s/%s!%u", edge, mode, scan.reason);
++	} else {
++		snprintf(out, size, "%s/%s", edge, mode);
++	}
++	IOLockUnlock(fb->fPresentLock);
++}
+diff --git a/iokit/Kernel/arm/SagitScan.h b/iokit/Kernel/arm/SagitScan.h
+new file mode 100644
+index 0000000..4ebddb1
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitScan.h
+@@ -0,0 +1,260 @@
++/*
++ * MSM8998 MDSS. One firmware-owned, linear VIG0, CTL0/LM0, DSI0.
++ * Linux dpu_3_0_msm8998.h, dpu_hw_catalog.c, dpu_plane.c, dpu_hw_util.c.
++ * Offsets relative to MDP, not MDSS. Do not change the DSI link, the
++ * timing engine, the SMMU or the clocks. No writes on an unknown layout.
++ */
++#ifndef SAGIT_SCAN_H
++#define SAGIT_SCAN_H
++
++namespace SagitScan {
++enum : uint32_t {
++	Base = 0x9d400000u, Width = 750, Height = 1334, Pitch = 3008,
++	Panel = (1920u << 16) | 1080, Size = (Height << 16) | Width,
++	Span = (Pitch * Height + 16383) & ~16383u,
++	Strip = 1872 * 4320, StripSize = (48u << 16) | 1080,
++	/* Inside *both* reserved splash ranges (9d400000 and 9d600000, 36 MiB).
++	 * Outside the inherited WC mapping and outside XNU-managed memory. */
++	Pool = 0x9dc00000u, Slot = 0x400000, Slots = 4,
++	IRQ = 115, Enable = 0x10, Status = 0x14, Clear = 0x18,
++	Ctl = 0x1000, Flush = 0x1018, Vig = 0x4000, Q = Vig + 0xa00,
++	Dma = 0x24000, Lm = 0x44000, Pp = 0x70000,
++	Te = 1u << 12, Video = 1u << 27, Done = 1u << 8,
++	VigFlush = 1u, PlaneFlush = (1u << 11) | (1u << 6) | (1u << 17),
++};
++static_assert(2 * Span <= Strip && Span < Slot, "scanout overlap");
++static_assert(Pool + Slot * Slots <= Base + 0x2400000u, "outside display RAM");
++
++static inline bool
++slot(uint32_t pa)
++{
++	return pa >= Pool && pa < Pool + Slots * Slot && !((pa - Pool) % Slot);
++}
++
++/* No SMMU writes. Stream 0 is the non-secure display stream. Only expand
++ * the DMA window if translation is positively known to be off. */
++template <class Reg> static bool
++bypass(Reg &s)
++{
++	uint32_t id0 = s.read(0x20), id1 = s.read(0x24), n = id0 & 255;
++	if (!n || n > 128 || !(id0 & (1u << 27)) || (id1 & 0x80000000u) ||
++	    (id1 & 255) != 20 || ((id1 >> 28) & 7) != 4) {
++		return false;
++	}
++	bool found = false;
++	for (unsigned i = 0; i < n; i++) {
++		uint32_t smr = s.read(0x800 + i * 4);
++		if (smr == ~0u) {
++			return false;
++		}
++		if (!(smr >> 31) || (smr & 0xffffu & ~((smr >> 16) & 0x7fffu))) {
++			continue;
++		}
++		if (found || smr != 0x80000000u) {
++			return false;
++		}
++		found = true;
++		uint32_t route = s.read(0xc00 + i * 4);
++		if ((route & 0x30000u) == 0x10000u) {
++			continue;
++		}
++		uint32_t bank = route & 255;
++		if ((route & 0x30000u) || bank >= 20 ||
++		    ((s.read(0x1000 + bank * 4) >> 16) & 3) != 1 ||
++		    (s.read(0x20000 + bank * 0x1000) & 1)) {
++			return false;
++		}
++	}
++	uint32_t cr0 = s.read(0);
++	return cr0 != ~0u && (found || !(cr0 & (1u << 10)));
++}
++
++/* 60 Hz within timing jitter, require four consecutive good intervals.
++ * Processing the latest sample skips missed frames instead of bursting. */
++struct Cadence {
++	uint64_t last;
++	uint32_t good, bad, hz10;
++	bool tick(uint64_t ns) {
++		if (last && ns <= last) {
++			return false;
++		}
++		uint64_t dt = ns - last;
++		bool valid = last && dt >= 14000000u && dt <= 19500000u;
++		last = ns;
++		if (!valid) {
++			good = 0;
++			bad++;
++			return false;
++		}
++		hz10 = (uint32_t)(10000000000ull / dt);
++		bad = 0;
++		if (good < 4) {
++			good++;
++		}
++		return good == 4;
++	}
++};
++
++/* All registers in the transaction have readable shadow values. CTL_FLUSH
++ * is a strobe and must never be treated like an ordinary R/W register. */
++struct Plan {
++	struct Word { uint32_t offset, original, value; };
++	Word words[56];
++	unsigned count;
++	uint32_t edge, flush, address, flips, direct, failures;
++	bool plane, active, stopped, external;
++
++	template <class Reg> bool probe(Reg &r) {
++		uint32_t top = r.read(Ctl + 0x14);
++		if ((r.read(Vig + 0x30) & ~0x100u) != 0x236ffu ||
++		    r.read(Vig + 0x34) != 0x03020001u ||
++		    (r.read(Vig + 0x38) & ((1u << 22) | 0x6001u)) ||
++		    r.read(Vig) != Panel || r.read(Vig + 0xc) != Panel ||
++		    r.read(Vig + 8) || r.read(Vig + 0x10) ||
++		    r.read(Vig + 0x14) != Base || (r.read(Vig + 0x24) & 65535) != 4320 ||
++		    (r.read(Flush) & VigFlush) || !(r.read(Ctl) & 7u) ||
++		    ((top >> 4) & 15u) != 2u) {
++			return false;
++		}
++		if (top & (1u << 17)) {
++			/* The stock JDI and LGD panels use GPIO 10, sampled by PP0.
++			 * Use MDSS's read pointer IRQ instead of stealing the TLMM
++			 * summary interrupt from the touch controller. */
++			uint32_t sync = r.read(Pp + 4), ar = r.read(Pp + 0x30);
++			if (!(sync & (1u << 19)) || !(ar & 0x80000000u) || (ar & 65535) != 1) {
++				return false;
++			}
++			edge = Te;
++			external = (sync & (1u << 20)) != 0;
++		} else if (r.read(0x6a800) & 1) {
++			edge = Video;
++		}
++		return edge != 0;
++	}
++
++	template <class Reg> void save(Reg &r, uint32_t off, uint32_t value) {
++		if (count < sizeof(words) / sizeof(words[0])) {
++			words[count++] = {off, r.read(off), value};
++		} else {
++			stopped = true;
++		}
++	}
++	template <class Reg> void extent(Reg &r, unsigned base, uint32_t size) {
++		for (unsigned i = 0x100; i <= 0x120; i += 0x10) {
++			save(r, base + i, 0);
++			save(r, base + i + 4, 0);
++			save(r, base + i + 8, size);
++		}
++	}
++	template <class Reg> bool build(Reg &r, bool overlay) {
++		if (!edge || count || (r.read(Q + 4) & 1) || r.read(Vig + 0xb4)) {
++			return false;
++		}
++		flush = VigFlush;
++		/* Preserve the bootloader's format, unpack and destination.
++		 * MSM8998 QSEED3 v1.2 has a single packed initial phase.
++		 * Bilinear (3), 8-bit, blend, no detail enhancer or LUT. */
++		uint32_t h = (Width << 21) / 1080, v = (Height << 21) / 1920;
++		save(r, Vig, Size);
++		save(r, Vig + 0x24, (r.read(Vig + 0x24) & 0xffff0000u) | Pitch);
++		extent(r, Vig, Size);
++		save(r, Vig + 0x38, r.read(Vig + 0x38) | (1u << 31));
++		save(r, Q + 0xc, 0);
++		save(r, Q + 0x10, h);
++		save(r, Q + 0x14, v);
++		save(r, Q + 0x18, h);
++		save(r, Q + 0x1c, v);
++		save(r, Q + 0x20, 0x03040304);
++		save(r, Q + 0x40, Size);
++		save(r, Q + 0x44, Size);
++		save(r, Q + 0x48, Panel);
++		save(r, Q + 4, 0x80034001u | ((r.read(Vig + 0x30) & 0x100) ? 0x40000400u : 0));
++		/* Optional immutable display layer for the status strip. Only
++		 * with LM0 base VIG0 alone, no other stages, and an unused DMA0.
++		 * Never composite over the process's own IOSurface. */
++		if (overlay && (r.read(Ctl) & ~(1u << 24)) == 1 &&
++		    !r.read(Ctl + 0x40) && !r.read(Ctl + 0x70) && !r.read(Ctl + 0xa0) &&
++		    r.read(Lm + 4) == Panel && r.read(Dma + 0x14) == 0 &&
++		    !r.read(Dma + 0x170) && !(r.read(Flush) & PlaneFlush)) {
++			save(r, Dma, StripSize);
++			save(r, Dma + 8, 0);
++			save(r, Dma + 0xc, StripSize);
++			save(r, Dma + 0x10, 1872u << 16);
++			save(r, Dma + 0x14, Base + Strip);
++			save(r, Dma + 0x24, 4320);
++			save(r, Dma + 0x30, 0x236ff);
++			save(r, Dma + 0x34, 0x03020001);
++			save(r, Dma + 0x38, 0x80000000);
++			extent(r, Dma, StripSize);
++			save(r, Lm + 0x24, 255);
++			save(r, Lm + 0x28, 0);
++			save(r, Lm + 0x20, 0);
++			save(r, Ctl, r.read(Ctl) | (2u << 18));
++			plane = true;
++			flush |= PlaneFlush;
++		}
++		return !stopped;
++	}
++	template <class Reg> bool restore(Reg &r) {
++		if (!active) {
++			return true;
++		}
++		for (unsigned i = count; i; i--) {
++			r.write(words[i-1].offset, words[i-1].original);
++		}
++		r.write(Vig + 0x14, Base);
++		r.barrier();
++		r.write(Flush, flush);
++		r.barrier();
++		active = false;
++		address = Base;
++		for (unsigned i = 0; i < count; i++) {
++			if (r.read(words[i].offset) != words[i].original) {
++				stopped = true;
++				return false;
++			}
++		}
++		return r.read(Vig + 0x14) == Base;
++	}
++	template <class Reg> bool flip(Reg &r, uint32_t pa, bool allowDirect) {
++		if (!count || stopped || (r.read(Flush) & flush) ||
++		    (pa != Base && pa != Base + Span && !(allowDirect && slot(pa)))) {
++			return false;
++		}
++		bool start = !active;
++		if (start) {
++			for (unsigned i = 0; i < count; i++) {
++				if (r.read(words[i].offset) != words[i].original) {
++					stopped = true;
++					return false;
++				}
++			}
++			for (unsigned i = 0; i < count; i++) {
++				r.write(words[i].offset, words[i].value);
++			}
++		}
++		r.write(Vig + 0x14, pa);
++		r.barrier();
++		active = true;
++		bool valid = r.read(Vig + 0x14) == pa;
++		for (unsigned i = 0; start && valid && i < count; i++) {
++			valid = r.read(words[i].offset) == words[i].value;
++		}
++		if (!valid) {
++			failures++;
++			stopped = true;
++			restore(r);
++			return false;
++		}
++		/* Autorefresh latches shadow registers at the next TE. A second
++		 * CTL_START would race an already scheduled command transfer. */
++		r.write(Flush, start ? flush : VigFlush);
++		r.barrier();
++		address = pa;
++		flips++;
++		direct += slot(pa);
++		return true;
++	}
++};
++}
++#endif
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 000e54d..1ed9274 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -48,6 +48,8 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOInterruptEventSource.h>
++#include "SagitScan.h"
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>     /* DRAFT (sagit): backlight-wled lookup */
+@@ -166,7 +168,14 @@ public:
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+-	void present(const uint8_t *rec);
++	bool present(const uint8_t *rec);
++	void scanStart(void);
++	void scanRestore(unsigned error);
++	bool scanShow(SweetSurface *s, uintptr_t src);
++	void scanCheck(void);
++	void scanWatch(uint64_t t);
++	void vsyncDeliver(uint64_t t);
++	static void scanFired(OSObject *, IOInterruptEventSource *, int);
+ 	void presentPending(void);
+ 	void redraw(void);
+ 	void overlay(const char *const *lines, uint32_t count);
+@@ -712,6 +721,8 @@ sagit_gpu_diag_result(const char *status, uint32_t vbif, uint32_t khz, bool answ
+ 	    status, vbif, khz, !attempted ? "no resources owned" : off ? "off" : "off unverified");
+ }
+ 
++#include "SagitPanel.h"
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -778,6 +789,7 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t vhz = 60;
+ 	PE_parse_boot_argn("sweetfb_vsync_hz", &vhz, sizeof(vhz));
+ 	sweet_fb_vsync_us = 1000000 / MAX(vhz, 10u);
++	scanStart();
+ 	fVsync->setTimeoutUS(sweet_fb_vsync_us);
+ 	thread_t pt;
+ 	if (kernel_thread_start(&AppleCLCD::presenter, this, &pt) != KERN_SUCCESS) {
+@@ -1087,6 +1099,19 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = mach_absolute_time();
++	fb->scanWatch(now);
++	if (!scan.lastSent || (now > scan.lastSent && scan_ns(now - scan.lastSent) >= sweet_fb_vsync_us * 750ull)) {
++		fb->vsyncDeliver(now);
++	}
++	uint64_t spent = scan_ns(mach_absolute_time() - now) / 1000;
++	sender->setTimeoutUS(spent < sweet_fb_vsync_us ? sweet_fb_vsync_us - (uint32_t)spent : sweet_fb_vsync_us);
++}
++
++void
++AppleCLCD::vsyncDeliver(uint64_t now)
++{
++	AppleCLCD *fb = this;
++	scan.lastSent = now;
+ 	uint64_t count = ++fb->fVsyncCount;
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+@@ -1101,7 +1126,6 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
+ 	IOLockUnlock(fb->fLock);
+-	sender->setTimeoutUS(sweet_fb_vsync_us);
+ }
+ 
+ void
+@@ -1205,10 +1229,11 @@ AppleCLCD::presentPending(void)
+ 	fDirty = false;
+ 	IOLockUnlock(fLock);
+ 	uint64_t t0 = mach_absolute_time();
+-	present(rec);
+-	fLastPresent = t0;
+-	sweet_fb_stat_present_abs += mach_absolute_time() - t0;
+-	__atomic_add_fetch(&sweet_fb_stat_presents, 1, __ATOMIC_RELAXED);
++	if (present(rec)) {
++		fLastPresent = t0;
++		sweet_fb_stat_present_abs += mach_absolute_time() - t0;
++		__atomic_add_fetch(&sweet_fb_stat_presents, 1, __ATOMIC_RELAXED);
++	}
+ }
+ 
+ void
+@@ -1247,9 +1272,15 @@ AppleCLCD::overlay(const char *const *lines, uint32_t count)
+ 	}
+ 	IOLockLock(fPresentLock);
+ 	if (fScaled && fPanelBpp == 4 && !fGpu && !fBlanked && fConsolePaused && height < fPanelH) {
++		/* Diagnostics are also a way out of a bad panel mode. */
++		bool restore = scan.plan.active;
++		scanRestore(0);
+ 		strip_n = 0;
+ 		stripRestore();                 /* the compact strip goes while the full overlay shows */
+ 		sagit_overlay_rows = height;
++		if (restore) {
++			redraw();
++		}
+ 		uint32_t y = 0;
+ 		for (uint32_t i = 0; i < count; i++) {
+ 			const char *text = lines[i];
+@@ -1339,7 +1370,17 @@ AppleCLCD::overlayCompact(const char *const *lines, uint32_t count)
+ 	for (uint32_t i = 0; i < strip_n; i++) {
+ 		strlcpy(strip_text[i], lines[i], sizeof(strip_text[i]));
+ 	}
+-	stripCompose();
++	if (scan.plan.active && strip_n) {
++		using namespace SagitScan;
++		if (scan.plan.plane) {
++			scan_strip(fPanel + Strip, true);
++		} else if (!slot(scan.plan.address)) {
++			scan_strip(fPanel + scan.plan.address - Base + (Height - 32u) * Pitch, false);
++		}
++		scan.io.barrier();
++	} else {
++		stripCompose();
++	}
+ 	if (strip_drawn) {
+ 		sweet_fbcon_kick(true);
+ 	}
+@@ -1375,6 +1416,9 @@ AppleCLCD::setPower(bool on)
+ 		return;
+ 	}
+ 	fBlanked = !on;
++	if (!on) {
++		scanRestore(0);
++	}
+ 	strip_drawn = 0;                        /* the panel is cleared or redrawn: nothing of the strip stays */
+ 	sweet_fbcon_blank(!on);
+ 	if (fScaled && sweet_fbcon_inherited()) {
+@@ -1393,11 +1437,11 @@ AppleCLCD::setPower(bool on)
+ 	IOLog("SWEET FB: display %s\n", on ? "on" : "off");
+ }
+ 
+-void
++bool
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+-	bool copied = false, rendered = false;
++	bool copied = false, rendered = false, flipped = false;
+ 	const uint64_t entered = mach_absolute_time();
+ 
+ 	if (fScaled && !fGpuTried && sweet_gpu_ready()) {
+@@ -1415,6 +1459,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	scanCheck();
++	if (mask != 1 && scan.plan.active) {
++		scanRestore(0);
++	}
+ 	bool full = strip_full_next;
+ 	strip_full_next = false;
+ 	stripRestore();
+@@ -1512,6 +1560,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 				IOLog("SWEET FB: GPU layer %u surface %u: %s in %llu us\n", marks++, id, ok ? "ok" : "failed", ns / 1000);
+ 			}
++			copied |= ok || fGpuTest;
+ 			if (fGpuTest) {
+ 				blitScaled(src + s->offset, s->bytesPerRow, sx, sy, dx, dy, w, h);
+ 			}
+@@ -1544,11 +1593,30 @@ AppleCLCD::present(const uint8_t *rec)
+ 				 * earlier copy left, or the panel shows parts of an older frame
+ 				 * (gpufix 2026-12-09). Its fence has passed (waited above).
+ 				 */
+-				flush_dcache64((addr64_t)(src + s->offset + (uint64_t)sy * s->bytesPerRow),
+-				    (unsigned)((uint64_t)h * s->bytesPerRow), FALSE);
++				bool whole = scan.plan.count && s->width == 750 && s->height == 1334 && s->bytesPerRow == 3008 &&
++				    !s->offset && s->memory->getLength() >= 1334 * 3008;
++				uint64_t begin = whole ? 0 : s->offset + (uint64_t)sy * s->bytesPerRow;
++				uint64_t bytes = (uint64_t)(whole ? s->height : h) * s->bytesPerRow;
++				flush_dcache64((addr64_t)(src + begin),
++				    (unsigned)MIN(bytes, s->memory->getLength() - begin), FALSE);
++			}
++			if (mask == 1 && sx == dx && sy == dy && scanShow(s, src)) {
++				flipped = true;
++			} else {
++				if (scan.plan.active) {
++					scanRestore(0);
++				}
++				if (strip_full_next && sx == dx && sy == dy && s->width == fWidth && s->height == fHeight &&
++				    (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow <= s->memory->getLength()) {
++					sx = sy = dx = dy = 0;
++					w = (int32_t)fWidth;
++					h = (int32_t)fHeight;
++					strip_full_next = false;
++				}
++				blitScaled(src + s->offset, s->bytesPerRow, sx, sy, dx, dy, w, h);
+ 			}
+-			blitScaled(src + s->offset, s->bytesPerRow, sx, sy, dx, dy, w, h);
+ 		} else if (src != 0 && bpe == 4) {
++			copied = true;
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+@@ -1562,6 +1630,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		absolutetime_to_nanoseconds(now - entered, &draw_ns);
+ 		renderer_account(now, draw_ns, rendered && sagit_renderer_live());
+ 	}
++	if (flipped || scan.plan.active) {
++		return flipped;
++	}
+ 	stripCompose();
+ 	if (fGpu && !fGpuTest) {
+ 		static uint32_t flips;
+@@ -1576,6 +1647,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 	} else if (sweet_fbcon_inherited()) {
+ 		sweet_fbcon_kick(false); /* Publish CPU writes to firmware scanout. */
+ 	}
++	return copied;
+ }
+ 
+ bool
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 2e2b3d7..69721b6 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -84,6 +84,61 @@ static uint32_t      sweet_surface_creates_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
++#include "SagitScan.h"
++
++/* Hardware scanout targets only. The GPU profile always uses managed RAM
++ * and its existing SMMU checks. No untrusted address is ever programmed. */
++bool sagit_scanout_enabled;
++static uint32_t scanout_slots;
++
++static void
++scanout_release(uint32_t pa)
++{
++	using namespace SagitScan;
++	if (slot(pa)) {
++		__atomic_fetch_and(&scanout_slots, ~(1u << ((pa - Pool) / Slot)), __ATOMIC_RELEASE);
++	}
++}
++
++static bool
++scanout_allocate(SweetSurface *s)
++{
++	using namespace SagitScan;
++	if (!__atomic_load_n(&sagit_scanout_enabled, __ATOMIC_ACQUIRE) ||
++	    s->width != Width || s->height != Height || s->bytesPerRow != Pitch ||
++	    s->bytesPerElement != 4 || s->elementWidth != 1 || s->elementHeight != 1 ||
++	    s->allocSize < Pitch * Height || s->allocSize > Slot ||
++	    s->pixelFormat != 0x42475241u || s->planeCount || s->offset || s->parentID) {
++		return false;
++	}
++	char name[32] = {};
++	proc_selfname(name, sizeof(name));
++	if (strcmp(name, "backboardd") != 0) {
++		return false;
++	}
++	for (unsigned i = 0; i < Slots; i++) {
++		uint32_t bit = 1u << i;
++		if (__atomic_fetch_or(&scanout_slots, bit, __ATOMIC_ACQ_REL) & bit) {
++			continue;
++		}
++		uint32_t pa = Pool + i * Slot;
++		s->memory = IOMemoryDescriptor::withPhysicalAddress(pa, s->allocSize, kIODirectionInOut);
++		/* No WC alias. Normal cacheable CPU drawing, clean at flip. */
++		s->mapCache = kIOMapCopybackCache;
++		uintptr_t va = s->kernelAddress();
++		if (va) {
++			bzero((void *)va, s->allocSize);
++			s->scanoutPA = pa;
++			return true;
++		}
++		OSSafeReleaseNULL(s->memory);
++		scanout_release(pa);
++		__atomic_store_n(&sagit_scanout_enabled, false, __ATOMIC_RELEASE);
++		break;
++	}
++	return false;
++}
++
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ 
+ void
+@@ -97,6 +152,7 @@ SweetSurface::free()
+ 		memory->complete();
+ 	}
+ 	OSSafeReleaseNULL(memory);
++	scanout_release(scanoutPA);
+ 	OSSafeReleaseNULL(state);
+ 	OSObject::free();
+ }
+@@ -769,6 +825,10 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 				ret = kIOReturnNoResources;
+ 			}
+ 		}
++	} else if (ret == kIOReturnSuccess && scanout_allocate(s)) {
++		if (!sweet_surface_publish(s)) {
++			ret = kIOReturnNoResources;
++		}
+ 	} else if (ret == kIOReturnSuccess) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index e4f90b1..1be4b51 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -30,6 +30,7 @@ class SweetSurface : public OSObject {
+ public:
+ 	uint32_t id;
+ 	uint32_t rendererFence;
++	uint32_t scanoutPA;             /* owned splash slot, zero for conventional buffers */
+ 	uint32_t gpuWriteSeq;           /* last GPU submission writing it; the IOSurface lock waits for it (async, Job 1c) */
+ 	uint32_t width, height, bytesPerRow, offset, pixelFormat, allocSize;
+ 	uint16_t bytesPerElement;
+@@ -51,6 +52,8 @@ public:
+ 	uintptr_t kernelAddress();
+ };
+ 
++extern bool sagit_scanout_enabled;
++
+ /* Retained surface for an id, or NULL. */
+ SweetSurface *sweet_surface_copy(uint32_t id);
+ 
+-- 
+2.53.0
+
