@@ -1,0 +1,174 @@
+From 893a751386230dfc737f2344bdd4fbe81f974678 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 15:57:55 +0100
+Subject: [PATCH] Require live display clocks and domain before scan or
+ diagnostic access
+
+---
+ bsd/dev/sagit_info.c          | 31 +++++++++++---------
+ iokit/Kernel/arm/SagitPanel.h | 55 ++++++++++++++++++++++++++---------
+ 2 files changed, 58 insertions(+), 28 deletions(-)
+
+diff --git a/bsd/dev/sagit_info.c b/bsd/dev/sagit_info.c
+index c938eed..7bf3c8f 100644
+--- a/bsd/dev/sagit_info.c
++++ b/bsd/dev/sagit_info.c
+@@ -297,7 +297,7 @@ disp_due(char *line, size_t size, const char *what)
+ {
+ 	static int on = -1;
+ 	if (on < 0) {
+-		on = 1;
++		on = 0;
+ 		(void)PE_parse_boot_argn("sagit_dispdiag", &on, sizeof(on));
+ 	}
+ 	uint64_t ns;
+@@ -377,20 +377,23 @@ sagit_disp_line(char *line, size_t size)
+ 	if (!disp_due(line, size, "DISP")) {
+ 		return;
+ 	}
++	/* Recheck on every sample, including after a successful mapping. */
++	static vm_offset_t gcc, mmcc;
++	if (!gcc) {
++		gcc = ml_io_map(sagit_gcc_mmss_pa, 0x1000);
++		mmcc = ml_io_map(sagit_mmcc_pa, 0x1000);
++	}
++#define DISP_CLOCK(base, off) ((*(volatile uint32_t *)((base) + (off)) & 0x80000001u) == 1u)
++	if (!gcc || !mmcc || !DISP_CLOCK(gcc, 4) ||
++	    (*(volatile uint32_t *)(mmcc + 0x304) & 0x80000001u) != 0x80000000u ||
++	    !DISP_CLOCK(mmcc, 0x308) || !DISP_CLOCK(mmcc, 0x310) ||
++	    !DISP_CLOCK(mmcc, 0x31c) || !DISP_CLOCK(mmcc, 0x328)) {
++		strlcpy(gate, "DISP skipped (power or clock unavailable)", sizeof(gate));
++		strlcpy(line, gate, size);
++		return;
++	}
++#undef DISP_CLOCK
+ 	if (!mdss) {
+-		vm_offset_t gcc = ml_io_map(sagit_gcc_mmss_pa, 0x1000), mmcc = ml_io_map(sagit_mmcc_pa, 0x1000);
+-		if (!gcc || !mmcc) {
+-			strlcpy(gate, "DISP clock registers could not be mapped", sizeof(gate));
+-			strlcpy(line, gate, size);
+-			return;
+-		}
+-		uint32_t cfg = *(volatile uint32_t *)(gcc + 0x004), ahb = *(volatile uint32_t *)(mmcc + 0x308);
+-		if ((cfg >> 31) || (ahb >> 31)) {
+-			snprintf(gate, sizeof(gate), "DISP not read: clock off (noc %08x ahb %08x)", cfg, ahb);
+-			printf("SAGIT %s\n", gate);
+-			strlcpy(line, gate, size);
+-			return;
+-		}
+ 		mdss = ml_io_map(sagit_mdss_pa, 0x70000);
+ 		if (!mdss) {
+ 			strlcpy(gate, "DISP MDSS could not be mapped", sizeof(gate));
+diff --git a/iokit/Kernel/arm/SagitPanel.h b/iokit/Kernel/arm/SagitPanel.h
+index 43af311..6601f40 100644
+--- a/iokit/Kernel/arm/SagitPanel.h
++++ b/iokit/Kernel/arm/SagitPanel.h
+@@ -11,10 +11,38 @@ extern "C" void sagit_overlay_alert(void);
+ extern "C" void sagit_scan_line(char *, size_t, bool);
+ extern "C" void sagit_scan_rescue(void);
+ 
++static bool
++scan_clock(uintptr_t base, unsigned offset)
++{
++	return base && (*(volatile uint32_t *)(base + offset) & 0x80000001u) == 1u;
++}
++
++/* MSM8998 MMCC. Check the upstream bus before reading the power
++ * controller. Latch a loss of power until reboot, even in interrupt
++ * context. Never attempt a rollback through a dead register window. */
++static uintptr_t scan_gcc, scan_mm;
++static bool scan_lost;
++
++static bool
++scan_powered(void)
++{
++	if (__atomic_load_n(&scan_lost, __ATOMIC_ACQUIRE)) {
++		return false;
++	}
++	if (scan_clock(scan_gcc, 4) && scan_mm &&
++	    (*(volatile uint32_t *)(scan_mm + 0x2304) & 0x80000001u) == 0x80000000u &&
++	    scan_clock(scan_mm, 0x2308) && scan_clock(scan_mm, 0x2310) &&
++	    scan_clock(scan_mm, 0x231c) && scan_clock(scan_mm, 0x2328)) {
++		return true;
++	}
++	__atomic_store_n(&scan_lost, true, __ATOMIC_RELEASE);
++	return false;
++}
++
+ struct ScanIO {
+ 	uintptr_t base;
+-	uint32_t read(unsigned off) { return *(volatile uint32_t *)(base + off); }
+-	void write(unsigned off, uint32_t value) { *(volatile uint32_t *)(base + off) = value; }
++	uint32_t read(unsigned off) { return scan_powered() ? *(volatile uint32_t *)(base + off) : 0xffffffffu; }
++	void write(unsigned off, uint32_t value) { if (scan_powered()) { *(volatile uint32_t *)(base + off) = value; } }
+ 	void barrier() {
+ #ifdef SAGIT_SCAN_HOST
+ 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+@@ -51,6 +79,11 @@ scan_irq(void *)
+ 	using namespace SagitScan;
+ 	ScanIO &io = scan.io;
+ 	uint32_t pending = io.read(Status) & scan.plan.edge;
++	if (__atomic_load_n(&scan_lost, __ATOMIC_ACQUIRE)) {
++		sweet_spi_mask(IRQ, true);
++		__atomic_store_n(&scan.masked, true, __ATOMIC_RELEASE);
++		return;
++	}
+ 	uint64_t now = mach_absolute_time();
+ 	uint64_t last = __atomic_load_n(&scan.stamp, __ATOMIC_RELAXED);
+ 	if (pending) {
+@@ -70,12 +103,6 @@ scan_irq(void *)
+ 	scan.source->interruptOccurred(NULL, NULL, 0);
+ }
+ 
+-static bool
+-scan_clock(uintptr_t base, unsigned offset)
+-{
+-	return base && !(*(volatile uint32_t *)(base + offset) & 0x80000000u);
+-}
+-
+ void
+ AppleCLCD::scanStart(void)
+ {
+@@ -93,9 +120,9 @@ AppleCLCD::scanStart(void)
+ 	}
+ #endif
+ 	scan.reason = 1;
+-	uintptr_t gcc = ml_io_map(0x00109000, 0x1000);
+-	uintptr_t mm = ml_io_map(0x0c8c0000, 0x10000);
+-	if (!scan_clock(gcc, 4) || !scan_clock(mm, 0x2308) || !scan_clock(mm, 0x2310)) {
++	scan_gcc = ml_io_map(0x00109000, 0x1000);
++	uintptr_t mm = scan_mm = ml_io_map(0x0c8c0000, 0x10000);
++	if (!scan_powered()) {
+ 		return;
+ 	}
+ 	scan.reason = 2;
+@@ -136,7 +163,7 @@ AppleCLCD::scanStart(void)
+ 	scan.reason = 5;
+ 	io.write(Clear, scan.plan.edge);
+ 	io.barrier();
+-	if (!sweet_spi_attach(IRQ, false, scan_irq, NULL)) {
++	if (!scan_powered() || !sweet_spi_attach(IRQ, false, scan_irq, NULL)) {
+ 		return;
+ 	}
+ 	scan.mask = bits;
+@@ -202,7 +229,7 @@ AppleCLCD::scanWatch(uint64_t t)
+ 		return;
+ 	}
+ 	bool storm = __atomic_load_n(&scan.masked, __ATOMIC_ACQUIRE);
+-	if (storm || (scan.started && scan_ns(t - scan.started) > NSEC_PER_SEC &&
++	if (!scan_powered() || storm || (scan.started && scan_ns(t - scan.started) > NSEC_PER_SEC &&
+ 	    !__atomic_load_n(&scan.count, __ATOMIC_RELAXED))) {
+ 		sweet_spi_mask(IRQ, true);
+ 		scan.io.write(Enable, scan.saved);
+@@ -274,7 +301,7 @@ AppleCLCD::scanShow(SweetSurface *s, uintptr_t src)
+ {
+ 	using namespace SagitScan;
+ 	Plan &p = scan.plan;
+-	if (!p.count || p.stopped || !__atomic_load_n(&scan.sync, __ATOMIC_ACQUIRE) ||
++	if (!p.count || p.stopped || !scan_powered() || !__atomic_load_n(&scan.sync, __ATOMIC_ACQUIRE) ||
+ 	    sagit_overlay_rows || sagit_dim != 256 || fBlanked || s->clientMemory ||
+ 	    s->width != Width || s->height != Height || s->bytesPerRow != Pitch ||
+ 	    s->pixelFormat != 0x42475241u || s->offset || s->planeCount ||
+-- 
+2.53.0
+
