@@ -1,0 +1,307 @@
+From 4a4d18910fafe2093d44cd0501d764817471117b Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 08:41:50 +0100
+Subject: [PATCH] Retire queues at verified shutdown and report renderer memory
+
+---
+ bsd/dev/sweet_gpu.c           | 72 +++++++++++++++++++++++++++++++----
+ bsd/dev/sweet_gpu.h           |  2 +
+ bsd/dev/sweet_perf.c          | 12 +++++-
+ iokit/Kernel/arm/SweetGPU.cpp | 41 +++++++++++++++++++-
+ 4 files changed, 116 insertions(+), 11 deletions(-)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 29ce8c6..92d8396 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -524,6 +524,25 @@ sagit_gles_note(const char *text, size_t len)
+ 	lck_mtx_unlock(&sagit_gles_lock);
+ }
+ 
++/* Snapshot at the compositor frame report, retained across a crash. */
++static char gpu_memory[45];
++void
++sagit_memory_note(uint32_t count, uint64_t owned, uint64_t va, uint32_t queued, uint32_t denied)
++{
++	lck_mtx_lock(&sagit_gles_lock);
++	snprintf(gpu_memory, sizeof(gpu_memory), "BO%u %lluM VA%lluM Q%u deny%u",
++	    count, owned >> 20, va >> 20, queued, denied);
++	lck_mtx_unlock(&sagit_gles_lock);
++}
++
++void
++sagit_memory_line(char *out, size_t size)
++{
++	lck_mtx_lock(&sagit_gles_lock);
++	strlcpy(out, gpu_memory, size);
++	lck_mtx_unlock(&sagit_gles_lock);
++}
++
+ unsigned
+ sagit_gles_rows(char rows[][68], unsigned max)
+ {
+@@ -2029,9 +2048,31 @@ static bool
+ vm_init(vm_offset_t smmu)
+ {
+ 	g_smmu = smmu;
+-	/* A later start (the V0 retry) gets new, empty L2 tables below: the L3 tables of the previous
+-	 * service are not linked into them, so they must not be found again by vm_tables(). The GPU
+-	 * that used them is verified off; their pages stay allocated (a few, once per boot). */
++	/* A later service only starts after verified shutdown and client
++	 * teardown. Reuse its permanent table pages with all leaves cleared.
++	 * The root itself is new. Never carry an old translation across lives. */
++	static uint64_t directory[8];
++	static bool initialized;
++	if (initialized && sagit_renderer) {
++		for (unsigned m = 1; m < VM_MAPS; m++) {
++			if (g_maps[m].pa) {
++				kfree_data(g_maps[m].pa, g_maps[m].npages * sizeof(uint64_t));
++			}
++		}
++		bzero(g_maps, VM_MAPS * sizeof(g_maps[0]));
++		bzero(g_owner, GVA_PAGES * sizeof(g_owner[0]));
++		g_rover = 0;
++		g_map_rover = 1;
++		for (unsigned c = 0; c < GVA_CHUNKS; c++) {
++			if (g_l3[c]) {
++				bzero(g_l3[c], 4096);
++				CleanPoC_DcacheRegion((vm_offset_t)g_l3[c], 4096);
++			}
++		}
++		memcpy(g_l1 + 8, directory, sizeof(directory));
++		flush_dcache64((addr64_t)g_l1_pa, 4096, TRUE);
++		return smmu_tlb_cb0(smmu);
++	}
+ 	bzero(g_l3, sizeof(g_l3));
+ 	g_maps = kalloc_data(VM_MAPS * sizeof(g_maps[0]), Z_WAITOK | Z_ZERO);
+ 	g_owner = kalloc_data(GVA_PAGES * sizeof(g_owner[0]), Z_WAITOK | Z_ZERO);
+@@ -2051,8 +2092,10 @@ vm_init(vm_offset_t smmu)
+ 		}
+ 		bzero(g_l2[gb], 4096);
+ 		CleanPoC_DcacheRegion((vm_offset_t)g_l2[gb], 4096);
+-		g_l1[8 + gb] = pa | 3u;                 /* table */
++		directory[gb] = pa | 3u;
++		g_l1[8 + gb] = directory[gb];
+ 	}
++	initialized = true;
+ 	flush_dcache64((addr64_t)g_l1_pa, 4096, TRUE);
+ 	if (sagit_renderer) {
+ 		return smmu_tlb_cb0(smmu);
+@@ -2066,7 +2109,7 @@ static int64_t
+ vm_find(uint32_t n)
+ {
+ 	for (int pass = 0; pass < 2; pass++) {
+-		uint32_t start = pass ? 0 : g_rover, end = pass ? g_rover : GVA_PAGES;
++		uint32_t start = pass ? 0 : g_rover, end = GVA_PAGES; /* A free extent may straddle the rover. */
+ 		uint32_t run = 0;
+ 		for (uint32_t p = start; p < end; p++) {
+ 			run = g_owner[p] ? 0 : run + 1;
+@@ -4120,6 +4163,11 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 	g_gpu = gpu;
+ 	g_fence_va = kva + 64;
+ 	g_fence_pa = scratch + 64;
++	/* The previous queue is inert after shutdown. Keep monotonic IDs
++	 * for outstanding IOSurface references. A new frame and completion
++	 * must both belong to this life before the clock ladder can run. */
++	uint32_t first_seq = __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE);
++	__atomic_store_n(&render_gpu_frames, 0, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&sagit_renderer_reason, "awaiting compositor", __ATOMIC_RELEASE);
+ 	__atomic_store_n(&frames_since, 0, __ATOMIC_RELEASE);
+ 	smmu_last_fsr = 0;      /* a new service: SweetGPU's FAULT row must not name an older fault */
+@@ -4155,7 +4203,7 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 			} else if (gr(gpu, R_CP_HW_FAULT) || (gr(gpu, R_CP_INTERRUPT_STATUS) & 0x3fu)) {
+ 				retire_with(service_reason, "GPU fault: CP_HW_FAULT %#x INT %#x", gr(gpu, R_CP_HW_FAULT),
+ 				    gr(gpu, R_CP_INTERRUPT_STATUS));
+-			} else if (!__atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) && mach_absolute_time() > claim_by) {
++			} else if (__atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) == first_seq && mach_absolute_time() > claim_by) {
+ 				sagit_renderer_retire("compositor did not submit");
+ 			} else if (frame_seen && !clock_tried) {
+ 				/* Async: nothing in flight while the clock changes; busy now: next second. */
+@@ -4167,7 +4215,7 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 			} else if (clock_tried && __atomic_load_n(&sagit_gpu_clock_high, __ATOMIC_ACQUIRE)) {
+ 				a540_clock_ladder(gpu, &ladder_since);
+ 			} else if (!frame_seen && __atomic_load_n(&render_gpu_frames, __ATOMIC_ACQUIRE) &&
+-			    __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE)) {
++			    __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) != first_seq) {
+ 				frame_seen = true;
+ 				__atomic_store_n(&frames_since, mach_absolute_time(), __ATOMIC_RELEASE);
+ 			}
+@@ -4335,6 +4383,7 @@ a540_zap_v0(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32
+ 	uint32_t trust = gr(gpu, R_SECVID_TRUST_CNTL);
+ 	__atomic_store_n(&sagit_gpu_trust, trust, __ATOMIC_RELEASE);
+ 	if (sagit_zap_resume) {
++		zap_done[0] = 0; /* keep resume and the post-switch result visible */
+ 		/*
+ 		 * The V0 retry (owner, 2026-12-09): a5xx_zap_shader_init's "loaded" case, the only call
+ 		 * Linux makes on later starts, qcom_scm_pas_set_remote_state(0, GPU_PAS_ID): SVC_BOOT
+@@ -4661,6 +4710,15 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+ 	}
+ 
+ 	if (sagit_renderer && first_only) {
++		if (sagit_zap_resume) {
++			uint32_t old = sagit_renderer_gen();
++			if (old && !sagit_renderer_wait_off(old, 0)) {
++				sagit_renderer_retire("previous GPU shutdown unconfirmed");
++				goto out;
++			}
++			g_fence_when = 0;
++			__atomic_store_n(&sagit_completed_seq, g_submit_seq, __ATOMIC_RELEASE);
++		}
+ 		if (sagit_ladder_zap && !a540_zap_v0(gpu, smmu, scratch, sv)) {
+ 			goto out;
+ 		}
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 887ed7c..26cc4a4 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -139,6 +139,8 @@ int sagit_gpu_cpu_cap(void);
+  * dylib's counters of the last second (SweetGPU selector 20) and the presenter's own
+  * (SweetFramebuffer.cpp).
+  */
++void sagit_memory_note(uint32_t count, uint64_t owned, uint64_t va, uint32_t queued, uint32_t denied);
++void sagit_memory_line(char *out, size_t size);
+ void sagit_frame_stats_note(const void *v, size_t len);
+ void sagit_frame_lines(char *a, char *b, size_t size);
+ /*
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 973c17d..eb0e9a1 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -767,7 +767,11 @@ ov_compact(const char *extra2)
+ 	in.crashes = sagit_crash_count();
+ 	in.up_s = (uint32_t)sec;
+ 	in.last_key = key;
+-	in.extra2 = extra2;
++	char memory[45] = "";
++	if (sagit_renderer) {
++		sagit_memory_line(memory, sizeof(memory));
++	}
++	in.extra2 = memory[0] && (!extra2 || !*extra2 || ((sec % 6) < 4 && !strstr(extra2, "calling"))) ? memory : extra2;
+ 	char raster[20], summary[40];
+ 	sagit_scan_line(raster, sizeof(raster), false);
+ 	const char *ddr = sagit_ddr_line();
+@@ -800,7 +804,7 @@ sagit_input_overlay_full(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+ 	char gles[4][68], faults[3][68], frame_a[68], frame_b[68], disp[68], rpm[68], sub[68], dyl[3][68], fpc[68];
+-	char rrow[68], crash[7][68], frozen[68];
++	char memory[45], rrow[68], crash[7][68], frozen[68];
+ 	/* Owner, 2026-12-10 (Job 1): the renderer rows of the last live second, shown frozen after a life ends. */
+ 	static char keep_frame[68], keep_sub[68], keep_dyl[3][68];
+ 	static unsigned keep_dyl_n;
+@@ -827,6 +831,10 @@ sagit_input_overlay_full(void)
+ 			/* Owner, 2026-12-10 (Jobs 1 and 2): one renderer setting per compositor life, and the last death. */
+ 			sagit_rladder_line(rrow, sizeof(rrow));
+ 			rows[offset++] = rrow;
++			sagit_memory_line(memory, sizeof(memory));
++			if (memory[0]) {
++				rows[offset++] = memory;
++			}
+ 			unsigned nc = sagit_crash_rows(crash, 7);
+ 			for (unsigned i = 0; i < nc; i++) {
+ 				rows[offset++] = crash[i];
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 2ce8920..000e8f3 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -186,6 +186,8 @@ class SweetGPUUserClient : public IOUserClient {
+ 
+ 	task_t fTask;
+ 	bool fRenderer;
++	bool fReleased;
++	uint32_t fDenied;
+ 	bool fStatusOnly;               /* type 1: backboardd's watcher, selector 19 only, never claims */
+ 	uint32_t fGen;                  /* the generation of the service this client claimed */
+ 	bool fNotOff;                   /* waited once for the verified shutdown, in vain: the rest stay wired */
+@@ -273,7 +275,7 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ void
+ SweetGPUUserClient::free()
+ {
+-	if (fRenderer) { sagit_renderer_retire("compositor disconnected"); }
++	if (fRenderer && !fReleased) { sagit_renderer_retire("compositor disconnected"); }
+ 	if (fLock != NULL) {
+ 		for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS; i++) {
+ 			unmapSlot(i);
+@@ -285,7 +287,7 @@ SweetGPUUserClient::free()
+ 		fLock = NULL;
+ 	}
+ 	/* Every buffer is freed or left wired: the claim may be given back for a later service. */
+-	if (fRenderer) { sagit_renderer_release(); }
++	if (fRenderer && !fReleased) { sagit_renderer_release(); }
+ 	if (fBos != NULL) {
+ 		IOFreeData(fBos, fBoCap * sizeof(fBos[0]));
+ 		fBos = NULL;
+@@ -311,7 +313,14 @@ SweetGPUUserClient::clientClose(void)
+ 	for (uint32_t i = 0; i < fBoCap; i++) {
+ 		freeBo(&fBos[i]);
+ 	}
++	/* A last IOKit reference can outlive clientClose. Return the claim
++	 * here after teardown and remove all access to the next service. */
++	bool release = fRenderer && !fReleased;
++	fReleased = true;
+ 	IOLockUnlock(fLock);
++	if (release) {
++		sagit_renderer_release();
++	}
+ 	terminate();
+ 	return kIOReturnSuccess;
+ }
+@@ -816,6 +825,22 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	}
+ 	if (sagit_renderer && fRenderer && current_task() == fTask && selector == 20) {
+ 		/* The dylib's frame-time counters of the last second (owner, 2026-12-09 night). */
++		IOLockLock(fLock);
++		if (fReleased || !sagit_renderer_live_gen(fGen)) {
++			IOLockUnlock(fLock);
++			return kIOReturnNotReady;
++		}
++		uint32_t count = 0;
++		uint64_t bytes = 0;
++		for (uint32_t i = 0; i < fBoCap; i++) {
++			if (fBos[i].md) {
++				bytes += fBos[i].size + fBos[i].tailBytes;
++				count++;
++			}
++		}
++		uint32_t queued = args->scalarInputCount == 1 ? (uint32_t)args->scalarInput[0] : 0;
++		sagit_memory_note(count, fBoBytes, bytes + count * SWEET_GPU_GUARD_BYTES, queued, fDenied);
++		IOLockUnlock(fLock);
+ 		sagit_frame_stats_note(args->structureInput, args->structureInputSize);
+ 		return kIOReturnSuccess;
+ 	}
+@@ -824,6 +849,9 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		 * Owner, 2026-12-10 (Jobs 1 and 2): the dylib's code and symbol table, for naming its frames
+ 		 * if this compositor crashes; out: the renderer setting of this life (R0-R4) and its bits.
+ 		 */
++		if (!sagit_renderer_live_gen(fGen)) {
++			return kIOReturnNotReady;
++		}
+ 		sagit_crash_register(proc_selfpid(), args->structureInput, args->structureInputSize);
+ 		if (args->scalarOutputCount >= 2) {
+ 			args->scalarOutput[0] = sagit_rlevel();
+@@ -847,6 +875,10 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	}
+ 	IOReturn ret = kIOReturnBadArgument;
+ 	IOLockLock(fLock);
++	if (fReleased || (fRenderer && !sagit_renderer_live_gen(fGen))) {
++		IOLockUnlock(fLock);
++		return kIOReturnNotReady;
++	}
+ 	switch (selector) {
+ 	case 18:
+ 		if (fRenderer) {
+@@ -857,6 +889,11 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	case 10:                /* bo new */
+ 		if (args->scalarInputCount >= 1 && args->scalarOutputCount >= 3) {
+ 			ret = boNew(args->scalarInput[0], args->scalarOutput);
++			if (ret != kIOReturnSuccess) {
++				fDenied++;
++				printf("SAGIT GPU: BO refused %llu at %llu owned, status %#x count %u\n",
++				    args->scalarInput[0], fBoBytes, ret, fDenied);
++			}
+ 			args->scalarOutputCount = ret == kIOReturnSuccess ? 3 : 0;
+ 		}
+ 		break;
+-- 
+2.53.0
+

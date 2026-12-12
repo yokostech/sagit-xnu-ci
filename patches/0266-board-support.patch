@@ -1,0 +1,246 @@
+From 309c9b043f954e070de2ac9f631b5e456ae0f4be Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 08:46:38 +0100
+Subject: [PATCH] Use active EBI and BIMC votes from the board bandwidth table
+
+---
+ bsd/dev/sweet_perf.c | 12 +++++--
+ bsd/dev/sweet_rpm.c  | 76 +++++++++++++++++++++++++++++---------------
+ 2 files changed, 60 insertions(+), 28 deletions(-)
+
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index eb0e9a1..d85e218 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -771,7 +771,7 @@ ov_compact(const char *extra2)
+ 	if (sagit_renderer) {
+ 		sagit_memory_line(memory, sizeof(memory));
+ 	}
+-	in.extra2 = memory[0] && (!extra2 || !*extra2 || ((sec % 6) < 4 && !strstr(extra2, "calling"))) ? memory : extra2;
++	in.extra2 = memory[0] && (!extra2 || !*extra2 || ((sec % 6) < 4 && strncmp(extra2, "FPC: calling", 12) != 0)) ? memory : extra2;
+ 	char raster[20], summary[40];
+ 	sagit_scan_line(raster, sizeof(raster), false);
+ 	const char *ddr = sagit_ddr_line();
+@@ -902,7 +902,7 @@ sagit_input_overlay_full(void)
+ 				uint32_t gm = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE), gv = __atomic_load_n(&sagit_gpu_mv, __ATOMIC_ACQUIRE);
+ 				snprintf(g, sizeof(g), "%u/%u", gm > 19 ? gm : 19, gv ? gv : 772);
+ 			}
+-			snprintf(heat, sizeof(heat), "HEAT CPU %u%s GPU %s BW- | %s", mhz, capped ? "c" : "", g, t);
++			snprintf(heat, sizeof(heat), "HEAT CPU %u%s GPU %s %s | %s", mhz, capped ? "c" : "", g, sagit_ddr_line() ?: "BW-", t);
+ 			rows[offset++] = heat;
+ 		}
+ 		sagit_wlan_line(wlan, sizeof(wlan));
+@@ -912,6 +912,14 @@ sagit_input_overlay_full(void)
+ 			sagit_disp_line(disp, sizeof(disp));
+ 			sagit_rpm_line(rpm, sizeof(rpm));
+ 			rows[offset++] = disp;
++			if (sagit_ddr_line()) {
++				for (size_t j = 0; rpm[j]; j++) {
++					if (strncmp(&rpm[j], "DDR vote none", 13) == 0) {
++						strlcpy(&rpm[j], sagit_ddr_line(), sizeof(rpm) - j);
++						break;
++					}
++				}
++			}
+ 			rows[offset++] = rpm;
+ 			/* Owner, 2026-12-10 (Job 4): the center pad's trusted app, read-only probe from 240 s. */
+ 			if (sagit_fpc_line(fpc, sizeof(fpc))) {
+diff --git a/bsd/dev/sweet_rpm.c b/bsd/dev/sweet_rpm.c
+index c666e59..4ee3cf4 100644
+--- a/bsd/dev/sweet_rpm.c
++++ b/bsd/dev/sweet_rpm.c
+@@ -75,6 +75,7 @@ static uint32_t
+ fifo_avail_rx(void)
+ {
+ 	uint32_t head = *rpm.rx.head, tail = *rpm.rx.tail;
++	if (head >= rpm.rx.len || tail >= rpm.rx.len || ((head | tail) & 3u)) { return 0; }
+ 	return head >= tail ? head - tail : rpm.rx.len - tail + head;
+ }
+ 
+@@ -110,6 +111,7 @@ rpm_send(const uint32_t *w, uint32_t n)
+ 	uint32_t total = (n + 7u) & ~7u;
+ 	for (unsigned tries = 0;; tries++) {
+ 		uint32_t head = *rpm.tx.head, tail = *rpm.tx.tail;
++		if (head >= rpm.tx.len || tail >= rpm.tx.len || ((head | tail) & 3u)) { return false; }
+ 		uint32_t avail = tail <= head ? rpm.tx.len - head + tail : tail - head;
+ 		if (avail > total) {
+ 			break;
+@@ -174,6 +176,7 @@ rpm_rx_one(void)
+ 		}
+ 		break;
+ 	case CMD_OPEN: {
++		p2 &= 0xffffu;
+ 		uint32_t len = 8u + ((p2 + 7u) & ~7u), name[8] = {0};
+ 		if (avail < len) {
+ 			return false;
+@@ -209,7 +212,8 @@ rpm_rx_one(void)
+ 		}
+ 		fifo_peek(0, h, 16);
+ 		uint32_t chunk = h[2], left = h[3];
+-		if (avail < 16 + chunk) {
++		if (p1 != rpm.rcid || (chunk & 3u) || chunk > sizeof(rpm.resp) ||
++		    left > sizeof(rpm.resp) - chunk || avail < 16 + ((chunk + 7u) & ~7u)) {
+ 			return false;
+ 		}
+ 		if (cmd == CMD_TX_DATA) {
+@@ -241,7 +245,7 @@ rpm_rx_one(void)
+ #define RPM_POLL(ms, cond) ({                                   \
+ 	unsigned _i;                                            \
+ 	for (_i = 0; _i < (ms) && !(cond); _i++) {              \
+-	        while (rpm_rx_one()) {                          \
++	        for (unsigned _n = 0; _n < 32 && rpm_rx_one(); ++_n) {                          \
+ 	        }                                               \
+ 	        if (!(cond)) {                                  \
+ 	                delay(1000);                            \
+@@ -263,6 +267,8 @@ rpm_open(void)
+ 			printf("SWEET RPM: MMIO mapping failed\n");
+ 			return false;
+ 		}
++		bzero(&rpm.tx, sizeof(rpm.tx));
++		bzero(&rpm.rx, sizeof(rpm.rx));
+ 		volatile uint32_t *toc = (volatile uint32_t *)(ram + rpm_ram_size - 256);
+ 		uint32_t count = toc[1];
+ 		if (toc[0] != RPM_TOC_MAGIC || count > 20) {
+@@ -272,9 +278,12 @@ rpm_open(void)
+ 		for (uint32_t i = 0; i < count; i++) {
+ 			uint32_t id = toc[2 + 3 * i], off = toc[3 + 3 * i], size = toc[4 + 3 * i];
+ 			struct rpm_fifo *f = id == RPM_FIFO_AP2R ? &rpm.tx : id == RPM_FIFO_R2AP ? &rpm.rx : NULL;
+-			if (f == NULL || off + size > rpm_ram_size || (size & 3u)) {
++			if (f == NULL || off > rpm_ram_size - 264u || size < 128u || size > rpm_ram_size - 264u - off || ((off | size) & 7u)) {
+ 				continue;
+ 			}
++			if (rpm_ram_pa == 0x778000u && (size != 0x6f8u || off != (f == &rpm.tx ? 0x200u : 0x900u))) {
++				return false; /* only the measured sagit layout */
++			}
+ 			f->tail = (volatile uint32_t *)(ram + off);
+ 			f->head = f->tail + 1;
+ 			f->data = f->tail + 2;
+@@ -330,11 +339,15 @@ rpm_request_kv(const char *what, uint32_t set, uint32_t type, uint32_t id, const
+ 		return false;
+ 	}
+ 	/* "req", length, then {type, length, data} records */
++	if (rpm.resp_len < 20u || rpm.resp[0] != 0x00716572u || rpm.resp[1] != rpm.resp_len - 8u) {
++		return false;
++	}
+ 	bool acked = false, err = false;
+ 	uint32_t words = MIN(rpm.resp_len / 4, 2u + rpm.resp[1] / 4), i = 2;
+ 	while (i + 2 <= words) {
+ 		uint32_t rtype = rpm.resp[i], len = rpm.resp[i + 1];
+-		if (rtype == 0x2367736du && rpm.resp[i + 2] == msg) {
++		if (len > 4u * (words - i - 2u)) { return false; }
++		if (rtype == 0x2367736du && len == 4u && rpm.resp[i + 2] == msg) {
+ 			acked = true;
+ 		} else if (rtype == 0x00727265u) {
+ 			char text[32] = {0};
+@@ -344,7 +357,7 @@ rpm_request_kv(const char *what, uint32_t set, uint32_t type, uint32_t id, const
+ 		}
+ 		i += 2 + (len + 3) / 4;
+ 	}
+-	return acked && !err;
++	return acked && !err && i == words;
+ }
+ 
+ /* nkvp {key, 4, value} records */
+@@ -534,54 +547,65 @@ sweet_rpm_clk_scaling(void)
+ 
+ /*
+  * SAGIT (MSM8998) GPU bus votes (owner YES 2026-12-10/11; boot-arg sagit_ddrvote=1, off by default).
+- * As stock's msm_bus rpm-smd client: master GFX3D (ICBID 6) "bmas" and slave EBI (ICBID 0) "bslv",
+- * key "bw", 64-bit bytes/s, plus the BIMC clock "clk2" 0 in kHz (bw / 8-byte bus), active set only.
+- * 342 MHz -> 6.1 GB/s, 414 -> 8.1 GB/s, GPU off -> 0. The RPM's clock-scaling switch is NOT touched
+- * (it needs a full clock handoff), so an acked vote may still be ignored by the RPM (GUESS).
+- * Any failure: one try to vote 0, then no further vote this boot.
++ * Xiaomi KGSL -> bw_vbif -> devbw, active set. IB is the DT bucket
++ * in MiB/s. Default AB is floor(IB / 4) MiB/s. The two-channel
++ * adjusted AB is below IB. IB / buswidth wins for the BIMC clock.
++ * mas-oxili is AP-owned (bypass), so only slv-ebi gets an RPM AB vote.
++ * Leave clock scaling, CX/MX and all other RPM resources untouched.
+  */
+ #include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <pexpert/pexpert.h>
+ extern volatile uint32_t sagit_gpu_mhz;
+ static const char *volatile ddr_line;
++const char *sagit_ddr_line(void);
++void sagit_ddrvote_start(void);
+ 
+ const char *
+ sagit_ddr_line(void)
+ {
+-	return ddr_line;
++	return __atomic_load_n(&ddr_line, __ATOMIC_ACQUIRE);
+ }
+ 
+ static bool
+-ddr_vote(uint64_t bw)
++ddr_vote(uint32_t ib)
+ {
+-	uint32_t kv_bw[4] = {0x00007762u, 8u, (uint32_t)bw, (uint32_t)(bw >> 32)};     /* "bw", 8 bytes */
+-	uint32_t kv_clk[3] = {0x007a484bu, 4u, (uint32_t)(bw / 8u / 1000u)};          /* "KHz " */
++	if (ib && ib != 5859 && ib != 7759) {
++		return false;
++	}
++	uint64_t ab = (uint64_t)(ib / 4u) << 20;
++	uint32_t kv_bw[4] = {0x00007762u, 8u, (uint32_t)ab, (uint32_t)(ab >> 32)};
++	uint32_t kv_clk[3] = {0x007a484bu, 4u, (ib * 131072u + 999u) / 1000u};
+ 	lck_mtx_lock(&sweet_rpm_lock);
+-	bool ok = rpm_request_kv("bmas gfx3d", 0, 0x73616d62u, 6, kv_bw, 4) &&
+-	    rpm_request_kv("bslv ebi", 0, 0x766c7362u, 0, kv_bw, 4) &&
+-	    rpm_request_kv("clk2 bimc", 0, 0x326b6c63u, 0, kv_clk, 3);
++	bool ok = rpm_request_kv("bslv ebi", 0, 0x766c7362u, 0, kv_bw, 4);
++	if (ok || !ib) {
++		ok = rpm_request_kv("clk2 bimc", 0, 0x326b6c63u, 0, kv_clk, 3) && ok;
++	}
+ 	lck_mtx_unlock(&sweet_rpm_lock);
+-	printf("SAGIT RPM: GPU bus vote %llu B/s, BIMC %u kHz: %s\n", bw, kv_clk[2], ok ? "acked" : "FAILED");
++	printf("SAGIT RPM: EBI %llu B/s BIMC %u kHz %s\n", ab, kv_clk[2], ok ? "acked" : "failed");
+ 	return ok;
+ }
+ 
+ static void
+ ddr_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+-	uint64_t cur = 0;
++	uint32_t cur = 0;
+ 	for (;;) {
+ 		uint32_t mhz = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE);
+-		uint64_t want = mhz >= 414 ? 8100000000ull : mhz >= 342 ? 6100000000ull : 0;
++		uint32_t want = mhz == 414 ? 7759 : mhz == 342 ? 5859 : 0;
+ 		if (want != cur) {
+ 			if (!ddr_vote(want)) {
+-				bool undone = (cur == 0 && want == 0) || ddr_vote(0);
+-				ddr_line = undone ? "DDR err, no vote" : "DDR err, undo failed";
++				const char *msg = ddr_vote(0) ? "BW fail" : "BW err!";
++				__atomic_store_n(&ddr_line, msg, __ATOMIC_RELEASE);
+ 				return;
+ 			}
+ 			cur = want;
+-			ddr_line = want == 8100000000ull ? "DDR 8.1G" : want ? "DDR 6.1G" : "DDR 0";
++			__atomic_store_n(&ddr_line, want == 7759 ? "BW9ack" : want ? "BW8ack" : "BW0ack", __ATOMIC_RELEASE);
+ 		}
+-		delay(500 * 1000);
++		uint64_t deadline;
++		clock_interval_to_deadline(250, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&rpm, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
+ 	}
+ }
+ 
+@@ -596,12 +620,12 @@ sagit_ddrvote_start(void)
+ 	rpm_ram_size = 0x7000u;
+ 	rpm_ipc_pa = 0x17911000u;
+ 	rpm_ipc_off = 0x8u;
+-	ddr_line = "DDR wait";
++	__atomic_store_n(&ddr_line, "BW wait", __ATOMIC_RELEASE);
+ 	thread_t t;
+ 	if (kernel_thread_start(ddr_thread, NULL, &t) == KERN_SUCCESS) {
+ 		thread_deallocate(t);
+ 	} else {
+-		ddr_line = "DDR err, no thread";
++		__atomic_store_n(&ddr_line, "BW thread!", __ATOMIC_RELEASE);
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+-- 
+2.53.0
+

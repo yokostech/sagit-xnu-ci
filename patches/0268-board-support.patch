@@ -1,0 +1,106 @@
+From aed4e989197b5f794cc45745d9e67c779cfcbb59 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 15:22:33 +0100
+Subject: [PATCH] Coordinate display sleep and two-string backlight levels
+
+---
+ bsd/dev/sagit_wled.c                  | 45 +++++++++++++++++++++++++--
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  5 +++
+ 2 files changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/dev/sagit_wled.c b/bsd/dev/sagit_wled.c
+index f278c04..4c6b76c 100644
+--- a/bsd/dev/sagit_wled.c
++++ b/bsd/dev/sagit_wled.c
+@@ -15,6 +15,7 @@
+ #include <sys/systm.h>
+ #include <mach/thread_act.h>
+ #include <kern/clock.h>
++#include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ #include <pexpert/pexpert.h>
+@@ -43,8 +44,8 @@ wled_get(unsigned string, uint32_t *level)
+ 	return true;
+ }
+ 
+-bool
+-sagit_wled_set(uint32_t level)
++static bool
++wled_apply(uint32_t level)
+ {
+ 	uint8_t module = 0;
+ 	uint32_t now[2];
+@@ -56,6 +57,46 @@ sagit_wled_set(uint32_t level)
+ 	       wled_get(0, &now[0]) && wled_get(1, &now[1]) && now[0] == level && now[1] == level && sagit_wled_sync();
+ }
+ 
++static LCK_GRP_DECLARE(wled_group, "sagit dim");
++static LCK_MTX_DECLARE(wled_lock, &wled_group);
++static uint32_t resume_level;
++void sagit_wled_sleep(bool sleeping);
++
++bool
++sagit_wled_set(uint32_t level)
++{
++	lck_mtx_lock(&wled_lock);
++	bool ok = true;
++	if (resume_level) {
++		resume_level = MIN(MAX(level, WLED_MIN), WLED_MAX);
++	} else {
++		ok = wled_apply(level);
++	}
++	lck_mtx_unlock(&wled_lock);
++	return ok;
++}
++
++void
++sagit_wled_sleep(bool sleeping)
++{
++	uint32_t level, other;
++	lck_mtx_lock(&wled_lock);
++	if (sleeping && !resume_level && wled_get(0, &level) && wled_get(1, &other) &&
++	    level == other && level >= WLED_MIN) {
++		if (wled_apply(WLED_MIN)) {
++			resume_level = level;
++		} else {
++			(void)wled_apply(level);
++		}
++	} else if (!sleeping && resume_level) {
++		if (!wled_apply(resume_level) && !wled_apply(resume_level)) {
++			printf("SAGIT WLED: wake failed, slider remains active\n");
++		}
++		resume_level = 0;
++	}
++	lck_mtx_unlock(&wled_lock);
++}
++
+ static void
+ wled_wait(unsigned s)
+ {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1ed9274..0727642 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -227,6 +227,7 @@ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+ static uint32_t sagit_bl;
+ static uint32_t sagit_dim = 256;        /* 256: picture as it is */
+ static void sagit_dim_set(uint32_t dim);
++extern "C" void sagit_wled_sleep(bool sleeping);
+ extern "C" bool sagit_wled_set(uint32_t level);
+ #define SWEET_BL_STEP_MS        16
+ 
+@@ -1430,6 +1431,10 @@ AppleCLCD::setPower(bool on)
+ 			fDirty |= sweet_fb_swap_count != 0;     /* show the last frame again */
+ 		}
+ 	}
++	int dim = 0;
++	if (sagit_bl == 2 && PE_parse_boot_argn("sagit_dim", &dim, sizeof(dim)) && dim == 1) {
++		sagit_wled_sleep(!on);
++	}
+ 	if (on && fDirty) {
+ 		presentPending();
+ 	}
+-- 
+2.53.0
+

@@ -1,0 +1,633 @@
+From 9b86ab02f6ce49e0ddcb697f0ebd9ebd890e07e5 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 15:21:35 +0100
+Subject: [PATCH] Add late signed sensor navigation, Home arbitration and
+ peripheral status
+
+---
+ bsd/dev/sagit_fpc.c   | 283 ++++++++++++++++++++++++++++++++++++++----
+ bsd/dev/sagit_home.h  |  16 +++
+ bsd/dev/sagit_info.c  |  24 +++-
+ bsd/dev/sweet_gpu.c   |  30 ++++-
+ bsd/dev/sweet_perf.c  |  12 +-
+ bsd/dev/sweet_touch.c |  44 ++++++-
+ 6 files changed, 374 insertions(+), 35 deletions(-)
+ create mode 100644 bsd/dev/sagit_home.h
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 7416349..0c3141b 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -1,23 +1,6 @@
+-/*
+- * SAGIT, Job 4 (owner, 2026-12-10: "center Home button via the trustlet", YES): stage 1, a
+- * read-only probe for the stock route (FPC-TRUSTLET.md). Off unless boot-arg sagit_fpc=1
+- * (gpu.img sets it). It waits until sagit_fpc_at= seconds after boot (default 240), so the
+- * GPU's results are on the overlay before anything new happens, then:
+- *
+- *  1. Reads the GPT partition "modem" (NON-HLOS, a FAT file system) on the UFS LUN that holds
+- *     it, with the kernel's READ(10)-only path (sweet_ufs_part_read), and lists the stock
+- *     fingerprint apps in its IMAGE directory: fpcsgt.* (FPC) and goodixfp.* (Goodix), the
+- *     .mdt's ELF class and program header count, and the split segments .b00-.bNN with sizes.
+- *     Nothing else is read: no persist, no template, no other partition. Nothing is written.
+- *  2. Makes the first secure call stock makes for these apps, QSEOS_APP_LOOKUP (is it loaded?),
+- *     once for each name, printing "FPC: calling TrustZone" on the overlay 1.5 s before each
+- *     call and the return values after it. No app is loaded, started or sent a command; no
+- *     listener, no other secure service. A reset here comes after the GPU photo.
+- *
+- * Stage 2 (app start, the navigation commands, IRQ121, Home) needs this row from the phone
+- * first: which app exists, whether QSEE answers on the fastboot boot path. The side keys stay
+- * Home. Row: FPC <state> | <fpc files> <goodix files> | <lookups>.
+- */
++/* sagit_fpc=1 inventory, 2 adds signed navigation apps after 240s. */
++#include <machine/machine_routines.h>
++#include <libkern/crypto/sha2.h>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <stdarg.h>
+@@ -126,7 +109,7 @@ fat_end(const struct fat *f, uint32_t clus)
+ struct app {
+ 	const char *base;               /* 8 characters, space padded */
+ 	const char *show;
+-	uint32_t segs, bytes, mdt, mdt_clus;
++	uint32_t segs, bytes, mdt, mdt_clus, clus[8], len[8];
+ 	bool seen;
+ };
+ 
+@@ -149,6 +132,11 @@ fpc_entry(const uint8_t *d, struct app *apps, unsigned napps)
+ 			apps[a].mdt_clus = (uint32_t)le16(d + 26) | (uint32_t)le16(d + 20) << 16;
+ 		} else if (d[8] == 'B' && d[9] >= '0' && d[9] <= '9' && d[10] >= '0' && d[10] <= '9') {
+ 			apps[a].segs++;
++			unsigned i = (unsigned)(d[9]-'0') * 10 + (unsigned)(d[10]-'0');
++			if (i < 8) {
++				apps[a].len[i] = size;
++				apps[a].clus[i] = (uint32_t)le16(d + 26) | (uint32_t)le16(d + 20) << 16;
++			}
+ 		}
+ 	}
+ }
+@@ -258,6 +246,248 @@ fpc_sleep_ms(unsigned ms)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/* sagit_fpc=2. Last 2 MiB at 0x9f000000 inside both sagit splash
++ * reservations, beyond framebuffer and direct slots. Normal NC. No
++ * listener, storage service, enrollment, template or match operations. */
++#define NAV_PA 0x9f000000u
++#define PAY 4096u
++#define IMAGE 0x40000u
++static uint8_t *nav;
++static bool quarantine, whitelist;
++static uint32_t appid, sequence;
++static bool vacant[2];
++static struct app candidates[2];
++static struct fat volume;
++static int nav_mode;
++int64_t sagit_nav_call(unsigned op, uint32_t id, uint32_t len, uint64_t r[3]);
++void sagit_home_event(bool center, bool down);
++void sagit_overlay_alert(void);
++
++static bool
++nav_file(uint32_t c, uint32_t n, uint8_t *dst)
++{
++	const struct fat *f = &volume;
++	while (n) {
++		if (fat_end(f, c) || (uint64_t)(c + 1) * (f->fat32 ? 4 : 2) > (uint64_t)f->fatsz * f->bps) { return false; }
++		uint64_t off = ((uint64_t)f->first_data + (uint64_t)(c - 2) * f->spc) * f->bps;
++		uint32_t take = MIN(n, f->spc * f->bps);
++		if (off + take > fpc_nblocks * FPC_BLOCK || fpc_read(off, take, dst)) { return false; }
++		n -= take;
++		dst += take;
++		c = fat_next(f, c);
++	}
++	return c >= (f->fat32 ? 0x0ffffff8u : 0xfff8u);
++}
++
++static bool
++nav_image(unsigned which)
++{
++	const struct app *a = &candidates[which];
++	const uint32_t sizes[] = {679240, 1740069};
++	const char *digests[] = {
++		"8a069a1f53d4e8323da69cd42249276e2b86461c63e16a6f299f1e9eac4db42e",
++		"16a5d18b44551c5c9cd55c10476fcc665bc15b2291416d34d2f6da28d2304749"
++	};
++	uint8_t *p = nav + IMAGE;
++	if (a->bytes != sizes[which] || a->mdt != 7004 || a->segs != 8 || !nav_file(a->mdt_clus, a->mdt, p) ||
++	    le32(p + 28) != 52 || le16(p + 42) != 32 || le16(p + 44) != 8) { return false; }
++	uint32_t used = a->mdt;
++	for (unsigned i = 0; i < 8; i++) {
++		uint32_t n = le32(p + 52 + i * 32 + 16);
++		if (!n || n > a->bytes - used || n != a->len[i] || !nav_file(a->clus[i], n, p + used)) { return false; }
++		used += n;
++	}
++	if (used != a->bytes) { return false; }
++	SHA256_CTX ctx;
++	uint8_t hash[32];
++	SHA256_Init(&ctx);
++	SHA256_Update(&ctx, &a->mdt, 4);
++	SHA256_Update(&ctx, p, used);
++	SHA256_Final(hash, &ctx);
++	const char hex[] = "0123456789abcdef";
++	for (unsigned j = 0; j < 32; j++) {
++		if (digests[which][2*j] != hex[hash[j] >> 4] || digests[which][2*j+1] != hex[hash[j] & 15]) { return false; }
++	}
++	return true;
++}
++
++static bool
++nav_rpc(unsigned op, uint32_t id, uint32_t len)
++{
++	if (quarantine) { return false; }
++	uint64_t r[3] = {0};
++	fpc_status("FPC: calling TrustZone %u", op);
++	printf("FPC: calling TrustZone %u\n", op);
++	__asm__ volatile("dsb sy" ::: "memory");
++	int64_t rc = sagit_nav_call(op, id, len, r);
++	__asm__ volatile("dsb sy" ::: "memory");
++	uint32_t result = (uint32_t)r[0];
++	printf("FPC: TrustZone returned %lld result %#x\n", rc, result);
++	fpc_status("ret %lld/%x", rc, result);
++	if (rc || (op && (result == 1 || result == 2))) { quarantine = true; return false; }
++	if (!op) { whitelist = result >= 0x400000; return result != 0xffffffffu; }
++	if (result) { return false; }
++	if (op == 1) {
++		if (r[1] != 0xee01 || !r[2] || r[2] > 0xffffffffu) { quarantine = true; return false; }
++		appid = (uint32_t)r[2];
++	}
++	return true;
++}
++
++static int
++nav_command(bool goodix, uint32_t cmd, uint32_t size)
++{
++	uint32_t *req = (uint32_t *)nav, *p = (uint32_t *)(nav + PAY);
++	uint64_t *more = (uint64_t *)(nav + 256);
++	if (!appid || quarantine || !size || size > IMAGE - PAY) { return -1; }
++	bzero(nav, PAY + size);
++	memset(nav + 64, 0xff, 64);
++	more[0] = NAV_PA + 64;
++	more[1] = 64;
++	more[2] = NAV_PA + 512;
++	more[3] = 32;
++	req[128] = 0x80000000u | (goodix ? 20u : 4u);
++	req[129] = size;
++	if (!goodix) {
++		req[0] = size;
++		req[1] = NAV_PA + PAY;
++		p[0] = cmd == 62 ? 6 : 10;
++		p[1] = cmd == 62 ? 2 : cmd;
++		p[2] = ~0u;
++	} else {
++		clock_sec_t sec;
++		clock_nsec_t ns;
++		clock_get_system_nanotime(&sec, &ns);
++		req[0] = ++sequence;
++		req[1] = 1;
++		req[2] = (uint32_t)(sec % 86400) * 1000 + (uint32_t)ns / 1000000;
++		req[4] = cmd;
++		req[5] = NAV_PA + PAY;
++		req[6] = size;
++		if (cmd == 1071) { p[24] = 4; }
++		if (cmd == 1016) {
++			nav[PAY + 223204] = 2;
++			p[223248/4] = 512;
++			p[223768/4] = 1;
++		}
++	}
++	for (unsigned i = 0; i < 3; i++) {
++		if (!nav_rpc(whitelist ? 4 : 3, appid, 0) || req[16]) { return -1; }
++		if (!goodix) { return (int32_t)p[2]; }
++		if (req[17]) { return -1; }
++		if (cmd == 1000 && (p[25] < 1 || p[25] > 3)) { return -1; }
++		if (cmd != 1016) { return 0; }
++		if (p[223768/4] != 4 && p[223768/4] != 5) { return (int)(p[24] & 6u); }
++	}
++	return -1;
++}
++
++static bool
++nav_init(bool g)
++{
++	if (!g) {
++		return !nav_command(false, 62, PAY) && !nav_command(false, 4, PAY) && !nav_command(false, 2, PAY);
++	}
++	return !nav_command(true, 1000, 352) && !nav_command(true, 1001, 168) &&
++	       !nav_command(true, 1005, 100) && !nav_command(true, 1017, 96) && !nav_command(true, 1071, 100);
++}
++
++static bool
++nav_sample(bool g, bool *down)
++{
++	int r = g ? nav_command(true, 1016, 223776) : nav_command(false, 0, PAY);
++	if (g && !r) { return true; }
++	if (g ? (r != 2 && r != 4) : (r != 0 && r != 1)) { return false; }
++	bool next = g ? r == 2 : r == 0;
++	if (!g && nav_command(false, next ? 1 : 2, PAY)) { return false; }
++	*down = next;
++	return true;
++}
++
++static bool
++nav_poll(volatile uint32_t *r, uint32_t mask, uint32_t value)
++{
++	for (unsigned i = 0; i < 100; i++) {
++		if ((*r & mask) == value) { return true; }
++		delay(10);
++	}
++	return false;
++}
++
++static void
++nav_run(void)
++{
++	if (!vacant[0] || !vacant[1]) { fpc_status("lookup busy"); return; }
++	nav = (uint8_t *)ml_io_map_wcomb(NAV_PA, 0x200000);
++	if (!nav || !nav_rpc(0, 0, 0)) { fpc_status("no QSEE version"); return; }
++	volatile uint32_t *vote = (void *)ml_io_map(0x152000, 4096), *bus = (void *)ml_io_map(0x125000, 4096);
++	volatile uint32_t *spi = (void *)ml_io_map(0x130000, 4096), *en = (void *)ml_io_map(0x3923000, 4096);
++	volatile uint32_t *rst = (void *)ml_io_map(0x3925000, 4096), *irq = (void *)ml_io_map(0x3d79000, 4096);
++	if (!vote || !bus || !spi || !en || !rst || !irq || (spi[1] & 1) || (spi[3] & 1) ||
++	    (en[1] & 2) || (rst[1] & 2)) { fpc_status("pins/clock busy"); return; }
++	uint32_t saved[4], ahb = vote[1] & 0x8000;
++	for (unsigned i = 0; i < 4; i++) { saved[i] = spi[4+i]; }
++	vote[1] |= 0x8000;
++	const char *why = "BLSP2 AHB";
++	if (!nav_poll(bus + 1, 1u << 31, 0)) { goto out; }
++	/* QUP6 SPI XO / 10 x 1/2, MND width 8. No normal-world SPI transfers. */
++	spi[5] = 1; spi[6] = 254; spi[7] = 253; spi[4] = (2u << 12) | 19; spi[3] |= 1;
++	why = "QUP6 clock";
++	if (!nav_poll(spi + 3, 1, 0)) { goto restore; }
++	spi[1] |= 1;
++	if (!nav_poll(spi + 1, 1u << 31, 0)) { goto restore; }
++	why = "app hash/layout";
++	for (int g = 1; g >= 0 && !quarantine; g--) {
++		if (!nav_image((unsigned)g)) { continue; }
++		irq[2] = 0; irq[0] = g ? 192 : 1;
++		rst[1] = 0; rst[0] = 512; en[1] = 2; en[0] = 512;
++		fpc_sleep_ms(5);
++		rst[1] = 2; delay(200); rst[1] = 0; fpc_sleep_ms(6);
++		rst[1] = 2; fpc_sleep_ms(6);
++		why = "app/sensor";
++		bool ready = nav_rpc(1, candidates[g].mdt, candidates[g].bytes) && nav_init(g != 0);
++		if (ready) {
++			bool down = false, armed = g != 0;
++			unsigned active = 0, count = 0, idle = 0, storm = 0;
++			irq[2] = (3 << 5) | (1 << 4) | (1 << 2) | 2;
++			irq[3] = 0;
++			for (;;) {
++				fpc_status("%s nav %u", g ? "Goodix" : "FPC", count);
++				fpc_sleep_ms(12);
++				if (!(irq[3] & 1) && (armed || g) && ++idle < (down ? 5u : 80u)) { storm = 0; continue; }
++				if (++storm > 32 || !nav_sample(g != 0, &down)) { break; }
++				idle = 0;
++				irq[3] = 0;
++				if (!down) { armed = true; }
++				if (armed) {
++					if (down && !active) { count++; }
++					sagit_home_event(true, down);
++				}
++				active = down ? active + 1 : 0;
++				if (active > 120) { break; }
++			}
++			sagit_home_event(true, false);
++			why = "nav stopped";
++		}
++		if (appid && !quarantine) {
++			if (!nav_rpc(2, appid, 0)) { quarantine = true; }
++			appid = 0;
++		}
++		irq[2] = 0; rst[1] = 0; fpc_sleep_ms(1); en[1] = 0;
++		if (ready) { break; }
++	}
++restore:
++	spi[1] &= ~1u;
++	for (unsigned i = 0; i < 4; i++) { spi[4+i] = saved[i]; }
++	spi[3] |= 1;
++	(void)nav_poll(spi + 3, 1, 0);
++out:
++	if (!ahb) { vote[1] &= ~0x8000u; }
++	if (!quarantine) { bzero(nav, 0x200000); }
++	fpc_status("%s", quarantine ? "QSEE stopped" : why);
++	sagit_overlay_alert();
++}
++
+ static void
+ fpc_files_step(void)
+ {
+@@ -297,6 +527,8 @@ fpc_files_step(void)
+ 		printf("FPC: modem on LUN %u (%llu MiB): %s\n", fpc_lun, fpc_nblocks * FPC_BLOCK >> 20, why);
+ 		return;
+ 	}
++	volume = f;
++	memcpy(candidates, apps, sizeof(apps));
+ 	char kinds[2][16];
+ 	for (int a = 0; a < 2; a++) {
+ 		mdt_kind(&f, &apps[a], kinds[a], sizeof(kinds[a]));
+@@ -330,6 +562,7 @@ fpc_lookup_step(void)
+ 		printf("FPC: TrustZone returned %lld: result %#llx type %#llx data %#llx (name at %#llx)\n",
+ 		    x0, r[0], r[1], r[2], pa);
+ 		/* "f 0 ffffffff": x0, then the result (0xffffffff: not loaded; 0 with type ee01: loaded, id) */
++		vacant[i] = !x0 && (uint32_t)r[0] == 0xffffffffu;
+ 		char id[24] = "";
+ 		if (r[1] == 0xee01) {
+ 			snprintf(id, sizeof(id), " id%llu", r[2]);
+@@ -364,6 +597,7 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 	fpc_status("reading modem (read only)");
+ 	fpc_files_step();
+ 	fpc_lookup_step();
++	if (nav_mode == 2 && volume.bps) { nav_run(); }
+ }
+ 
+ void
+@@ -371,7 +605,8 @@ sagit_fpc_start(void)
+ {
+ 	int on = 0;
+ 	(void)PE_parse_boot_argn("sagit_fpc", &on, sizeof(on));
+-	fpc_on = on == 1;
++	nav_mode = on;
++	fpc_on = on == 1 || on == 2;
+ 	if (!fpc_on) {
+ 		return;
+ 	}
+@@ -390,7 +625,9 @@ sagit_fpc_line(char *line, size_t size)
+ 	if (fpc_on != 1) {
+ 		return false;
+ 	}
+-	if (strncmp(fpc_state, "FPC: calling", 12) == 0) {
++	if (nav_mode == 2 && strncmp(fpc_state, "FPC: calling", 12)) {
++		snprintf(line, size, "FPC %s", fpc_state);
++	} else if (strncmp(fpc_state, "FPC: calling", 12) == 0) {
+ 		snprintf(line, size, "%s", fpc_state);
+ 	} else {
+ 		snprintf(line, size, "FPC %s | %s | %s", fpc_state, fpc_files[0] ? fpc_files : "-", fpc_tz[0] ? fpc_tz : "-");
+diff --git a/bsd/dev/sagit_home.h b/bsd/dev/sagit_home.h
+new file mode 100644
+index 0000000..90f9007
+--- /dev/null
++++ b/bsd/dev/sagit_home.h
+@@ -0,0 +1,16 @@
++#ifndef SAGIT_HOME_H
++#define SAGIT_HOME_H
++/* Single serialized HID stream. Transfer only on a confirmed contact. */
++struct sagit_home {
++	unsigned mode; /* 0 automatic, 1 side, 2 center */
++	bool center, down;
++};
++static inline int
++home_change(struct sagit_home *h, bool center, bool down)
++{
++	if (center && down && !h->mode) { h->center = true; }
++	if (center != (h->mode == 2 || h->center) || down == h->down) { return -1; }
++	h->down = down;
++	return down;
++}
++#endif
+diff --git a/bsd/dev/sagit_info.c b/bsd/dev/sagit_info.c
+index bbfa2aa..c938eed 100644
+--- a/bsd/dev/sagit_info.c
++++ b/bsd/dev/sagit_info.c
+@@ -110,24 +110,37 @@ peek(uint32_t pa)
+ 	return v;
+ }
+ 
+-static void
++static char devices[68];
++static bool devices_done;
++const char *sagit_devices(void);
++const char *
++sagit_devices(void)
++{
++	return __atomic_load_n(&devices_done, __ATOMIC_ACQUIRE) ? devices : NULL;
++}
++
++static unsigned
+ peripheral_pmic_state(const char *name, uint16_t ppid)
+ {
+ 	uint8_t id[2], enable;
+ 	if (!sweet_pmic_read_n(ppid, 0x04, id, sizeof(id)) ||
+ 	    !sweet_pmic_read(ppid, 0x46, &enable)) {
+ 		printf("SAGIT PERIPHERALS: %s: observer read failed\n", name);
+-		return;
++		return 0xff;
+ 	}
+ 	printf("SAGIT PERIPHERALS: %s: type %#x/%#x enable %#x\n", name, id[0], id[1], enable);
++	return id[1];
+ }
+ 
+ static void
+ peripheral_state(void)
+ {
++	uint32_t state[16] = {0};
++	unsigned k = 0;
+ #define REPORT_PAIR(name, left, right) do { \
+ 	uint32_t lvalue = peek(left); \
+ 	uint32_t rvalue = peek(right); \
++	state[k++] = lvalue; \
+ 	printf("SAGIT PERIPHERALS: %s: %#x %#x\n", name, lvalue, rvalue); \
+ } while (0);
+ 	SAGIT_GCC_STATE(REPORT_PAIR)
+@@ -139,8 +152,11 @@ peripheral_state(void)
+ 		printf("SAGIT PERIPHERALS: MMSS clock unavailable; skipped MMCC\n");
+ 	}
+ #undef REPORT_PAIR
+-	peripheral_pmic_state("PMI8998 haptics", 0x3c0u);
+-	peripheral_pmic_state("PMI8998 indicator LEDs", 0x3d0u);
++	unsigned vib = peripheral_pmic_state("PMI8998 haptics", 0x3c0u);
++	unsigned led = peripheral_pmic_state("PMI8998 indicator LEDs", 0x3d0u);
++	snprintf(devices, sizeof(devices), "VibID%02x LED%02x SSCr%u BT%u A%u CAM%u MSSr%u", vib, led, state[5]&1,
++	    !(state[2] >> 31), !(state[3] >> 31), k >= 15 ? !(state[13] >> 31) : 9, state[0]&1);
++	__atomic_store_n(&devices_done, true, __ATOMIC_RELEASE);
+ 	printf("SAGIT PERIPHERALS: DONE\n");
+ }
+ 
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 92d8396..8dd813a 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1474,9 +1474,35 @@ scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, u
+ 	return ret;
+ }
+ 
+-/* Any owner: fn is the full SMC64 function id; r = x1, x2, x3 (qcom scm_call2: desc->ret[0..2]). */
++static int64_t scm_extra(uint64_t fn, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t extra, uint64_t r[3]);
+ static int64_t
+ scm_call_fn(uint64_t fn, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t r[3])
++{
++	return scm_extra(fn, arginfo, a, b, c, 0, r);
++}
++
++int64_t sagit_nav_call(unsigned op, uint32_t id, uint32_t len, uint64_t r[3]);
++int64_t
++sagit_nav_call(unsigned op, uint32_t id, uint32_t len, uint64_t r[3])
++{
++	const uint64_t pa = 0x9f000000u;
++	switch (op) {
++	case 0: return scm_call_fn(0x42000603, 1, 15, 0, 0, r);
++	case 1:
++		if (id == 7004 && (len == 679240 || len == 1740069)) {
++			return scm_call_fn(0x72000101, 3, id, len, pa + 0x40000, r);
++		}
++		break;
++	case 2: return scm_call_fn(0x72000102, 1, id, 0, 0, r);
++	case 3: return scm_extra(0x70000001, 0x885, id, pa, 64, pa + 256, r);
++	case 4: return scm_extra(0x70000006, 0x8887, id, pa, 64, pa + 256, r);
++	}
++	return -1;
++}
++
++/* Any owner: fn is the full SMC64 function id; r = x1, x2, x3 (qcom scm_call2: desc->ret[0..2]). */
++static int64_t
++scm_extra(uint64_t fn, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t extra, uint64_t r[3])
+ {
+ 	lck_mtx_lock(&sagit_scm_lock);
+ 	int64_t ret = -1;
+@@ -1507,7 +1533,7 @@ scm_call_fn(uint64_t fn, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, u
+ 		register uint64_t x0 __asm__("x0"), x1 __asm__("x1"), x2 __asm__("x2"), x3 __asm__("x3");
+ 		register uint64_t x4 __asm__("x4"), x5 __asm__("x5"), x6 __asm__("x6"), x7 __asm__("x7");
+ 		do {
+-			x0 = a0; x1 = arginfo; x2 = a; x3 = b; x4 = c; x5 = 0; x6 = a6; x7 = 0;
++			x0 = a0; x1 = arginfo; x2 = a; x3 = b; x4 = c; x5 = extra; x6 = a6; x7 = 0;
+ 			__asm__ volatile("smc #0"
+ 			    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+ 			    :
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index d85e218..9a3af2e 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -659,6 +659,8 @@ void sagit_wlan_line(char *line, size_t size);                  /* sagit_info.c
+ void sagit_rpm_line(char *line, size_t size);                   /* sagit_info.c, read only, late */
+ void sagit_disp_line(char *line, size_t size);
+ void sagit_scan_line(char *out, size_t size, bool full);
++bool sagit_home_center(void);
++const char *sagit_devices(void);
+ bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
+ int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);       /* sagit_thermal.c */
+ uint32_t sagit_cpu_mhz(bool *capped);                           /* sagit_cpuclk.c */
+@@ -766,7 +768,11 @@ ov_compact(const char *extra2)
+ 	in.rkept = sagit_rlevel_kept();
+ 	in.crashes = sagit_crash_count();
+ 	in.up_s = (uint32_t)sec;
+-	in.last_key = key;
++	char status[41], fpc_now[68];
++	if (!extra2 && sagit_fpc_line(fpc_now, sizeof(fpc_now))) { extra2 = fpc_now; }
++	const char *hw = sagit_devices();
++	snprintf(status, sizeof(status), "Home:%s %.28s", sagit_home_center() ? "center" : "side", hw && sec % 6 < 3 ? hw : key);
++	in.last_key = status;
+ 	char memory[45] = "";
+ 	if (sagit_renderer) {
+ 		sagit_memory_line(memory, sizeof(memory));
+@@ -793,7 +799,7 @@ sagit_input_overlay(void)
+ 		return;
+ 	}
+ 	char fpc[68] = "";
+-	if (sagit_renderer && !sagit_fpc_line(fpc, sizeof(fpc))) {
++	if (!sagit_fpc_line(fpc, sizeof(fpc))) {
+ 		fpc[0] = 0;
+ 	}
+ 	ov_compact(fpc);
+@@ -929,6 +935,8 @@ sagit_input_overlay_full(void)
+ 	}
+ 	sagit_scan_line(raster, sizeof(raster), true);
+ 	rows[offset++] = raster;
++	if (sagit_devices()) { rows[offset++] = sagit_devices(); }
++	if (!sagit_renderer && sagit_fpc_line(fpc, sizeof(fpc))) { rows[offset++] = fpc; }
+ 	lck_mtx_lock(&sagit_input_trace_lock);
+ 	uint32_t n = MIN(input_seq, INPUT_ROWS);
+ 	for (uint32_t i = 0; i < n; ++i) {
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 99b939e..cb2de31 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -387,6 +387,33 @@ static struct {
+ extern void sweet_hid_key(int key, int down);
+ extern void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
+ 
++#include <kern/locks.h>
++#include "sagit_home.h"
++static LCK_GRP_DECLARE(home_group, "sagit home");
++static LCK_MTX_DECLARE(home_lock, &home_group);
++static struct sagit_home home;
++bool sagit_home_center(void);
++void sagit_home_event(bool center, bool down);
++bool
++sagit_home_center(void)
++{
++	lck_mtx_lock(&home_lock);
++	bool result = home.center || home.mode == 2;
++	lck_mtx_unlock(&home_lock);
++	return result;
++}
++
++void
++sagit_home_event(bool center, bool down)
++{
++	lck_mtx_lock(&home_lock);
++	int edge = home_change(&home, center, down);
++	if (edge >= 0) {
++		sweet_hid_key(3, edge);
++	}
++	lck_mtx_unlock(&home_lock);
++}
++
+ static int
+ rmi_page(uint8_t page)
+ {
+@@ -403,6 +430,11 @@ static void
+ capkeys_find(unsigned irq)
+ {
+ 	uint8_t e[6], q = 0, en = 0;
++	unsigned mode = 0;
++	(void)PE_parse_boot_argn("sagit_home", &mode, sizeof(mode));
++	lck_mtx_lock(&home_lock);
++	home.mode = mode <= 2 ? mode : 0;
++	lck_mtx_unlock(&home_lock);
+ 	capkeys.found = false;
+ 	(void)PE_parse_boot_argn("sagit_capkeys", &capkeys.home, sizeof(capkeys.home));
+ 	for (uint8_t page = 1; page < 5 && !capkeys.found; page++) {
+@@ -459,11 +491,11 @@ capkeys_poll(void)
+ 			const char *edge = ((now >> i) & 1u) ? "DOWN" : "UP";
+ 			printf("SAGIT TOUCH: front button %u %s\n", i, edge);
+ 			sagit_input_note("F1A key %u %s mask %02x Home %s", i, edge, now,
+-			    (capkeys.home & (1u << i)) ? "yes" : "no");
++			    (!sagit_home_center() && (capkeys.home & (1u << i))) ? "yes" : "no");
+ 		}
+ 	}
+ 	if (!(was & capkeys.home) != !(now & capkeys.home)) {
+-		sweet_hid_key(3, (now & capkeys.home) != 0);
++		sagit_home_event(false, (now & capkeys.home) != 0);
+ 	}
+ 	return 0;
+ }
+@@ -784,6 +816,10 @@ fp_thread(void *arg, __unused wait_result_t result)
+ 			printf("SAGIT HOME: center pad: observed %u rising / %u falling edges in %u s; reset asserted, supply %s\n",
+ 			    fp.rises, fp.falls, FP_OBSERVE_MS / 1000, (touch_rd(en, 4) & 2u) ? "STILL ON" : "off");
+ 		}
++		if (fp.up == 16) {
++			int nav = 0;
++			if (PE_parse_boot_argn("sagit_fpc", &nav, sizeof(nav)) && nav == 2) { break; }
++		}
+ 		if (!(touch_rd(irq, TLMM_INTR_STATUS) & 1u)) {
+ 			continue;
+ 		}
+@@ -798,7 +834,7 @@ fp_thread(void *arg, __unused wait_result_t result)
+ 		}
+ 	}
+ out:
+-	printf("SAGIT HOME: center pad: TLMM pages could not be mapped\n");
++	if (fp.up == 8) printf("SAGIT HOME: center pad: TLMM pages could not be mapped\n");
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+@@ -981,7 +1017,7 @@ found:
+ 					sagit_input_note("QUP recovery err %d: releasing stale touches", err);
+ 					touch_report(0, st.x, st.y);   /* release after persistent bad reads */
+ 					if (capkeys.down & capkeys.home) {
+-						sweet_hid_key(3, 0);
++						sagit_home_event(false, false);
+ 					}
+ 					capkeys.down = 0;
+ 				}
+-- 
+2.53.0
+

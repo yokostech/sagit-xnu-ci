@@ -1,0 +1,97 @@
+From a1e7196b9d042414ee469a3bd7b7b31b58765b3a Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 15:22:33 +0100
+Subject: [PATCH] Inventory radio boot dependencies with optional read-only
+ directory walk
+
+---
+ bsd/dev/sagit_fpc.c  | 24 +++++++++++++++++++++++-
+ bsd/dev/sweet_perf.c |  2 ++
+ 2 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 0c3141b..1049104 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -113,6 +113,8 @@ struct app {
+ 	bool seen;
+ };
+ 
++static int mba_probe;
++static unsigned mba_size, modem_size, wlan_size, segments;
+ /* One directory entry of IMAGE. */
+ static void
+ fpc_entry(const uint8_t *d, struct app *apps, unsigned napps)
+@@ -120,6 +122,12 @@ fpc_entry(const uint8_t *d, struct app *apps, unsigned napps)
+ 	if (d[11] == 0x0f || (d[11] & 0x18)) {
+ 		return;         /* long name part, volume label or directory */
+ 	}
++	if (mba_probe == 1) {
++		if (!memcmp(d, "MBA     MBN", 11)) { mba_size = le32(d + 28); }
++		if (!memcmp(d, "MODEM   MDT", 11)) { modem_size = le32(d + 28); }
++		if (!memcmp(d, "WLANMDSPMBN", 11)) { wlan_size = le32(d + 28); }
++		if (!memcmp(d, "MODEM   B", 9)) { segments++; }
++	}
+ 	for (unsigned a = 0; a < napps; a++) {
+ 		if (memcmp(d, apps[a].base, 8) != 0) {
+ 			continue;
+@@ -259,6 +267,14 @@ static bool vacant[2];
+ static struct app candidates[2];
+ static struct fat volume;
+ static int nav_mode;
++static char radio_state[68];
++static bool radio_done;
++const char *sagit_radio_state(void);
++const char *
++sagit_radio_state(void)
++{
++	return __atomic_load_n(&radio_done, __ATOMIC_ACQUIRE) ? radio_state : NULL;
++}
+ int64_t sagit_nav_call(unsigned op, uint32_t id, uint32_t len, uint64_t r[3]);
+ void sagit_home_event(bool center, bool down);
+ void sagit_overlay_alert(void);
+@@ -596,6 +612,11 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ 	fpc_status("reading modem (read only)");
+ 	fpc_files_step();
++	if (mba_probe == 1) {
++		snprintf(radio_state, sizeof(radio_state), "MBA %uK MDT %u B%u WLAN %uK | MSS off", mba_size >> 10, modem_size, segments, wlan_size >> 10);
++		__atomic_store_n(&radio_done, true, __ATOMIC_RELEASE);
++	}
++	if (!fpc_on) { return; }
+ 	fpc_lookup_step();
+ 	if (nav_mode == 2 && volume.bps) { nav_run(); }
+ }
+@@ -607,7 +628,8 @@ sagit_fpc_start(void)
+ 	(void)PE_parse_boot_argn("sagit_fpc", &on, sizeof(on));
+ 	nav_mode = on;
+ 	fpc_on = on == 1 || on == 2;
+-	if (!fpc_on) {
++	(void)PE_parse_boot_argn("sagit_mba", &mba_probe, sizeof(mba_probe));
++	if (!fpc_on && mba_probe != 1) {
+ 		return;
+ 	}
+ 	thread_t t;
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 9a3af2e..53213f1 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -661,6 +661,7 @@ void sagit_disp_line(char *line, size_t size);
+ void sagit_scan_line(char *out, size_t size, bool full);
+ bool sagit_home_center(void);
+ const char *sagit_devices(void);
++const char *sagit_radio_state(void);
+ bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
+ int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);       /* sagit_thermal.c */
+ uint32_t sagit_cpu_mhz(bool *capped);                           /* sagit_cpuclk.c */
+@@ -935,6 +936,7 @@ sagit_input_overlay_full(void)
+ 	}
+ 	sagit_scan_line(raster, sizeof(raster), true);
+ 	rows[offset++] = raster;
++	if (sagit_radio_state()) { rows[offset++] = sagit_radio_state(); }
+ 	if (sagit_devices()) { rows[offset++] = sagit_devices(); }
+ 	if (!sagit_renderer && sagit_fpc_line(fpc, sizeof(fpc))) { rows[offset++] = fpc; }
+ 	lck_mtx_lock(&sagit_input_trace_lock);
+-- 
+2.53.0
+
