@@ -1,0 +1,63 @@
+From e35d56ffcd1279faad2be6e83f4a4a8a378ffe46 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 15:29:33 +0100
+Subject: [PATCH] Declare board mapping interfaces and rotate clock
+ observations
+
+---
+ bsd/dev/sagit_fpc.c  | 2 ++
+ bsd/dev/sweet_gpu.c  | 4 ++--
+ bsd/dev/sweet_perf.c | 2 +-
+ 3 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 1049104..cbb8dc7 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -10,6 +10,8 @@
+ #include <kern/kalloc.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+ 
+ int sweet_ufs_part_read(uint8_t lun, const char *part, uint64_t block, uint32_t count, void *out, uint64_t *nblocks);
+ int64_t sagit_qsee_app_lookup(const char *name, uint64_t r[3], uint64_t *buf_pa);
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 8dd813a..8a34199 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -531,7 +531,7 @@ sagit_memory_note(uint32_t count, uint64_t owned, uint64_t va, uint32_t queued,
+ {
+ 	lck_mtx_lock(&sagit_gles_lock);
+ 	snprintf(gpu_memory, sizeof(gpu_memory), "BO%u %lluM VA%lluM Q%u deny%u",
+-	    count, owned >> 20, va >> 20, queued, denied);
++	    count, (unsigned long long)(owned >> 20), (unsigned long long)(va >> 20), queued, denied);
+ 	lck_mtx_unlock(&sagit_gles_lock);
+ }
+ 
+@@ -539,7 +539,7 @@ void
+ sagit_memory_line(char *out, size_t size)
+ {
+ 	lck_mtx_lock(&sagit_gles_lock);
+-	strlcpy(out, gpu_memory, size);
++	snprintf(out, size, "%s", gpu_memory);
+ 	lck_mtx_unlock(&sagit_gles_lock);
+ }
+ 
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 53213f1..4fc4148 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -772,7 +772,7 @@ ov_compact(const char *extra2)
+ 	char status[41], fpc_now[68];
+ 	if (!extra2 && sagit_fpc_line(fpc_now, sizeof(fpc_now))) { extra2 = fpc_now; }
+ 	const char *hw = sagit_devices();
+-	snprintf(status, sizeof(status), "Home:%s %.28s", sagit_home_center() ? "center" : "side", hw && sec % 6 < 3 ? hw : key);
++	snprintf(status, sizeof(status), "Home:%s %.28s", sagit_home_center() ? "center" : "side", hw && sec % 9 < 3 ? hw : hw && sec % 9 < 6 && strlen(hw) > 20 ? hw + 20 : key);
+ 	in.last_key = status;
+ 	char memory[45] = "";
+ 	if (sagit_renderer) {
+-- 
+2.53.0
+
