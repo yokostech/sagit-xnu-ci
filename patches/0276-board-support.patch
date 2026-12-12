@@ -1,0 +1,192 @@
+From 754051452ff9327d3f8fe95f6b4d16c009f61e2a Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 22:57:07 +0100
+Subject: [PATCH] Verify fixed navigation packets from bounded RAM disk trailer
+
+---
+ bsd/dev/sagit_fpc.c   | 93 ++++++++++++++++++++++++++++++++++---------
+ bsd/dev/sweet_touch.c |  2 +-
+ 2 files changed, 76 insertions(+), 19 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index cbb8dc7..ff17f34 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -1,4 +1,4 @@
+-/* sagit_fpc=1 inventory, 2 adds signed navigation apps after 240s. */
++/* sagit_fpc=1 inventory, 2 signed navigation from FAT, 3 from RAM disk. */
+ #include <machine/machine_routines.h>
+ #include <libkern/crypto/sha2.h>
+ #include <sys/param.h>
+@@ -9,6 +9,9 @@
+ #include <kern/sched_prim.h>
+ #include <kern/kalloc.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <vm/pmap.h>
++extern vm_map_address_t phystokv(uint64_t pa);
+ #include <libkern/libkern.h>
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+@@ -297,30 +300,22 @@ nav_file(uint32_t c, uint32_t n, uint8_t *dst)
+ 	return c >= (f->fat32 ? 0x0ffffff8u : 0xfff8u);
+ }
+ 
++static const uint32_t nav_sizes[2] = {679240, 1740069};
++static const uint8_t *nav_ram[2];
++
+ static bool
+-nav_image(unsigned which)
++nav_digest(unsigned which, const uint8_t *p)
+ {
+-	const struct app *a = &candidates[which];
+-	const uint32_t sizes[] = {679240, 1740069};
++	const uint32_t mdt = 7004;
+ 	const char *digests[] = {
+ 		"8a069a1f53d4e8323da69cd42249276e2b86461c63e16a6f299f1e9eac4db42e",
+ 		"16a5d18b44551c5c9cd55c10476fcc665bc15b2291416d34d2f6da28d2304749"
+ 	};
+-	uint8_t *p = nav + IMAGE;
+-	if (a->bytes != sizes[which] || a->mdt != 7004 || a->segs != 8 || !nav_file(a->mdt_clus, a->mdt, p) ||
+-	    le32(p + 28) != 52 || le16(p + 42) != 32 || le16(p + 44) != 8) { return false; }
+-	uint32_t used = a->mdt;
+-	for (unsigned i = 0; i < 8; i++) {
+-		uint32_t n = le32(p + 52 + i * 32 + 16);
+-		if (!n || n > a->bytes - used || n != a->len[i] || !nav_file(a->clus[i], n, p + used)) { return false; }
+-		used += n;
+-	}
+-	if (used != a->bytes) { return false; }
+ 	SHA256_CTX ctx;
+ 	uint8_t hash[32];
+ 	SHA256_Init(&ctx);
+-	SHA256_Update(&ctx, &a->mdt, 4);
+-	SHA256_Update(&ctx, p, used);
++	SHA256_Update(&ctx, &mdt, 4);
++	SHA256_Update(&ctx, p, nav_sizes[which]);
+ 	SHA256_Final(hash, &ctx);
+ 	const char hex[] = "0123456789abcdef";
+ 	for (unsigned j = 0; j < 32; j++) {
+@@ -329,6 +324,56 @@ nav_image(unsigned which)
+ 	return true;
+ }
+ 
++/* Fixed-size trailer inside the RAMDisk extent, after compressed state.
++ * Both complete vendor packets must pass the same pins as the FAT reader. */
++static bool
++nav_from_ram(void)
++{
++	DTEntry node;
++	const uint64_t *v;
++	unsigned size;
++	const uint32_t trailer = 0x250000;
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "RAMDisk", (void const **)&v, &size) != kSuccess || size != 16 ||
++	    v[0] < (4ull << 30) || v[1] < trailer + 24 || v[1] > (16u << 20) ||
++	    v[0] > (6ull << 30) - v[1] || ((v[0] | v[1]) & 0x3fff)) { return false; }
++	const uint8_t *start = (const uint8_t *)phystokv(v[0]);
++	const uint8_t *q = start + (v[1] - trailer);
++	if (memcmp(start, "SAGITST1", 8) || 24ull + 36ull * le32(start+12) + le32(start+16) > v[1] - trailer ||
++	    memcmp(q, "SAGITFP1", 8)) { return false; }
++	q += 8;
++	for (unsigned i = 0; i < 2; i++) {
++		if (le32(q) != 7004 || !nav_digest(i, q + 4)) { return false; }
++		nav_ram[i] = q + 4;
++		candidates[i].mdt = 7004;
++		candidates[i].bytes = nav_sizes[i];
++		q += 4 + nav_sizes[i];
++	}
++	return true;
++}
++
++static bool
++nav_image(unsigned which)
++{
++	const struct app *a = &candidates[which];
++	uint8_t *p = nav + IMAGE;
++	if (nav_mode == 3) {
++		if (!nav_ram[which]) { return false; }
++		memcpy(p, nav_ram[which], nav_sizes[which]);
++		return nav_digest(which, p);
++	}
++	if (a->bytes != nav_sizes[which] || a->mdt != 7004 || a->segs != 8 || !nav_file(a->mdt_clus, a->mdt, p) ||
++	    le32(p + 28) != 52 || le16(p + 42) != 32 || le16(p + 44) != 8) { return false; }
++	uint32_t used = a->mdt;
++	for (unsigned i = 0; i < 8; i++) {
++		uint32_t n = le32(p + 52 + i * 32 + 16);
++		if (!n || n > a->bytes - used || n != a->len[i] || !nav_file(a->clus[i], n, p + used)) { return false; }
++		used += n;
++	}
++	if (used != a->bytes) { return false; }
++	return nav_digest(which, p);
++}
++
+ static bool
+ nav_rpc(unsigned op, uint32_t id, uint32_t len)
+ {
+@@ -447,6 +492,7 @@ nav_run(void)
+ 	for (unsigned i = 0; i < 4; i++) { saved[i] = spi[4+i]; }
+ 	vote[1] |= 0x8000;
+ 	const char *why = "BLSP2 AHB";
++	char result[52] = "";
+ 	if (!nav_poll(bus + 1, 1u << 31, 0)) { goto out; }
+ 	/* QUP6 SPI XO / 10 x 1/2, MND width 8. No normal-world SPI transfers. */
+ 	spi[5] = 1; spi[6] = 254; spi[7] = 253; spi[4] = (2u << 12) | 19; spi[3] |= 1;
+@@ -464,6 +510,11 @@ nav_run(void)
+ 		rst[1] = 2; fpc_sleep_ms(6);
+ 		why = "app/sensor";
+ 		bool ready = nav_rpc(1, candidates[g].mdt, candidates[g].bytes) && nav_init(g != 0);
++		if (!ready) {
++			size_t at = strlen(result);
++			snprintf(result + at, sizeof(result) - at, "%c%s %.15s ", g ? 'G' : 'F', appid ? "init" : "load", fpc_state);
++			why = result;
++		}
+ 		if (ready) {
+ 			bool down = false, armed = g != 0;
+ 			unsigned active = 0, count = 0, idle = 0, storm = 0;
+@@ -607,6 +658,12 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (sec < at) {
+ 		fpc_sleep_ms((unsigned)(at - sec) * 1000);
+ 	}
++	if (nav_mode == 3) {
++		if (!nav_from_ram()) { fpc_status("RAM packet failed"); return; }
++		fpc_lookup_step();
++		nav_run();
++		return;
++	}
+ 	fpc_buf = kalloc_data(FPC_BLOCK, Z_WAITOK | Z_ZERO);
+ 	if (fpc_buf == NULL) {
+ 		fpc_status("no memory");
+@@ -629,7 +686,7 @@ sagit_fpc_start(void)
+ 	int on = 0;
+ 	(void)PE_parse_boot_argn("sagit_fpc", &on, sizeof(on));
+ 	nav_mode = on;
+-	fpc_on = on == 1 || on == 2;
++	fpc_on = on == 1 || on == 2 || on == 3;
+ 	(void)PE_parse_boot_argn("sagit_mba", &mba_probe, sizeof(mba_probe));
+ 	if (!fpc_on && mba_probe != 1) {
+ 		return;
+@@ -649,7 +706,7 @@ sagit_fpc_line(char *line, size_t size)
+ 	if (fpc_on != 1) {
+ 		return false;
+ 	}
+-	if (nav_mode == 2 && strncmp(fpc_state, "FPC: calling", 12)) {
++	if (nav_mode >= 2 && strncmp(fpc_state, "FPC: calling", 12)) {
+ 		snprintf(line, size, "FPC %s", fpc_state);
+ 	} else if (strncmp(fpc_state, "FPC: calling", 12) == 0) {
+ 		snprintf(line, size, "%s", fpc_state);
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index cb2de31..c6ada58 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -818,7 +818,7 @@ fp_thread(void *arg, __unused wait_result_t result)
+ 		}
+ 		if (fp.up == 16) {
+ 			int nav = 0;
+-			if (PE_parse_boot_argn("sagit_fpc", &nav, sizeof(nav)) && nav == 2) { break; }
++			if (PE_parse_boot_argn("sagit_fpc", &nav, sizeof(nav)) && (nav == 2 || nav == 3)) { break; }
+ 		}
+ 		if (!(touch_rd(irq, TLMM_INTR_STATUS) & 1u)) {
+ 			continue;
+-- 
+2.53.0
+

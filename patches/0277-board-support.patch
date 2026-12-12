@@ -1,0 +1,145 @@
+From 36490de41f1f4c790498a8091155980c65810d3d Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 22:58:03 +0100
+Subject: [PATCH] Specialize the CPU row expander and retain the compact strip
+ between updates
+
+---
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 53 ++++++++++++++++++++++++++-
+ 1 file changed, 51 insertions(+), 2 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b339ac7..9d35661 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -732,6 +732,7 @@ sagit_gpu_diag_result(const char *status, uint32_t vbif, uint32_t khz, bool answ
+ 
+ #include "SagitPanel.h"
+ static bool panel_target;
++static bool fast_cpu, fast_strip_valid;
+ extern "C" bool
+ sagit_panel_allowed(void)
+ {
+@@ -880,6 +881,10 @@ AppleCLCD::startScaled(void)
+ 	panel_target = sweet_fbcon_inherited() && !hw && fPhys == 0x9d400000ull &&
+ 	    fPanelBpp == 4 && fPanelW == 1080 && fPanelH == 1920 && fPanelStride == 4320 &&
+ 	    PE_parse_boot_argn("sagit_gpuscale", &scale, sizeof(scale)) && scale == 1;
++	uint32_t fast = 0;
++	fast_cpu = sweet_fbcon_inherited() && !hw && !panel_target && fPanelBpp == 4 &&
++	    fPanelW == 1080 && fPanelH == 1920 && fPanelStride == 4320 &&
++	    PE_parse_boot_argn("sagit_fast", &fast, sizeof(fast)) && fast == 1;
+ 	fPanel = ml_io_map_wcomb((vm_offset_t)fPhys, (vm_size_t)fRowBytes * fHeight);
+ 	fShadow = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+@@ -904,6 +909,30 @@ AppleCLCD::startScaled(void)
+  * whose logical (nearest) pixel is inside it. Source rows are read once into
+  * fRow (the surface mapping is write-combined: slow to read piecemeal).
+  */
++/* Exact 750:1080 nearest neighbour, repeating every 25:36 pixels.
++ * Handle partial damage with the same global rounding as blitScaled. */
++static inline void
++sagit_expand(uint32_t *out, const uint32_t *src, unsigned x, unsigned end, unsigned dx)
++{
++	for (; x < end && x % 36; x++) { *out++ = src[x * 25 / 36 - dx]; }
++	for (; x + 36 <= end; x += 36, out += 36) {
++		const uint32_t *in = src + (x * 25 / 36 - dx);
++		out[0] = in[0]; out[1] = in[0]; out[2] = in[1];
++		out[3] = in[2]; out[4] = in[2]; out[5] = in[3];
++		out[6] = in[4]; out[7] = in[4]; out[8] = in[5];
++		out[9] = in[6]; out[10] = in[6]; out[11] = in[7];
++		out[12] = in[8]; out[13] = in[9]; out[14] = in[9];
++		out[15] = in[10]; out[16] = in[11]; out[17] = in[11];
++		out[18] = in[12]; out[19] = in[13]; out[20] = in[13];
++		out[21] = in[14]; out[22] = in[15]; out[23] = in[15];
++		out[24] = in[16]; out[25] = in[17]; out[26] = in[18];
++		out[27] = in[18]; out[28] = in[19]; out[29] = in[20];
++		out[30] = in[20]; out[31] = in[21]; out[32] = in[22];
++		out[33] = in[22]; out[34] = in[23]; out[35] = in[24];
++	}
++	for (; x < end; x++) { *out++ = src[x * 25 / 36 - dx]; }
++}
++
+ void
+ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+     int32_t dx, int32_t dy, int32_t w, int32_t h)
+@@ -915,12 +944,16 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 	uint32_t y1 = ((uint32_t)(dy + h) * fPanelH + lh - 1) / lh;
+ 	x1 = MIN(x1, fPanelW);
+ 	y1 = MIN(y1, fPanelH);
++	bool fast = fast_cpu && !fGpu && lw == 750 && fPanelW == 1080 && fPanelBpp == 4;
++	if (fast && strip_n == 2 && fConsolePaused && !sagit_overlay_rows) {
++		y1 = MIN(y1, fPanelH - 2 * STRIP_CH);
++	}
+ 	y0 = MAX(y0, sagit_overlay_rows);
+ 	if (x0 >= x1 || y0 >= y1) {
+ 		return;
+ 	}
+ 	uint32_t n = x1 - x0;
+-	for (uint32_t i = 0; i < n; i++) {
++	for (uint32_t i = 0; !fast && i < n; i++) {
+ 		fXmap[i] = ((x0 + i) * lw / fPanelW - (uint32_t)dx) * 4;
+ 	}
+ 	int32_t last = -1;
+@@ -937,6 +970,10 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 			}
+ 			uint32_t i = 0;
+ 			uint32_t *o = (uint32_t *)fOut;
++			if (fast) {
++				sagit_expand(o, (const uint32_t *)fRow, x0, x1, (unsigned)dx);
++				i = n;
++			}
+ 			for (; fPanelBpp == 4 && i < n; i++) {
+ 				*o++ = *(const uint32_t *)(fRow + fXmap[i]);
+ 			}
+@@ -1305,6 +1342,8 @@ AppleCLCD::overlay(const char *const *lines, uint32_t count)
+ 		/* Diagnostics are also a way out of a bad panel mode. */
+ 		bool restore = scan.plan.active;
+ 		scanRestore(0);
++		if (fast_strip_valid) { strip_full_next = true; restore = true; }
++		fast_strip_valid = false;
+ 		strip_n = 0;
+ 		stripRestore();                 /* the compact strip goes while the full overlay shows */
+ 		sagit_overlay_rows = height;
+@@ -1365,6 +1404,13 @@ AppleCLCD::stripCompose(void)
+ 	}
+ 	/* Never read the WC scanout in the timing build. Repaint the
+ 	 * opaque strip after damage, and force a repaint when exiting. */
++	if (fast_cpu && fWidth == 750 && n == 2) {
++		if (!fast_strip_valid) {
++			scan_strip(fPanel + (fPanelH - 48u) * fPanelStride, true);
++			fast_strip_valid = true;
++		}
++		return;
++	}
+ 	if (tl_on && n == 2 && fPanelW == 1080 && fPanelStride == 4320) {
+ 		scan_strip(fPanel + (fPanelH - 48u) * fPanelStride, true);
+ 		return;
+@@ -1403,6 +1449,8 @@ AppleCLCD::overlayCompact(const char *const *lines, uint32_t count)
+ 		strip_full_next = true;
+ 	}
+ 	stripRestore();
++	if (fast_strip_valid && count < 2) { strip_full_next = true; }
++	fast_strip_valid = false;
+ 	strip_n = MIN(count, STRIP_ROWS);
+ 	for (uint32_t i = 0; i < strip_n; i++) {
+ 		strlcpy(strip_text[i], lines[i], sizeof(strip_text[i]));
+@@ -1418,7 +1466,7 @@ AppleCLCD::overlayCompact(const char *const *lines, uint32_t count)
+ 	} else {
+ 		stripCompose();
+ 	}
+-	if (strip_drawn || (tl_on && strip_n)) {
++	if (strip_drawn || fast_strip_valid || (tl_on && strip_n)) {
+ 		sweet_fbcon_kick(true);
+ 	}
+ 	IOLockUnlock(fPresentLock);
+@@ -1453,6 +1501,7 @@ AppleCLCD::setPower(bool on)
+ 		return;
+ 	}
+ 	fBlanked = !on;
++	fast_strip_valid = false;
+ 	if (!on) {
+ 		scanRestore(0);
+ 	}
+-- 
+2.53.0
+
