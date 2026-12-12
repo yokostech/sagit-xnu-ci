@@ -1,0 +1,338 @@
+From 04c87d4c6521643c72318f05be2bc259555655a5 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 21:25:11 +0100
+Subject: [PATCH] Present a fenced, packed display target on compatible
+ compositor frames
+
+---
+ bsd/dev/sweet_gpu.c                   | 39 +++++++++++++++-
+ bsd/dev/sweet_gpu.h                   |  3 ++
+ iokit/Kernel/arm/SagitTimeline.h      |  5 +-
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 42 +++++++++++++++--
+ iokit/Kernel/arm/SweetGPU.cpp         | 66 ++++++++++++++++++++++++++-
+ iokit/Kernel/arm/SweetSurface.h       |  1 +
+ 6 files changed, 148 insertions(+), 8 deletions(-)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index a50f3d6..5af73a5 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -4154,6 +4154,35 @@ static void a540_clock_ladder(vm_offset_t gpu, uint64_t *since);
+ /* Keep a single nonsecure compositor address space until the first fault.
+  * Only drawing registers and context state are accessible from client IBs.
+  * Trap the complete control, bus, trust and MMU apertures. */
++static bool panel_ready;
++uint32_t sagit_panel_last;
++bool
++sagit_panel_ready(void)
++{
++	return __atomic_load_n(&panel_ready, __ATOMIC_ACQUIRE);
++}
++
++/* The inherited framebuffer only. No caller-supplied physical address.
++ * One private sink page absorbs GMEM's last partial 64-pixel block. */
++static bool
++a540_panel_target(void)
++{
++	const uint64_t base = A540_PROBE_FRAMEBUFFER;
++	const uint32_t bytes = 4320u * 1920;
++	const uint64_t end = base + bytes;
++	if (!sagit_panel_allowed() || !g_pad_pa[0] || (bytes & 4095u) ||
++	    !a540_map_span(g_l1, base, bytes, true) || !a540_check_span(base, bytes, true)) {
++		return false;
++	}
++	uint64_t *l2 = a540_table(&g_l1[end >> 30]);
++	uint64_t *l3 = l2 ? a540_table(&l2[(end >> 21) & 511]) : NULL;
++	unsigned i = (end >> 12) & 511;
++	if (!l3 || l3[i]) { return false; }
++	l3[i] = a540_dma_leaf(g_pad_pa[0], true);
++	CleanPoC_DcacheRegion((vm_offset_t)l3, A540_DMA_PAGE);
++	return true;
++}
++
+ static bool
+ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offset_t kva)
+ {
+@@ -4187,11 +4216,19 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 		}
+ 	}
+ 	gw(gpu, 0x8a0, 7);
+-	if (gr(gpu, 0x8a0) != 7 || !vm_init(smmu) || !a540_resume_dma(gpu, smmu)) {
++	__atomic_store_n(&panel_ready, false, __ATOMIC_RELEASE);
++	__atomic_store_n(&sagit_panel_last, 0u, __ATOMIC_RELEASE);
++	if (gr(gpu, 0x8a0) != 7 || !vm_init(smmu)) {
++		sagit_renderer_retire("protected queue setup failed");
++		return false;
++	}
++	bool mapped_panel = a540_panel_target();
++	if (!a540_resume_dma(gpu, smmu)) {
+ 		sagit_renderer_retire("protected queue setup failed");
+ 		return false;
+ 	}
+ 	g_gpu = gpu;
++	__atomic_store_n(&panel_ready, mapped_panel, __ATOMIC_RELEASE);
+ 	g_fence_va = kva + 64;
+ 	g_fence_pa = scratch + 64;
+ 	/* The previous queue is inert after shutdown. Keep monotonic IDs
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 8923da3..babf1d4 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -142,6 +142,9 @@ int sagit_gpu_cpu_cap(void);
+ void sagit_memory_note(uint32_t count, uint64_t owned, uint64_t va, uint32_t queued, uint32_t denied);
+ void sagit_memory_line(char *out, size_t size);
+ bool sagit_tl_enabled(void);
++bool sagit_panel_allowed(void);
++bool sagit_panel_ready(void);
++extern uint32_t sagit_panel_last;
+ void sagit_tl_submit(uint32_t seq, bool completion);
+ void sagit_tl_lock(uint64_t dt);
+ void sagit_tl_lines(char *out, char *sw);
+diff --git a/iokit/Kernel/arm/SagitTimeline.h b/iokit/Kernel/arm/SagitTimeline.h
+index 5e0fc86..f1f5ad4 100644
+--- a/iokit/Kernel/arm/SagitTimeline.h
++++ b/iokit/Kernel/arm/SagitTimeline.h
+@@ -69,6 +69,7 @@ struct TLFrame {
+ 	uint32_t seq, id;
+ 	uint64_t swap, enter, wait, cache, scale, strip, kick, end;
+ 	bool gpu, blit;
++	const char *why;
+ };
+ static void
+ tl_publish(TLFrame f)
+@@ -77,10 +78,10 @@ tl_publish(TLFrame f)
+ 	static uint64_t written, copied, locked;
+ 	static unsigned mode;
+ 	static char change[68];
+-	unsigned next = f.gpu ? 2 : 1;
++	unsigned next = f.blit ? 3 : f.gpu ? 2 : 1;
+ 	if (next != mode) {
+ 		snprintf(change, sizeof(change), "SW %s surf%u fence%u %s", f.gpu ? "GPU" : "CPU", f.id, f.seq,
+-		    f.gpu ? "GPU write" : f.seq ? "renderer retired" : "no new GPU write");
++		    f.why ? f.why : f.gpu ? "GPU write" : f.seq ? "renderer retired" : "no new GPU write");
+ 		IOLog("SAGIT %s\n", change);
+ 		mode = next;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index cb72ff1..52bd585 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -559,7 +559,7 @@ sagit_frame_lines(char *a, char *b, size_t size)
+ 	}
+ 	uint32_t n = __atomic_load_n(&frame_dylib_n, __ATOMIC_ACQUIRE), v[16];
+ 	memcpy(v, frame_dylib, sizeof(v));
+-	if (ns > 3 * NSEC_PER_SEC || n < 15 || v[0] == 0) {
++	if ((!tl_on && ns > 3 * NSEC_PER_SEC) || n < 15 || v[0] == 0) {
+ 		snprintf(a, size, "FRAME no renderer counters%s", at ? " in 3 s" : " yet");
+ 	} else {
+ 		uint64_t span = v[0], used = 0;
+@@ -569,7 +569,7 @@ sagit_frame_lines(char *a, char *b, size_t size)
+ 			used += v[2 + 2 * k];
+ 		}
+ 		uint32_t ca = used < span ? (uint32_t)((span - used) * 1000 / span) : 0;
+-		snprintf(a, size, "FRAME ms/s ca%u gpu%u drw%u up%u cmp%u imp%u wb%u fl%u fb%u", ca, ms[0], ms[3], ms[2],
++		snprintf(a, size, "FRAME%s ms/s ca%u fls%u drw%u up%u cmp%u imp%u wb%u fl%u fb%u", ns > 3 * NSEC_PER_SEC ? "*" : "", ca, ms[0], ms[3], ms[2],
+ 		    ms[1], ms[4], ms[5], (uint32_t)((uint64_t)v[1] * 1000000 / span), v[14]);
+ 	}
+ 	uint32_t fps10 = __atomic_load_n(&renderer_fps10, __ATOMIC_RELAXED), us = __atomic_load_n(&renderer_draw_us, __ATOMIC_RELAXED);
+@@ -729,6 +729,13 @@ sagit_gpu_diag_result(const char *status, uint32_t vbif, uint32_t khz, bool answ
+ }
+ 
+ #include "SagitPanel.h"
++static bool panel_target;
++extern "C" bool
++sagit_panel_allowed(void)
++{
++	return panel_target && sagit_fb && !sagit_fb->fBlanked && !sagit_overlay_rows &&
++	       sagit_dim == 256 && !scan.mask && !scan.plan.active;
++}
+ 
+ bool
+ AppleCLCD::start(IOService *provider)
+@@ -866,6 +873,11 @@ AppleCLCD::startScaled(void)
+ 	fPanelW = fWidth;
+ 	fPanelH = fHeight;
+ 	fPanelStride = fRowBytes;
++	uint32_t scale = 0, hw = 0;
++	(void)PE_parse_boot_argn("sagit_scan", &hw, sizeof(hw));
++	panel_target = sweet_fbcon_inherited() && !hw && fPhys == 0x9d400000ull &&
++	    fPanelBpp == 4 && fPanelW == 1080 && fPanelH == 1920 && fPanelStride == 4320 &&
++	    PE_parse_boot_argn("sagit_gpuscale", &scale, sizeof(scale)) && scale == 1;
+ 	fPanel = ml_io_map_wcomb((vm_offset_t)fPhys, (vm_size_t)fRowBytes * fHeight);
+ 	fShadow = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+@@ -1604,9 +1616,23 @@ AppleCLCD::present(const uint8_t *rec)
+ 			}
+ 		} else if (src != 0 && bpe == 4 && fScaled) {
+ 			uint32_t fence = sagit_renderer ? __atomic_exchange_n(&s->rendererFence, 0, __ATOMIC_ACQ_REL) : 0;
+-			if (!layer || fence) { frame.seq = fence; frame.id = id; }
++			bool compatible = mask == 1 && sx == dx && sy == dy && s->width == 750 &&
++			    s->height == 1334 && s->bytesPerRow == 3008 && !s->offset &&
++			    s->pixelFormat == SWEET_FB_FORMAT_BGRA && !s->planeCount && !s->clientMemory;
++			if (compatible && fence && panel_target) {
++				__atomic_store_n(&s->displaySeen, 1u, __ATOMIC_RELEASE);
++			}
++			uint32_t panel = sagit_panel_ready() ? __atomic_load_n(&sagit_panel_last, __ATOMIC_ACQUIRE) : 0;
++			frame.why = !fence ? "no new GPU write" : !compatible ? "layer or layout" :
++			    !sagit_panel_ready() ? "no panel target" : !sagit_panel_allowed() ? "overlay or dim" :
++			    !panel ? "no panel submit" : "unmatched blit";
++			bool scaled = panel && fence && compatible && sagit_panel_allowed() &&
++			    panel == __atomic_load_n(&s->scaledSeq, __ATOMIC_ACQUIRE) &&
++			    fence == __atomic_load_n(&s->scaledFrom, __ATOMIC_ACQUIRE);
++			if (!layer || fence) { frame.seq = scaled ? panel : fence; frame.id = id; }
+ 			uint64_t phase = mach_absolute_time();
+-			if (fence != 0 && sweet_gpu_wait(fence, 250) != 0) {
++			if ((panel && sagit_renderer_live() && sweet_gpu_wait(panel, 250) != 0) ||
++			    (!scaled && fence != 0 && sweet_gpu_wait(fence, 250) != 0)) {
+ 				/*
+ 				 * Async submissions (Job 1c): the frame isn't finished (or the renderer
+ 				 * stopped). Keep the panel's last frame; the fallback redraws it.
+@@ -1621,6 +1647,13 @@ AppleCLCD::present(const uint8_t *rec)
+ 			frame.wait += mach_absolute_time() - phase;
+ 			phase = mach_absolute_time();
+ 			copied = true;
++			if (scaled) {
++				rendered = true;
++				frame.blit = true;
++				frame.why = "direct blit";
++				s->release();
++				continue;
++			}
+ 			if (fence != 0) {
+ 				rendered = true;
+ 				/*
+@@ -1667,6 +1700,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		uint64_t now = mach_absolute_time(), draw_ns = 0;
+ 		absolutetime_to_nanoseconds(now - entered, &draw_ns);
+ 		frame.gpu = rendered && sagit_renderer_live();
++		if (rendered && !frame.gpu) { frame.why = "renderer retired"; }
+ 		renderer_account(now, draw_ns, frame.gpu);
+ 	}
+ 	if (flipped || scan.plan.active) {
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 000e8f3..e681100 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -176,6 +176,7 @@ struct sweet_gpu_bo {
+ 	uint64_t *pa;                   /* pages, for cache maintenance */
+ 	uint32_t npages;
+ 	uint32_t last_seq;              /* last submit listing it */
++	bool panel;                     /* fixed scanout, no CPU mapping */
+ 	bool used;                      /* listed in a submit at least once */
+ 	IOBufferMemoryDescriptor *tail; /* imports: private zeroed pages mapped after the surface */
+ 	uint64_t tailBytes;
+@@ -467,6 +468,12 @@ SweetGPUUserClient::freeBo(struct sweet_gpu_bo *b)
+ 		bzero(b, sizeof(*b));
+ 		return;
+ 	}
++	if (b->panel) {
++		/* Service lifetime, like the fence page. No ordinary GPU VA. */
++		b->md->release();
++		bzero(b, sizeof(*b));
++		return;
++	}
+ 	if (dead ? !sagit_renderer_forget(b->iova, fGen) : !sagit_renderer_unmap(b->iova)) {
+ 		/* Preserve all wired references until reboot when isolation cannot be verified. */
+ 		bzero(b, sizeof(*b));
+@@ -756,7 +763,7 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 			for (uint32_t k = 0; k < h.nr_bos && !found; ++k) {
+ 				struct sweet_gpu_bo *b = bo(fRenderer ? handles[k] & 0x7fffffffu : handles[k]);
+ 				uint64_t bytes = (uint64_t)ib[j].dwords * 4;
+-				found = b && !b->surface && bytes && bytes <= b->size && ib[j].iova >= b->iova &&
++				found = b && !b->surface && !b->panel && bytes && bytes <= b->size && ib[j].iova >= b->iova &&
+ 				    ib[j].iova - b->iova <= b->size - bytes;
+ 			}
+ 			if (!found) { return kIOReturnBadArgument; }
+@@ -799,6 +806,27 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 			__atomic_store_n(&b->surface->gpuWriteSeq, seq, __ATOMIC_RELEASE);
+ 		}
+ 	}
++	if (fRenderer && sagit_panel_ready()) {
++		bool panel = false;
++		SweetSurface *src = NULL;
++		bool ambiguous = false;
++		for (uint32_t i = 0; i < h.nr_bos; i++) {
++			struct sweet_gpu_bo *b = bo(handles[i] & 0x7fffffffu);
++			panel |= b->panel && (handles[i] >> 31);
++			if (b->surface && __atomic_load_n(&b->surface->displaySeen, __ATOMIC_ACQUIRE)) {
++				ambiguous |= src && src != b->surface;
++				src = b->surface;
++			}
++		}
++		if (panel) {
++			if (src && !ambiguous) {
++				uint32_t from = __atomic_load_n(&src->rendererFence, __ATOMIC_ACQUIRE);
++				__atomic_store_n(&src->scaledFrom, from, __ATOMIC_RELAXED);
++				__atomic_store_n(&src->scaledSeq, seq, __ATOMIC_RELEASE);
++			}
++			__atomic_store_n(&sagit_panel_last, seq, __ATOMIC_RELEASE);
++		}
++	}
+ 	*seqOut = seq;
+ 	return kIOReturnSuccess;
+ }
+@@ -824,6 +852,11 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		return kIOReturnSuccess;
+ 	}
+ 	if (sagit_renderer && fRenderer && current_task() == fTask && selector == 20) {
++		if (args->structureInputSize == 14 * sizeof(uint32_t) && sagit_tl_enabled() &&
++		    sagit_renderer_live_gen(fGen)) {
++			sagit_frame_stats_note(args->structureInput, args->structureInputSize);
++			return kIOReturnSuccess;
++		}
+ 		/* The dylib's frame-time counters of the last second (owner, 2026-12-09 night). */
+ 		IOLockLock(fLock);
+ 		if (fReleased || !sagit_renderer_live_gen(fGen)) {
+@@ -880,6 +913,37 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		return kIOReturnNotReady;
+ 	}
+ 	switch (selector) {
++	case 17: { /* Renderer only. Query a previously presented source, or get the fixed panel target. */
++		if (!fRenderer || !sagit_panel_ready() || !sagit_panel_allowed() ||
++		    args->scalarInputCount != 1 || args->scalarOutputCount < 3) { break; }
++		uint64_t sid = args->scalarInput[0];
++		if (!sid || sid > UINT32_MAX) { break; }
++		SweetSurface *s = sweet_surface_copy((uint32_t)sid);
++		bool seen = s && __atomic_load_n(&s->displaySeen, __ATOMIC_ACQUIRE);
++		OSSafeReleaseNULL(s);
++		if (!seen) { break; }
++		uint32_t handle = 0;
++		struct sweet_gpu_bo *b = NULL;
++		for (uint32_t i = 0; i < fBoCap; i++) {
++			if (fBos[i].panel) { b = &fBos[i]; handle = i + 1; break; }
++		}
++		if (!b) {
++			b = newBo(&handle);
++			if (!b) { break; }
++			IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(0x9d400000ull, 4320u * 1920, kIODirectionInOut);
++			if (!md) { break; }
++			b->panel = true;
++			b->md = md;
++			b->iova = 0x9d400000ull;
++			b->size = 4320u * 1920 + 4096;
++		}
++		args->scalarOutput[0] = handle;
++		args->scalarOutput[1] = b->iova;
++		args->scalarOutput[2] = b->size;
++		args->scalarOutputCount = 3;
++		ret = kIOReturnSuccess;
++		break;
++	}
+ 	case 18:
+ 		if (fRenderer) {
+ 			sagit_renderer_mesa_failed(args->structureInput, args->structureInputSize);
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index edde87a..c0bc5da 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -31,6 +31,7 @@ public:
+ 	uint32_t id;
+ 	uint32_t rendererFence;
+ 	uint32_t scanoutPA;             /* owned splash slot, zero for conventional buffers */
++	uint32_t displaySeen, scaledFrom, scaledSeq;
+ 	uint32_t cpuVisibleSeq;
+ 	uint32_t gpuWriteSeq;           /* last GPU submission writing it; the IOSurface lock waits for it (async, Job 1c) */
+ 	uint32_t width, height, bytesPerRow, offset, pixelFormat, allocSize;
+-- 
+2.53.0
+

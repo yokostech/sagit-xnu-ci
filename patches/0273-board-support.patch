@@ -1,0 +1,175 @@
+From a3a325cea7a0ccf75bd1d7b106eafc1f733e2704 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 21:18:51 +0100
+Subject: [PATCH] Keep managed display RAM cached and avoid panel readback for
+ status
+
+---
+ bsd/dev/sweet_gpu.h                   |  1 +
+ iokit/Kernel/arm/SagitTimeline.h      |  1 +
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 20 ++++++++++++++------
+ iokit/Kernel/arm/SweetSurface.cpp     | 15 ++++++++++++---
+ iokit/Kernel/arm/SweetSurface.h       |  3 ++-
+ 5 files changed, 30 insertions(+), 10 deletions(-)
+
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 9daf095..8923da3 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -141,6 +141,7 @@ int sagit_gpu_cpu_cap(void);
+  */
+ void sagit_memory_note(uint32_t count, uint64_t owned, uint64_t va, uint32_t queued, uint32_t denied);
+ void sagit_memory_line(char *out, size_t size);
++bool sagit_tl_enabled(void);
+ void sagit_tl_submit(uint32_t seq, bool completion);
+ void sagit_tl_lock(uint64_t dt);
+ void sagit_tl_lines(char *out, char *sw);
+diff --git a/iokit/Kernel/arm/SagitTimeline.h b/iokit/Kernel/arm/SagitTimeline.h
+index 07d7d58..5e0fc86 100644
+--- a/iokit/Kernel/arm/SagitTimeline.h
++++ b/iokit/Kernel/arm/SagitTimeline.h
+@@ -1,6 +1,7 @@
+ /* Included by SweetFramebuffer.cpp. A submit id, never proximity in time,
+  * joins the GL interval, ring dispatch, completion observation and display. */
+ static bool tl_on;
++extern "C" bool sagit_tl_enabled(void) { return tl_on; }
+ static uint64_t tl_write, tl_copy, tl_locks;
+ static uint64_t tl_us(uint64_t delta)
+ {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 53e40ba..cb72ff1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -771,7 +771,10 @@ AppleCLCD::start(IOService *provider)
+ 	fLock = IOLockAlloc();
+ 	fPresentLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+-	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
++	uint32_t timeline = 0;
++	tl_on = PE_parse_boot_argn("sagit_tl", &timeline, sizeof(timeline)) && timeline == 1;
++	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA,
++	    tl_on && fScaled && fShadow != NULL && sweet_fbcon_inherited());
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fPresentLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+@@ -796,8 +799,6 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t vhz = 60;
+ 	PE_parse_boot_argn("sweetfb_vsync_hz", &vhz, sizeof(vhz));
+ 	sweet_fb_vsync_us = 1000000 / MAX(vhz, 10u);
+-	uint32_t timeline = 0;
+-	tl_on = PE_parse_boot_argn("sagit_tl", &timeline, sizeof(timeline)) && timeline == 1;
+ 	scanStart();
+ 	fVsync->setTimeoutUS(sweet_fb_vsync_us);
+ 	thread_t pt;
+@@ -1348,6 +1349,12 @@ AppleCLCD::stripCompose(void)
+ 	    fPanelW > STRIP_COLS * STRIP_CW + STRIP_CW || fPanelH < 4 * STRIP_ROWS * STRIP_CH) {
+ 		return;
+ 	}
++	/* Never read the WC scanout in the timing build. Repaint the
++	 * opaque strip after damage, and force a repaint when exiting. */
++	if (tl_on && n == 2 && fPanelW == 1080 && fPanelStride == 4320) {
++		scan_strip(fPanel + (fPanelH - 48u) * fPanelStride, true);
++		return;
++	}
+ 	if (strip_back == NULL) {
+ 		strip_back = (uint32_t *)IOMalloc((size_t)STRIP_ROWS * STRIP_CH * fPanelW * 4);
+ 		if (strip_back == NULL) {
+@@ -1357,7 +1364,8 @@ AppleCLCD::stripCompose(void)
+ 	uint32_t y0 = fPanelH - n * STRIP_CH;
+ 	for (uint32_t r = 0; r < n * STRIP_CH; r++) {
+ 		uint32_t *row = (uint32_t *)(fPanel + (uint64_t)(y0 + r) * fPanelStride);
+-		memcpy(strip_back + (size_t)r * fPanelW, row, (size_t)fPanelW * 4);
++		uint32_t *saved = strip_back + (size_t)r * fPanelW;
++		memcpy(saved, row, (size_t)fPanelW * 4);
+ 		const char *text = strip_text[r / STRIP_CH];
+ 		uint32_t fy = (r % STRIP_CH) * 2 / 3;   /* 8x16 font, nearest to 12x24 */
+ 		size_t len = strnlen(text, STRIP_COLS);
+@@ -1365,7 +1373,7 @@ AppleCLCD::stripCompose(void)
+ 			uint32_t col = x / STRIP_CW;
+ 			uint8_t c = col >= 1 && col - 1 < len ? (uint8_t)text[col - 1] : 0;   /* one cell of margin */
+ 			bool on = c != 0 && (iso_font[c * 16 + fy] >> ((x % STRIP_CW) * 2 / 3) & 1);
+-			row[x] = on ? 0xffffffffu : 0xff000000u | ((row[x] >> 2) & 0x003f3f3fu);
++			row[x] = on ? 0xffffffffu : 0xff000000u | ((saved[x] >> 2) & 0x003f3f3fu);
+ 		}
+ 	}
+ 	strip_drawn = n;
+@@ -1396,7 +1404,7 @@ AppleCLCD::overlayCompact(const char *const *lines, uint32_t count)
+ 	} else {
+ 		stripCompose();
+ 	}
+-	if (strip_drawn) {
++	if (strip_drawn || (tl_on && strip_n)) {
+ 		sweet_fbcon_kick(true);
+ 	}
+ 	IOLockUnlock(fPresentLock);
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 93ae6aa..70165cf 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -33,6 +33,7 @@
+ #include <mach/mach_time.h>
+ #include "../../../bsd/dev/sweet_gpu.h"
+ 
++extern "C" void flush_dcache64(addr64_t, unsigned, int);
+ extern "C" void sweet_user_backtrace(const char *tag);   /* osfmk/kern/exception.c */
+ #define SWEET_FMT(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
+ 
+@@ -296,7 +297,7 @@ sweet_surface_publish(SweetSurface *s)
+ 
+ SweetSurface *
+ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
+-    uint32_t bytesPerRow, uint32_t pixelFormat)
++    uint32_t bytesPerRow, uint32_t pixelFormat, bool cached)
+ {
+ 	SweetSurface *s = sweet_surface_alloc();
+ 	if (s == NULL) {
+@@ -310,7 +311,7 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
+ 	s->pixelFormat = pixelFormat;
+ 	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
+ 	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
+-	s->mapCache = kIOMapWriteCombineCache;
++	s->mapCache = cached ? kIOMapCopybackCache : kIOMapWriteCombineCache;
+ 	if (s->memory == NULL || !sweet_surface_publish(s)) {
+ 		s->release();
+ 		return NULL;
+@@ -995,7 +996,15 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+ 	uint32_t w = __atomic_load_n(&s->gpuWriteSeq, __ATOMIC_ACQUIRE);
+ 	if (sagit_renderer && w != 0) {
+ 		uint64_t started = mach_absolute_time();
+-		(void)sweet_gpu_wait(w, 250);
++		int err = sweet_gpu_wait(w, 250);
++		if (sagit_tl_enabled() && !err && !s->clientMemory && s->memory &&
++		    __atomic_load_n(&s->cpuVisibleSeq, __ATOMIC_ACQUIRE) != w) {
++			uintptr_t va = s->kernelAddress();
++			if (va && s->memory->getLength() <= UINT32_MAX) {
++				flush_dcache64((addr64_t)va, (unsigned)s->memory->getLength(), FALSE);
++				__atomic_store_n(&s->cpuVisibleSeq, w, __ATOMIC_RELEASE);
++			}
++		}
+ 		sagit_tl_lock(mach_absolute_time() - started);
+ 	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 1be4b51..edde87a 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -31,6 +31,7 @@ public:
+ 	uint32_t id;
+ 	uint32_t rendererFence;
+ 	uint32_t scanoutPA;             /* owned splash slot, zero for conventional buffers */
++	uint32_t cpuVisibleSeq;
+ 	uint32_t gpuWriteSeq;           /* last GPU submission writing it; the IOSurface lock waits for it (async, Job 1c) */
+ 	uint32_t width, height, bytesPerRow, offset, pixelFormat, allocSize;
+ 	uint16_t bytesPerElement;
+@@ -63,7 +64,7 @@ SweetSurface *sweet_surface_copy(uint32_t id);
+  * and every user.
+  */
+ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
+-    uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
++    uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat, bool cached);
+ 
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+-- 
+2.53.0
+

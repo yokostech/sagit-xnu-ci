@@ -1,0 +1,131 @@
+From 27f1881afbf974a4c6c127086d8ad935cb4907d4 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 21:26:00 +0100
+Subject: [PATCH] Distinguish repeated displays from CPU renderer switches
+
+---
+ iokit/Kernel/arm/SagitTimeline.h      |  8 ++++----
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 19 ++++++++++++++++---
+ iokit/Kernel/arm/SweetSurface.cpp     |  3 +++
+ iokit/Kernel/arm/SweetSurface.h       |  2 +-
+ 4 files changed, 24 insertions(+), 8 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SagitTimeline.h b/iokit/Kernel/arm/SagitTimeline.h
+index f1f5ad4..e64af12 100644
+--- a/iokit/Kernel/arm/SagitTimeline.h
++++ b/iokit/Kernel/arm/SagitTimeline.h
+@@ -68,7 +68,7 @@ sagit_tl_lines(char *out, char *sw)
+ struct TLFrame {
+ 	uint32_t seq, id;
+ 	uint64_t swap, enter, wait, cache, scale, strip, kick, end;
+-	bool gpu, blit;
++	bool gpu, blit, repeat;
+ 	const char *why;
+ };
+ static void
+@@ -79,7 +79,7 @@ tl_publish(TLFrame f)
+ 	static unsigned mode;
+ 	static char change[68];
+ 	unsigned next = f.blit ? 3 : f.gpu ? 2 : 1;
+-	if (next != mode) {
++	if (next != mode && !f.repeat) {
+ 		snprintf(change, sizeof(change), "SW %s surf%u fence%u %s", f.gpu ? "GPU" : "CPU", f.id, f.seq,
+ 		    f.why ? f.why : f.gpu ? "GPU write" : f.seq ? "renderer retired" : "no new GPU write");
+ 		IOLog("SAGIT %s\n", change);
+@@ -90,13 +90,13 @@ tl_publish(TLFrame f)
+ 	prev = f;
+ 	uint64_t wr = written, cp = copied, lk = locked;
+ 	written = tl_write; copied = tl_copy; locked = locks;
+-	if (!p.swap || f.swap <= p.swap || !tl_try()) { return; }
++	if (!p.swap || f.swap <= p.swap || p.repeat || !tl_try()) { return; }
+ 	TLSlot t = tl_ring[p.seq % 128];
+ 	strlcpy(tl_switch, change, sizeof(tl_switch));
+ 	tl_unlock();
+ 	bool match = p.seq && t.seq == p.seq;
+ 	bool gl = match && t.gl;
+-	const char *names[] = {"gap","draw","flush","read","shadow","upload","bind","compile","mutex","test","otherGL","blit",
++	const char *names[] = {"gap","draw","flush","read","shadow","upload","bind","compile","mutex","sync","otherGL","blit",
+ 	    "gpuObs","queue","wait","cache","load","scale","write","strip","kick","lock"};
+ 	uint64_t costs[22] = {};
+ 	for (unsigned i = 0; gl && i < 12; i++) { costs[i] = t.cost[i]; }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 52bd585..b339ac7 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -451,7 +451,7 @@ static uint64_t renderer_win_gpu, renderer_gap0[4];
+ static uint32_t renderer_last_gpu, renderer_last_cpu, renderer_last_gaps[4];
+ 
+ static void
+-renderer_account(uint64_t now, uint64_t draw_ns, bool gpu)
++renderer_account(uint64_t now, uint64_t draw_ns, bool gpu, bool repeat)
+ {
+ 	uint64_t frames = __atomic_add_fetch(&renderer_frames, 1, __ATOMIC_RELEASE), span = 0;
+ 	if (renderer_win_start == 0) {
+@@ -479,7 +479,9 @@ renderer_account(uint64_t now, uint64_t draw_ns, bool gpu)
+ 		renderer_win_gpu = 0;
+ 	}
+ 	__atomic_store_n(&renderer_last, now, __ATOMIC_RELEASE);
+-	__atomic_store_n(&last_frame_gpu, gpu, __ATOMIC_RELAXED);
++	if (!repeat) {
++		__atomic_store_n(&last_frame_gpu, gpu, __ATOMIC_RELAXED);
++	}
+ 	if (gpu) {
+ 		sagit_renderer_gpu_frame();
+ 	}
+@@ -1647,6 +1649,17 @@ AppleCLCD::present(const uint8_t *rec)
+ 			frame.wait += mach_absolute_time() - phase;
+ 			phase = mach_absolute_time();
+ 			copied = true;
++			if (tl_on && mask == 1) {
++				uint32_t shown = __atomic_load_n(&s->presentedSeq, __ATOMIC_ACQUIRE);
++				if (fence) {
++					__atomic_store_n(&s->presentedSeq, fence, __ATOMIC_RELEASE);
++				} else if (shown && shown == __atomic_load_n(&s->gpuWriteSeq, __ATOMIC_ACQUIRE)) {
++					/* A redraw, not a new CPU render. Never reuse the blit
++					 * across a redraw, nor count this as a fresh GPU fence. */
++					frame.repeat = true;
++					frame.why = "repeat GPU surface";
++				}
++			}
+ 			if (scaled) {
+ 				rendered = true;
+ 				frame.blit = true;
+@@ -1701,7 +1714,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		absolutetime_to_nanoseconds(now - entered, &draw_ns);
+ 		frame.gpu = rendered && sagit_renderer_live();
+ 		if (rendered && !frame.gpu) { frame.why = "renderer retired"; }
+-		renderer_account(now, draw_ns, frame.gpu);
++		renderer_account(now, draw_ns, frame.gpu, frame.repeat);
+ 	}
+ 	if (flipped || scan.plan.active) {
+ 		return flipped;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 70165cf..1a431f0 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1020,6 +1020,9 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	if (!((uintptr_t)options & kIOSurfaceLockReadOnly)) {
++		__atomic_store_n(&s->presentedSeq, 0u, __ATOMIC_RELEASE);
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut,
+ 	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
+ 	s->release();
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index c0bc5da..3d5ceb2 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -31,7 +31,7 @@ public:
+ 	uint32_t id;
+ 	uint32_t rendererFence;
+ 	uint32_t scanoutPA;             /* owned splash slot, zero for conventional buffers */
+-	uint32_t displaySeen, scaledFrom, scaledSeq;
++	uint32_t displaySeen, scaledFrom, scaledSeq, presentedSeq;
+ 	uint32_t cpuVisibleSeq;
+ 	uint32_t gpuWriteSeq;           /* last GPU submission writing it; the IOSurface lock waits for it (async, Job 1c) */
+ 	uint32_t width, height, bytesPerRow, offset, pixelFormat, allocSize;
+-- 
+2.53.0
+

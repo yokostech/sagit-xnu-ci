@@ -1,0 +1,414 @@
+From f77cc1b1a1c5c06e8f96a5502a49ee6978604b1c Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 21:17:17 +0100
+Subject: [PATCH] Join compositor intervals to submit, observed completion and
+ presenter by fence
+
+---
+ bsd/dev/sweet_gpu.c                   |   5 +
+ bsd/dev/sweet_gpu.h                   |   3 +
+ bsd/dev/sweet_perf.c                  |   9 ++
+ iokit/Kernel/arm/SagitTimeline.h      | 137 ++++++++++++++++++++++++++
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  36 ++++++-
+ iokit/Kernel/arm/SweetSurface.cpp     |   3 +
+ 6 files changed, 192 insertions(+), 1 deletion(-)
+ create mode 100644 iokit/Kernel/arm/SagitTimeline.h
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 8a34199..a50f3d6 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -3067,6 +3067,9 @@ renderer_reap_locked(void)
+ 				return;
+ 			}
+ 		}
++		for (uint32_t k = 0; k < fence - done && k < 128; k++) {
++			sagit_tl_submit(fence - k, true);
++		}
+ 		__atomic_store_n(&sagit_completed_seq, fence, __ATOMIC_RELEASE);
+ 		g_fence_when = fence == g_submit_seq ? 0 : now;
+ 	}
+@@ -3193,6 +3196,7 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 		emit((uint32_t)g_fence_pa); emit((uint32_t)(g_fence_pa >> 32)); emit(seq);
+ 		flush_dcache64((addr64_t)rb_pa, PAGE_SIZE, TRUE);
+ 		gw(g_gpu, R_CP_RB_WPTR, rb_n);
++		sagit_tl_submit(seq, false);
+ 		sub_count++;
+ 		if (sagit_renderer && renderer_async()) {
+ 			if (was_idle) {
+@@ -3226,6 +3230,7 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 				retire_with(submit_reason, "ring not drained after submit %u: RPTR %#x/%#x", seq, rptr, rb_n);
+ 				ret = EIO;
+ 			} else {
++				sagit_tl_submit(seq, true);
+ 				__atomic_store_n(&sagit_completed_seq, seq, __ATOMIC_RELEASE);
+ 			}
+ 		}
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 26cc4a4..9daf095 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -141,6 +141,9 @@ int sagit_gpu_cpu_cap(void);
+  */
+ void sagit_memory_note(uint32_t count, uint64_t owned, uint64_t va, uint32_t queued, uint32_t denied);
+ void sagit_memory_line(char *out, size_t size);
++void sagit_tl_submit(uint32_t seq, bool completion);
++void sagit_tl_lock(uint64_t dt);
++void sagit_tl_lines(char *out, char *sw);
+ void sagit_frame_stats_note(const void *v, size_t len);
+ void sagit_frame_lines(char *a, char *b, size_t size);
+ /*
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 4fc4148..4141e43 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -786,6 +786,11 @@ ov_compact(const char *extra2)
+ 	in.extra1 = summary;
+ 	char rows[SAGIT_STATUS_ROWS][SAGIT_STATUS_COLS + 1];
+ 	unsigned n = sagit_status_format(&in, rows);
++	char tl[68], sw[68];
++	sagit_tl_lines(tl, sw);
++	if (tl[0] && sec % 4 != 0) {
++		strlcpy(rows[1], sec % 4 == 3 && sw[0] ? sw : tl, sizeof(rows[1]));
++	}
+ 	const char *lines[SAGIT_STATUS_ROWS] = {rows[0], rows[1]};
+ 	sagit_overlay_compact(lines, n);
+ }
+@@ -811,6 +816,7 @@ sagit_input_overlay_full(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+ 	char gles[4][68], faults[3][68], frame_a[68], frame_b[68], disp[68], rpm[68], sub[68], dyl[3][68], fpc[68];
++	char tl[68], sw[68];
+ 	char memory[45], rrow[68], crash[7][68], frozen[68];
+ 	/* Owner, 2026-12-10 (Job 1): the renderer rows of the last live second, shown frozen after a life ends. */
+ 	static char keep_frame[68], keep_sub[68], keep_dyl[3][68];
+@@ -838,6 +844,9 @@ sagit_input_overlay_full(void)
+ 			/* Owner, 2026-12-10 (Jobs 1 and 2): one renderer setting per compositor life, and the last death. */
+ 			sagit_rladder_line(rrow, sizeof(rrow));
+ 			rows[offset++] = rrow;
++			sagit_tl_lines(tl, sw);
++			if (tl[0]) { rows[offset++] = tl; }
++			if (sw[0]) { rows[offset++] = sw; }
+ 			sagit_memory_line(memory, sizeof(memory));
+ 			if (memory[0]) {
+ 				rows[offset++] = memory;
+diff --git a/iokit/Kernel/arm/SagitTimeline.h b/iokit/Kernel/arm/SagitTimeline.h
+new file mode 100644
+index 0000000..07d7d58
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitTimeline.h
+@@ -0,0 +1,137 @@
++/* Included by SweetFramebuffer.cpp. A submit id, never proximity in time,
++ * joins the GL interval, ring dispatch, completion observation and display. */
++static bool tl_on;
++static uint64_t tl_write, tl_copy, tl_locks;
++static uint64_t tl_us(uint64_t delta)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(delta, &ns);
++	return ns / 1000;
++}
++struct TLSlot {
++	uint32_t seq, gl;
++	uint64_t sent, done;
++	uint32_t cost[12];
++};
++static TLSlot tl_ring[128];
++static char tl_row[68], tl_switch[68];
++static uint32_t tl_busy;
++static bool tl_try(void)
++{
++	return __atomic_exchange_n(&tl_busy, 1u, __ATOMIC_ACQUIRE) == 0;
++}
++static void tl_unlock(void) { __atomic_store_n(&tl_busy, 0u, __ATOMIC_RELEASE); }
++
++extern "C" void
++sagit_tl_submit(uint32_t seq, bool completion)
++{
++	if (!tl_on || !tl_try()) { return; }
++	TLSlot &t = tl_ring[seq % 128];
++	if (!completion) {
++		t.seq = seq;
++		t.gl = 0;
++		t.sent = mach_absolute_time();
++		t.done = 0;
++	} else if (t.seq == seq) {
++		t.done = mach_absolute_time();
++	}
++	tl_unlock();
++}
++extern "C" void
++sagit_tl_lock(uint64_t dt)
++{
++	if (tl_on) { __atomic_fetch_add(&tl_locks, dt, __ATOMIC_RELAXED); }
++}
++static void
++tl_gl(const void *v)
++{
++	uint32_t a[14];
++	memcpy(a, v, sizeof(a));
++	if (a[0] != 0x544c3031 || !a[1] || !tl_try()) { return; }
++	TLSlot &t = tl_ring[a[1] % 128];
++	if (t.seq == a[1] && !t.gl) {
++		memcpy(t.cost, a + 2, sizeof(t.cost));
++		t.gl = 1;
++	}
++	tl_unlock();
++}
++extern "C" void
++sagit_tl_lines(char *out, char *sw)
++{
++	out[0] = sw[0] = 0;
++	if (!tl_on || !tl_try()) { return; }
++	strlcpy(out, tl_row, 68);
++	strlcpy(sw, tl_switch, 68);
++	tl_unlock();
++}
++struct TLFrame {
++	uint32_t seq, id;
++	uint64_t swap, enter, wait, cache, scale, strip, kick, end;
++	bool gpu, blit;
++};
++static void
++tl_publish(TLFrame f)
++{
++	static TLFrame prev;
++	static uint64_t written, copied, locked;
++	static unsigned mode;
++	static char change[68];
++	unsigned next = f.gpu ? 2 : 1;
++	if (next != mode) {
++		snprintf(change, sizeof(change), "SW %s surf%u fence%u %s", f.gpu ? "GPU" : "CPU", f.id, f.seq,
++		    f.gpu ? "GPU write" : f.seq ? "renderer retired" : "no new GPU write");
++		IOLog("SAGIT %s\n", change);
++		mode = next;
++	}
++	uint64_t locks = __atomic_exchange_n(&tl_locks, 0ull, __ATOMIC_RELAXED);
++	TLFrame p = prev;
++	prev = f;
++	uint64_t wr = written, cp = copied, lk = locked;
++	written = tl_write; copied = tl_copy; locked = locks;
++	if (!p.swap || f.swap <= p.swap || !tl_try()) { return; }
++	TLSlot t = tl_ring[p.seq % 128];
++	strlcpy(tl_switch, change, sizeof(tl_switch));
++	tl_unlock();
++	bool match = p.seq && t.seq == p.seq;
++	bool gl = match && t.gl;
++	const char *names[] = {"gap","draw","flush","read","shadow","upload","bind","compile","mutex","test","otherGL","blit",
++	    "gpuObs","queue","wait","cache","load","scale","write","strip","kick","lock"};
++	uint64_t costs[22] = {};
++	for (unsigned i = 0; gl && i < 12; i++) { costs[i] = t.cost[i]; }
++	costs[12] = match && t.done > t.sent ? tl_us(t.done - t.sent) : 0;
++	costs[13] = p.enter > p.swap ? tl_us(p.enter - p.swap) : 0;
++	costs[14] = tl_us(p.wait);
++	costs[15] = tl_us(p.cache);
++	costs[16] = tl_us(cp);
++	costs[17] = p.scale > wr + cp ? tl_us(p.scale - wr - cp) : 0;
++	costs[18] = tl_us(wr);
++	costs[19] = tl_us(p.strip);
++	costs[20] = tl_us(p.kick);
++	costs[21] = tl_us(lk);
++	unsigned top[3] = {0,0,0};
++	for (unsigned i = 0; i < 22; i++) {
++		for (unsigned j = 0; j < 3; j++) {
++
++			if (j == i || costs[i] > costs[top[j]]) {
++				for (unsigned k = 2; k > j; k--) { top[k] = top[k-1]; }
++				top[j] = i;
++				break;
++			}
++		}
++	}
++	char row[68];
++#define TL_ITEM(i) names[top[i]], (unsigned)(costs[top[i]] / 1000), (unsigned)(costs[top[i]] / 100 % 10)
++	snprintf(row, sizeof(row), "TL %u%s%s %s%u.%u %s%u.%u %s%u.%u dt%u", p.seq, gl ? "" : "?", p.blit ? "B" : "",
++	    TL_ITEM(0), TL_ITEM(1), TL_ITEM(2), (unsigned)(tl_us(f.swap - p.swap) / 1000));
++#undef TL_ITEM
++	if (tl_try()) {
++		strlcpy(tl_row, row, sizeof(tl_row));
++		tl_unlock();
++	}
++	static uint64_t logged;
++	if (!logged || tl_us(f.end - logged) >= 1000000) {
++		IOLog("SAGIT %s surf%u submit%llu done%llu swap%llu present%llu end%llu next%llu\n",
++		    row, p.id, match ? t.sent : 0ull, match ? t.done : 0ull, (unsigned long long)p.swap, (unsigned long long)p.enter, (unsigned long long)p.end, (unsigned long long)f.swap);
++		logged = f.end;
++	}
++}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0727642..53e40ba 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -137,6 +137,7 @@ public:
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
++	uint64_t fSwapTime, fPendingTime;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
+ 	IOLock       *fPresentLock;     /* swaps and panel copies, in order */
+@@ -488,6 +489,7 @@ renderer_account(uint64_t now, uint64_t draw_ns, bool gpu)
+  * The dylib's last second (SweetGPU selector 20, gpufix eagl.c frame_stats): window us, flushes,
+  * then us and count of glFinish, compile+link, uploads, draws, imports, write-backs, then fallbacks.
+  */
++#include "SagitTimeline.h"
+ static uint32_t frame_dylib[16], frame_dylib_n;
+ static uint64_t frame_dylib_at;
+ /* Job 1d (owner, 2026-12-10): after the 64 bytes of counters, up to 3 text rows of 68 bytes. */
+@@ -500,6 +502,10 @@ sagit_frame_stats_note(const void *v, size_t len)
+ 	if (v == NULL || len < 12 || (len & 3)) {
+ 		return;
+ 	}
++	if (tl_on && len == 14 * sizeof(uint32_t)) {
++		tl_gl(v);
++		return;
++	}
+ 	size_t nums = len, rows = 0;
+ 	if (len > sizeof(frame_dylib)) {
+ 		rows = (len - sizeof(frame_dylib)) / 68;
+@@ -790,6 +796,8 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t vhz = 60;
+ 	PE_parse_boot_argn("sweetfb_vsync_hz", &vhz, sizeof(vhz));
+ 	sweet_fb_vsync_us = 1000000 / MAX(vhz, 10u);
++	uint32_t timeline = 0;
++	tl_on = PE_parse_boot_argn("sagit_tl", &timeline, sizeof(timeline)) && timeline == 1;
+ 	scanStart();
+ 	fVsync->setTimeoutUS(sweet_fb_vsync_us);
+ 	thread_t pt;
+@@ -904,7 +912,9 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 	for (uint32_t y = y0; y < y1; y++) {
+ 		int32_t ly = (int32_t)(y * lh / fPanelH) - dy;
+ 		if (ly != last) {
++			uint64_t loadAt = tl_on ? mach_absolute_time() : 0;
+ 			memcpy(fRow, (const void *)(src + (uint64_t)(sy + ly) * bpr + (uint64_t)sx * 4), (size_t)w * 4);
++			if (tl_on) { tl_copy += mach_absolute_time() - loadAt; }
+ 			uint32_t dim = sagit_dim;
+ 			for (int32_t k = 0; dim < 256 && k < w; k++) {
+ 				uint32_t p = ((const uint32_t *)fRow)[k];
+@@ -933,7 +943,9 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 			}
+ 			last = ly;
+ 		}
++		uint64_t writeAt = tl_on ? mach_absolute_time() : 0;
+ 		memcpy((void *)(fPanel + (uint64_t)y * fPanelStride + (uint64_t)x0 * fPanelBpp), fOut, (size_t)n * fPanelBpp);
++		if (tl_on) { tl_write += mach_absolute_time() - writeAt; }
+ 	}
+ }
+ 
+@@ -1183,6 +1195,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	sweet_fb_stat_swaps++;
+ 	uint64_t now = mach_absolute_time(), ns;
+ 	absolutetime_to_nanoseconds(now - sweet_fb_last_swap, &ns);
++	fPendingTime = now;
+ 	sweet_fb_last_swap = now;
+ 	if (ns < 200 * NSEC_PER_MSEC) {         /* longer: idle, not a frame gap */
+ 		sweet_fb_stat_gap[ns < 20 * NSEC_PER_MSEC ? 0 : ns < 37 * NSEC_PER_MSEC ? 1 : ns < 54 * NSEC_PER_MSEC ? 2 : 3]++;
+@@ -1226,6 +1239,7 @@ AppleCLCD::presentPending(void)
+ {
+ 	uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
+ 	IOLockLock(fLock);
++	fSwapTime = fPendingTime;
+ 	memcpy(rec, fPending, sizeof(rec));
+ 	fDirty = false;
+ 	IOLockUnlock(fLock);
+@@ -1448,6 +1462,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 	uint32_t mask = get32(rec, 0x104);
+ 	bool copied = false, rendered = false, flipped = false;
+ 	const uint64_t entered = mach_absolute_time();
++	TLFrame frame = {};
++	frame.enter = entered;
++	frame.swap = fSwapTime;
++	tl_write = tl_copy = 0;
+ 
+ 	if (fScaled && !fGpuTried && sweet_gpu_ready()) {
+ 		fGpuTried = true;
+@@ -1578,6 +1596,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 			}
+ 		} else if (src != 0 && bpe == 4 && fScaled) {
+ 			uint32_t fence = sagit_renderer ? __atomic_exchange_n(&s->rendererFence, 0, __ATOMIC_ACQ_REL) : 0;
++			if (!layer || fence) { frame.seq = fence; frame.id = id; }
++			uint64_t phase = mach_absolute_time();
+ 			if (fence != 0 && sweet_gpu_wait(fence, 250) != 0) {
+ 				/*
+ 				 * Async submissions (Job 1c): the frame isn't finished (or the renderer
+@@ -1590,6 +1610,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 				s->release();
+ 				continue;
+ 			}
++			frame.wait += mach_absolute_time() - phase;
++			phase = mach_absolute_time();
+ 			copied = true;
+ 			if (fence != 0) {
+ 				rendered = true;
+@@ -1605,6 +1627,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 				flush_dcache64((addr64_t)(src + begin),
+ 				    (unsigned)MIN(bytes, s->memory->getLength() - begin), FALSE);
+ 			}
++			frame.cache += mach_absolute_time() - phase;
++			phase = mach_absolute_time();
+ 			if (mask == 1 && sx == dx && sy == dy && scanShow(s, src)) {
+ 				flipped = true;
+ 			} else {
+@@ -1620,6 +1644,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 				}
+ 				blitScaled(src + s->offset, s->bytesPerRow, sx, sy, dx, dy, w, h);
+ 			}
++			frame.scale += mach_absolute_time() - phase;
+ 		} else if (src != 0 && bpe == 4) {
+ 			copied = true;
+ 			for (int32_t y = 0; y < h; y++) {
+@@ -1633,12 +1658,16 @@ AppleCLCD::present(const uint8_t *rec)
+ 	if (sagit_renderer && copied) {
+ 		uint64_t now = mach_absolute_time(), draw_ns = 0;
+ 		absolutetime_to_nanoseconds(now - entered, &draw_ns);
+-		renderer_account(now, draw_ns, rendered && sagit_renderer_live());
++		frame.gpu = rendered && sagit_renderer_live();
++		renderer_account(now, draw_ns, frame.gpu);
+ 	}
+ 	if (flipped || scan.plan.active) {
+ 		return flipped;
+ 	}
++	uint64_t stripAt = mach_absolute_time();
+ 	stripCompose();
++	uint64_t kickAt = mach_absolute_time();
++	frame.strip = kickAt - stripAt;
+ 	if (fGpu && !fGpuTest) {
+ 		static uint32_t flips;
+ 		if (flips++ < 3) {
+@@ -1652,6 +1681,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 	} else if (sweet_fbcon_inherited()) {
+ 		sweet_fbcon_kick(false); /* Publish CPU writes to firmware scanout. */
+ 	}
++	if (tl_on && copied && sagit_renderer) {
++		frame.end = mach_absolute_time();
++		frame.kick = frame.end - kickAt;
++		tl_publish(frame);
++	}
+ 	return copied;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 69721b6..93ae6aa 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -30,6 +30,7 @@
+  * ignored (logged once per selector).
+  */
+ #include "SweetSurface.h"
++#include <mach/mach_time.h>
+ #include "../../../bsd/dev/sweet_gpu.h"
+ 
+ extern "C" void sweet_user_backtrace(const char *tag);   /* osfmk/kern/exception.c */
+@@ -993,7 +994,9 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+ 	/* Async GPU submissions (Job 1c): a CPU reader waits until the GPU finished writing it. */
+ 	uint32_t w = __atomic_load_n(&s->gpuWriteSeq, __ATOMIC_ACQUIRE);
+ 	if (sagit_renderer && w != 0) {
++		uint64_t started = mach_absolute_time();
+ 		(void)sweet_gpu_wait(w, 250);
++		sagit_tl_lock(mach_absolute_time() - started);
+ 	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+-- 
+2.53.0
+
