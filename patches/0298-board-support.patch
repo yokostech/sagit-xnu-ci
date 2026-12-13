@@ -1,0 +1,213 @@
+From 4bb382727d973b4db273f46a59746f419a5429df Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 15:03:56 +0100
+Subject: [PATCH] Guard RTC calibration, sample cable edges and repaint the
+ full screen on wake
+
+---
+ bsd/dev/sagit_info.c                  | 21 ++++++++++++---
+ iokit/Kernel/arm/SweetBattery.cpp     | 38 +++++++++++++++++++++-----
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 39 ++++++++++++++-------------
+ 3 files changed, 69 insertions(+), 29 deletions(-)
+
+diff --git a/bsd/dev/sagit_info.c b/bsd/dev/sagit_info.c
+index 7bf3c8f..53e580b 100644
+--- a/bsd/dev/sagit_info.c
++++ b/bsd/dev/sagit_info.c
+@@ -194,6 +194,21 @@ out:
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/* The PM8998 counter survives warm restarts but may reset on a power
++ * loss. With a build-time fallback, reject a stale calibration rather
++ * than moving calendar time back by months or wrapping at 32 bits. */
++static bool
++rtc_calendar(uint32_t offset, uint32_t raw, uint32_t *epoch)
++{
++	uint64_t t = (uint64_t)offset + raw;
++	if (!raw || t > UINT32_MAX ||
++	    (*epoch && (t + 3600 < *epoch || t > (uint64_t)*epoch + 366u * 86400u))) {
++		return false;
++	}
++	*epoch = (uint32_t)t;
++	return true;
++}
++
+ void
+ sagit_info_init(void)
+ {
+@@ -202,16 +217,14 @@ sagit_info_init(void)
+ 
+ 	(void)PE_parse_boot_argn("sagit_epoch", &epoch, sizeof(epoch));
+ 	(void)PE_parse_boot_argn("sagit_rtc", &offset, sizeof(offset));
+-	if (offset && rtc_read(&raw)) {
+-		epoch = offset + raw;
+-	}
++	bool live = offset && rtc_read(&raw) && rtc_calendar(offset, raw, &epoch);
+ 	uint32_t usb = 0;
+ 	if (epoch == 0 && PE_parse_boot_argn("sagit_usb", &usb, sizeof(usb)) && usb > 1) {
+ 		epoch = 86400;  /* with a clock near 0 the first ARP route gets expiry time 0 and route.c panics */
+ 	}
+ 	if (epoch) {
+ 		clock_set_calendar_microtime(epoch, 0);
+-		printf("SAGIT CLOCK: set to %u, %s\n", epoch, raw ? "from the phone's counter" : "a fixed start value");
++		printf("SAGIT CLOCK: set to %u, %s\n", epoch, live ? "from the phone's counter" : "a fixed start value");
+ 	}
+ 	(void)PE_parse_boot_argn("sagit_info", &info_on, sizeof(info_on));
+ 	if (info_on && kernel_thread_start(info_thread, NULL, &thread) == KERN_SUCCESS) {
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 26d735c..bb92d57 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -46,7 +46,8 @@ private:
+ 	uint32_t fSagit;                /* boot-arg sagit_battery: PMI8998, only reads, the charger is never set up */
+ 	struct sagit_battery fSample;
+ 	bool fSampleValid;
+-	uint32_t fMisses;
++	uint32_t fMisses, fPollTicks;
++	bool cableChanged(void);
+ 	void pollSagit(void);
+ 	int fLastMode;
+ 	uint8_t fLastRegs[6];
+@@ -77,7 +78,7 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+ 	fTimerAdded = fRunning = fReal = false;
+-	fSagit = fMisses = 0;
++	fSagit = fMisses = fPollTicks = 0;
+ 	fSampleValid = false;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+@@ -253,14 +254,14 @@ SweetBattery::pollSagit(void)
+ 	struct sagit_battery s;
+ 	bzero(&s, sizeof(s));
+ 	int error = sagit_battery_sample(&s);
+-	if (fSagit>=2) { __atomic_store_n(&sagit_gauge,sagit_pack_gauge(&s,error),__ATOMIC_RELEASE); }
++	if (fSagit==2) { __atomic_store_n(&sagit_gauge,sagit_pack_gauge(&s,error),__ATOMIC_RELEASE); }
+ 	if (error == 0) {
+ 		bool changed = !fSampleValid || s.percent != fSample.percent || s.external != fSample.external ||
+ 		    s.charging != fSample.charging || s.state != fSample.state;
+ 		fSample = s;
+ 		fSampleValid = true;
+ 		static uint32_t quiet;
+-		if (fSagit >= 2 && (changed || ++quiet >= 2)) {
++		if (fSagit == 2 && (changed || ++quiet >= 2)) {
+ 			quiet = 0;
+ 			IOLog("SAGIT BATTERY: %u %% (raw %u) %d mV %d mA %d.%d C | cable %s, %s (state %u, faults %#x)\n",
+ 			    s.percent, s.raw, s.mv, s.ma, s.centi_c / 100, (s.centi_c < 0 ? -s.centi_c : s.centi_c) / 10 % 10,
+@@ -270,6 +271,16 @@ SweetBattery::pollSagit(void)
+ 	} else if (fMisses++ == 0 || fMisses == 12) {
+ 		IOLog("SAGIT BATTERY: no sample, error %d%s\n", error, fSampleValid ? ", keeping the last values" : "");
+ 	}
++	if (error && fSagit == 3) {
++		/* Preserve capacity on a torn gauge read. Do not retain a stale
++		 * charging indication when the path independently went away. */
++		uint8_t path = 0;
++		bool online = reg(0x160b, &path) ? (path & 1u) && (path & 0x18u) :
++		    fSampleValid && fSample.external;
++		publish(fSampleValid ? fSample.percent : 100, fSampleValid ? (unsigned)fSample.mv : 4200,
++		    0, online, online, false, false, false, false);
++		return;
++	}
+ 	if (!fSampleValid) {
+ 		publish(100, 4200, 0, true, true, false, true, false, false);
+ 		return;
+@@ -339,13 +350,26 @@ SweetBattery::poll(void)
+ 	publish(percent, 3700, 0, external, external, charging, full, true, false);
+ }
+ 
++/* The inexpensive path check is read-only. Poll the full fuel gauge
++ * on a cable edge, on retry or once per five ticks. */
++bool
++SweetBattery::cableChanged(void)
++{
++	if (fSagit != 3 || !fSampleValid || fMisses || ++fPollTicks >= 5) { return true; }
++	uint8_t path = 0;
++	return reg(0x160b, &path) && (bool)((path & 1u) && (path & 0x18u)) != fSample.external;
++}
++
+ void
+ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+-		self->poll();
+-		sender->setTimeoutMS(5000);
++		if (self->cableChanged()) {
++			self->fPollTicks = 0;
++			self->poll();
++		}
++		sender->setTimeoutMS(self->fSagit == 3 ? 1000 : 5000);
+ 	}
+ }
+ 
+@@ -370,7 +394,7 @@ SweetBattery::start(IOService *provider)
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(5000);
++			fTimer->setTimeoutMS(fSagit == 3 ? 1000 : 5000);
+ 		} else {
+ 			fReal = false;
+ 			poll();
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 8750b35..44d3074 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1669,32 +1669,35 @@ AppleCLCD::setPower(bool on)
+ 		IOLockUnlock(fPresentLock);
+ 		return;
+ 	}
++	int dim = 0;
++	bool managed = sagit_bl == 2 && PE_parse_boot_argn("sagit_dim", &dim, sizeof(dim)) && dim == 1;
++	if (managed && !on) { __atomic_store_n(&sagit_touch_sleep,1u,__ATOMIC_RELEASE); }
++	IOLockLock(fLock);
+ 	fBlanked = !on;
++	bool inherited = fScaled && sweet_fbcon_inherited();
++	if (on && inherited && fPendingTime) {
++		/* Blanking destroyed the entire image, even if the last swap
++		 * described only a small damage rectangle. */
++		fDirty = true;
++		strip_full_next = true;
++	}
++	bool repaint = on && fDirty;
++	IOLockUnlock(fLock);
+ 	SagitPace::invalidate();
+ 	fast_strip_valid = false;
+-	if (!on) {
+-		scanRestore(0);
+-	}
+-	strip_drawn = 0;                        /* the panel is cleared or redrawn: nothing of the strip stays */
++	if (!on) { scanRestore(0); }
++	strip_drawn = 0;
+ 	sweet_fbcon_blank(!on);
+-	if (fScaled && sweet_fbcon_inherited()) {
+-		/* SAGIT: the display controller is left alone, so sleep is a black picture. */
+-		if (!on) {
+-			memset((void *)fPanel, 0, (size_t)fPanelStride * fPanelH);
+-			sweet_fbcon_kick(true);
+-		} else {
+-			fDirty |= sweet_fb_swap_count != 0;     /* show the last frame again */
+-		}
++	if (inherited && !on) {
++		memset((void *)fPanel, 0, (size_t)fPanelStride * fPanelH);
++		sweet_fbcon_kick(true);
+ 	}
+-	int dim = 0;
+-	if (sagit_bl == 2 && PE_parse_boot_argn("sagit_dim", &dim, sizeof(dim)) && dim == 1) {
+-		if (!on) { __atomic_store_n(&sagit_touch_sleep,1u,__ATOMIC_RELEASE); }
++	if (repaint) { presentPending(); }
++	if (managed) {
++		/* Restore light only after the picture, then let touches in. */
+ 		sagit_wled_sleep(!on);
+ 		if (on) { __atomic_store_n(&sagit_touch_sleep,0u,__ATOMIC_RELEASE); }
+ 	}
+-	if (on && fDirty) {
+-		presentPending();
+-	}
+ 	IOLockUnlock(fPresentLock);
+ 	IOLog("SWEET FB: display %s\n", on ? "on" : "off");
+ }
+-- 
+2.53.0
+

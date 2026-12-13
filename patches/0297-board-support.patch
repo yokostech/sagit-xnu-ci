@@ -1,0 +1,168 @@
+From d2d791bad67ca819b560773d5bf1b3a31e234c17 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 15:01:32 +0100
+Subject: [PATCH] Wire the upper half of the volatile root only as demand grows
+
+---
+ bsd/dev/sweet_ufs.c | 111 ++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 108 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6978e02..ca04535 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -36,6 +36,8 @@
+ #include <sys/proc.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
++#include <mach/thread_act.h>
++#include <kern/thread.h>
+ #include <kern/locks.h>
+ #include <kern/clock.h>
+ #include <kern/sched_prim.h>
+@@ -591,17 +593,91 @@ sagit_disk_line(char *out, uint64_t ms)
+ 	r=nr; t=nt; b=nb; h=nh;
+ }
+ 
++/* The initial state loader accepts at most half the overlay. Reserve
++ * the complete VA range, wire that half at boot and keep 64 MiB free
++ * ahead of the writer. Never page in a backing page from a disk request.
++ * ram_wired is published only after the pages are present and zeroed. */
++#define RAM_STEP (8u * 256u)
++#define RAM_LEAD (64u * 256u)
++static uint32_t ram_wired;
++static bool ram_waking;
++static bool
++ram_grow(uint32_t start, uint32_t count)
++{
++	vm_offset_t addr = (vm_offset_t)su.ram + (vm_offset_t)start * UFS_BLOCK;
++	return kernel_memory_populate(addr, (vm_size_t)count * UFS_BLOCK,
++	           KMA_KOBJECT | KMA_ZERO, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS;
++}
++
++/* The disk lock is dropped during population, including memory pressure
++ * waits. Only the worker changes ram_wired after initialization. */
++static void
++ram_worker(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		lck_mtx_lock(&sweet_ufs_lock);
++		uint32_t start = ram_wired;
++		if (start == su.ram_max) {
++			lck_mtx_unlock(&sweet_ufs_lock);
++			break;
++		}
++		if (start - su.ram_used + su.ram_nfree >= RAM_LEAD) {
++			ram_waking = false;
++			wait_result_t result = assert_wait((event_t)&ram_wired, THREAD_UNINT);
++			lck_mtx_unlock(&sweet_ufs_lock);
++			if (result == THREAD_WAITING) { thread_block(THREAD_CONTINUE_NULL); }
++			continue;
++		}
++		uint32_t count = MIN(RAM_STEP, su.ram_max - start);
++		lck_mtx_unlock(&sweet_ufs_lock);
++		if (!ram_grow(start, count)) {
++			(void)tsleep(&ram_waking, PZERO, "ramgrow", hz);
++			continue;
++		}
++		lck_mtx_lock(&sweet_ufs_lock);
++		ram_wired = start + count;
++		lck_mtx_unlock(&sweet_ufs_lock);
++	}
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* Check an entire buffer before changing any page. Near capacity count
++ * only missing slots, so overwrites and discarded slots still work. */
++static bool
++ram_room(uint64_t off, uint32_t count)
++{
++	uint32_t free_slots = ram_wired - su.ram_used + su.ram_nfree;
++	uint64_t first = off / UFS_BLOCK;
++	uint64_t end = (off + count + UFS_BLOCK - 1) / UFS_BLOCK;
++	if (ram_wired < su.ram_max && !ram_waking && free_slots < RAM_LEAD + end - first) {
++		ram_waking = true;
++		thread_wakeup((event_t)&ram_wired);
++	}
++	if (end - first > free_slots) {
++		for (uint64_t block = first; block < end; block++) {
++			uint32_t at;
++			if (!sagit_ram_find(block, &at)) {
++				if (!free_slots) { return false; }
++				free_slots--;
++			}
++		}
++	}
++	return true;
++}
++
+ /* Store count bytes at byte offset off of the partition. Never sends a write. */
+ static int
+ sagit_ram_write(uint64_t off, const uint8_t *from, uint32_t count)
+ {
++	if (!ram_room(off, count)) { return ENOSPC; }
+ 	while (count) {
+ 		uint64_t block = off / UFS_BLOCK;
+ 		uint32_t skip = (uint32_t)(off % UFS_BLOCK), n = MIN(count, UFS_BLOCK - skip), at;
+ 		uint8_t *page = sagit_ram_find(block, &at);
+ 
+ 		if (!page) {
+-			if (su.ram_used == su.ram_max && su.ram_nfree == 0) {
++			if (su.ram_used >= ram_wired && su.ram_nfree == 0) {
+ 				static uint32_t told;
+ 				if (told++ % 1000 == 0) {
+ 					printf("SAGIT UFS RAM: FULL, all %u MiB used, write refused\n", su.ram_max >> 8);
+@@ -692,11 +768,30 @@ sagit_ram_init(void)
+ 	while (entries < mib * 256 * 2) {
+ 		entries *= 2;                   /* at most half full */
+ 	}
+-	if (kmem_alloc(kernel_map, &data, (vm_size_t)mib << 20, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
+-	    kmem_alloc(kernel_map, &index, round_page((entries * 2 + mib * 256) * sizeof(uint32_t)), KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++	uint32_t flow = 0;
++	bool elastic = mib == 640 && PE_parse_boot_argn("sagit_flow", &flow, sizeof(flow)) && (flow & 16u);
++	vm_size_t bytes = (vm_size_t)mib << 20;
++	vm_size_t meta = round_page((entries * 2 + mib * 256) * sizeof(uint32_t));
++	if (kmem_alloc(kernel_map, &index, meta, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return;
++	}
++	if (elastic && kmem_alloc(kernel_map, &data, bytes, KMA_KOBJECT | KMA_VAONLY | KMA_DATA,
++	    VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++		if (kernel_memory_populate(data, bytes / 2, KMA_KOBJECT | KMA_ZERO,
++		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			kmem_free(kernel_map, data, bytes);
++			elastic = false;
++		}
++	} else {
++		elastic = false;
++	}
++	if (!elastic && kmem_alloc(kernel_map, &data, bytes, KMA_DATA | KMA_ZERO,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		kmem_free(kernel_map, index, meta);
+ 		printf("SAGIT UFS RAM: no memory for %u MiB, the root stays read-only\n", mib);
+ 		return;
+ 	}
++	ram_wired = mib * (elastic ? 128u : 256u);
+ 	su.ram_key = (uint32_t *)index;
+ 	su.ram_slot = su.ram_key + entries;
+ 	su.ram_free = su.ram_slot + entries;
+@@ -1028,6 +1123,16 @@ sweet_ufs_init(bool probe_only)
+ #endif
+ 	sagit_ram_init();
+ 	sagit_state_init();
++	if (su.ram && ram_wired < su.ram_max) {
++		thread_t worker;
++		if (kernel_thread_start(ram_worker, NULL, &worker) == KERN_SUCCESS) {
++			thread_deallocate(worker);
++		} else if (ram_grow(ram_wired, su.ram_max - ram_wired)) {
++			ram_wired = su.ram_max;
++		} else {
++			su.ram_max = ram_wired;
++		}
++	}
+ 	su.ready = true;
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+-- 
+2.53.0
+

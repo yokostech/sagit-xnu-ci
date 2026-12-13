@@ -1,0 +1,164 @@
+From 627e717fc2744b2b36e4501137d45416feb6a87c Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 15:10:15 +0100
+Subject: [PATCH] Avoid redundant writes from cached surfaces with an adaptive
+ streaming fallback
+
+---
+ iokit/Kernel/arm/SagitPace.h          | 44 ++++++++++++++++++++++-----
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 23 +++++++++++---
+ 2 files changed, 54 insertions(+), 13 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SagitPace.h b/iokit/Kernel/arm/SagitPace.h
+index 92300bb..677fa8f 100644
+--- a/iokit/Kernel/arm/SagitPace.h
++++ b/iokit/Kernel/arm/SagitPace.h
+@@ -12,7 +12,8 @@ static const unsigned RowBytes = 750*4, MirrorSize = RowBytes*1334;
+ static uint8_t *mirror, *snapshot;
+ static bool valid[1334];
+ static unsigned bypass, stripRows;
+-static bool forcing;
++static bool forcing, cachedMirror, stopped;
++static unsigned costly;
+ struct Sample {
+ 	unsigned gap, beginEnd, queue, load, scale, write, fence, strip, next, skip, wake;
+ };
+@@ -138,19 +139,39 @@ static void invalidate()
+ {
+ 	if (mirror) { bzero(valid,sizeof(valid)); }
+ }
++/* Compare cached rows in 32-byte groups. Read only the requested
++ * extent, including unaligned partial updates. Never compare a hash
++ * or a sample to decide whether to omit a panel write. */
++static bool equalRow(const uint8_t *a, const uint8_t *b, unsigned bytes)
++{
++	while (bytes >= 32) {
++		uint64_t diff = 0;
++		for (unsigned j = 0; j < 32; j += 8) {
++			uint64_t x, y;
++			__builtin_memcpy(&x, a+j, 8);
++			__builtin_memcpy(&y, b+j, 8);
++			diff |= x ^ y;
++		}
++		if (diff) { return false; }
++		bytes -= 32;
++		a += 32;
++		b += 32;
++	}
++	return !bytes || !memcmp(a,b,bytes);
++}
+ /* Compare after loading into cacheable scratch. Never read WC panel RAM.
+  * Only whole source rows establish validity. A partial damage rect can
+  * update an already valid row but never validate its untouched remainder. */
+ static bool unchanged(unsigned y, unsigned start, unsigned width, const uint8_t *src)
+ {
+ 	if (!mirror || y>=1334 || start>=750 || width>750-start || (forcing && !testPhase)) { return false; }
+-	/* During sustained motion sample every 16th row. Every other
++	/* During sustained motion sample every 16th (cached, 32nd) row. Every other
+ 	 * touched row loses validity, so a change can never be missed. */
+-	if (!forcing && bypass && (y & 15u)) { valid[y]=false; return false; }
++	if (!forcing && bypass && (y & (cachedMirror ? 31u : 15u))) { valid[y]=false; return false; }
+ 	uint8_t *dst = mirror + RowBytes*y + 4*start;
+ 	scanned++;
+ 	if (valid[y]) { compared++; }
+-	if (valid[y] && !memcmp(dst,src,4*width)) {
++	if (valid[y] && (cachedMirror ? equalRow(dst,src,4*width) : !memcmp(dst,src,4*width))) {
+ 		kept++;
+ 		return true;
+ 	}
+@@ -160,10 +181,17 @@ static bool unchanged(unsigned y, unsigned start, unsigned width, const uint8_t
+ }
+ static void adapt(uint64_t now)
+ {
+-	if (!mirror || forcing) { return; }
++	if (!mirror || forcing || stopped) { return; }
++	/* Abandon the optimization for this boot if it repeatedly costs
++	 * more than the full CPU copy on this board. Include repeats. */
++	if (cachedMirror && scanned) {
++		if (us(blit) > 4500) {
++			if (++costly >= 3) { stopped = true; invalidate(); return; }
++		} else if (costly) { costly--; }
++	}
+ 	if (bypass) {
+ 		if (compared >= 32) {
+-			bypass = kept*10 >= compared ? 0 : 4;
++			bypass = kept*(cachedMirror ? 2 : 10) >= compared ? 0 : (cachedMirror ? 5 : 4);
+ 		} else {
+ 			bypass--;
+ 		}
+@@ -172,8 +200,8 @@ static void adapt(uint64_t now)
+ 	/* Leave the mirror populated until the self-test, then stop
+ 	 * maintaining most rows during full-motion scenes. Cold
+ 	 * rows following bypass or overlay invalidation are never misses. */
+-	if ((!(mode & 4) || testPhase==2 || now>second*150) && compared>=600 && kept*10<compared) {
+-		bypass=4;
++	if ((!(mode & 4) || testPhase==2 || now>second*150) && compared>=600 && kept*(cachedMirror ? 2 : 10)<compared) {
++		bypass=cachedMirror ? 5 : 4;
+ 	}
+ }
+ static bool testWindow(uint64_t now)
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 44d3074..909f9d6 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -857,7 +857,10 @@ AppleCLCD::start(IOService *provider)
+ 	if (sweet_fbcon_inherited() && fScaled && !scan.mask && vhz == 60 &&
+ 	    (pacing == 1 || pacing == 3 || pacing == 7)) {
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC, &SagitPace::second);
+-		if (fast_cpu && pacing == 7) {
++		if (fast_cached && !sagit_renderer && pacing == 3 && (flow & 32u)) {
++			SagitPace::mirror = (uint8_t *)IOMallocData(SagitPace::MirrorSize);
++			SagitPace::cachedMirror = SagitPace::mirror != NULL;
++		} else if (fast_cpu && pacing == 7) {
+ 			SagitPace::mirror = (uint8_t *)IOMallocData(SagitPace::MirrorSize);
+ 			if (SagitPace::mirror) {
+ 				SagitPace::snapshot = (uint8_t *)IOMallocData(SagitPace::MirrorSize);
+@@ -1019,8 +1022,13 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 	for (uint32_t i = 0; !fast && i < n; i++) {
+ 		fXmap[i] = ((x0 + i) * lw / fPanelW - (uint32_t)dx) * 4;
+ 	}
+-	bool compare = fast && SagitPace::mirror && sagit_dim == 256 && !sagit_overlay_rows &&
++	bool compare = fast && SagitPace::mirror && !SagitPace::stopped &&
++	    (!SagitPace::cachedMirror || cached_source) && sagit_dim == 256 && !sagit_overlay_rows &&
+ 	    fHeight == 1334 && fPanelH == 1920;
++	/* Full motion gets three full-speed frames, then one to rebuild
++	 * sparse probes and one to compare them. Invalidate all rows
++	 * while streaming, including any touched by partial damage. */
++	if (SagitPace::cachedMirror && SagitPace::bypass > 2) { compare = false; }
+ 	if (!compare || SagitPace::stripRows != strip_n) { SagitPace::invalidate(); }
+ 	SagitPace::stripRows = strip_n;
+ 	bool same = false;
+@@ -1033,12 +1041,17 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 			 * Keep a single streaming load for WC, dimming and client maps. */
+ 			const uint8_t *row=(const uint8_t *)(src+(uint64_t)(sy+ly)*bpr+(uint64_t)sx*4);
+ 			uint32_t dim=sagit_dim;
+-			if (!fast || !cached_source || ((uintptr_t)row & 3) || dim!=256 || compare) {
++			if (!fast || !cached_source || ((uintptr_t)row & 3) || dim!=256 || (compare && !SagitPace::cachedMirror)) {
+ 				memcpy(fRow,row,(size_t)w*4);
+ 				row=fRow;
+ 			}
+-			if (SagitContent::count) { SagitContent::row((unsigned)(ly+dy),(unsigned)dx,(unsigned)w,row); }
+ 			same = compare && SagitPace::unchanged((unsigned)(ly+dy),(unsigned)dx,(unsigned)w,row);
++			if (compare && SagitPace::cachedMirror && SagitPace::valid[ly+dy]) {
++				/* Expand the same bytes saved for comparison, even if a
++				 * producer starts reusing its surface during this copy. */
++				row = SagitPace::mirror + (ly+dy)*SagitPace::RowBytes + dx*4;
++			}
++			if (SagitContent::count) { SagitContent::row((unsigned)(ly+dy),(unsigned)dx,(unsigned)w,row); }
+ 			if (loadAt) {
+ 				uint64_t cost = mach_absolute_time() - loadAt;
+ 				tl_copy += cost;
+@@ -1424,9 +1437,9 @@ AppleCLCD::presentPending(void)
+ 		fLastPresent = t0;
+ 		uint64_t end = mach_absolute_time();
+ 		sweet_fb_stat_present_abs += end - t0;
++		SagitPace::adapt(end);
+ 		if (measure && !SagitContent::finish(end)) { return; }
+ 		SagitPace::record(fSwapTime, t0, end);
+-		SagitPace::adapt(end);
+ 		__atomic_add_fetch(&sweet_fb_stat_presents, 1, __ATOMIC_RELAXED);
+ 	}
+ }
+-- 
+2.53.0
+

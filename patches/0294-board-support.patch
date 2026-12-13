@@ -1,0 +1,209 @@
+From fc3aae5a2d88519b2754286581e51484f3e314a8 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:50:38 +0100
+Subject: [PATCH] Index per-client surface lookups and defer final mapping
+ release until unlock
+
+---
+ iokit/Kernel/arm/SweetSurface.cpp | 92 ++++++++++++++++++++++++-------
+ 1 file changed, 73 insertions(+), 19 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index f1611b0..0028c47 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -511,6 +511,12 @@ class IOSurfaceRootUserClient : public IOUserClient {
+ 	task_t   fTask;
+ 	IOLock  *fLock;
+ 	OSArray *fRefs;
++	/* One-based array indices, never pointers. Protected by fLock. */
++	uint16_t *fSlots;
++	bool fClosing;
++	SweetSurface *held(uint32_t id);
++	bool installRef(SweetSurfaceRef *ref);
++	void detachRef(SweetSurfaceRef *ref, unsigned int index);
+ 
+ 	SweetSurfaceRef *findRef(uint32_t id, unsigned int *index);
+ 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
+@@ -558,6 +564,10 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt3
+ 	fTask = owningTask;
+ 	fLock = IOLockAlloc();
+ 	fRefs = OSArray::withCapacity(16);
++	unsigned flow = 0;
++	if (PE_parse_boot_argn("sagit_flow", &flow, sizeof(flow)) && (flow & 1u)) {
++		fSlots = (uint16_t *)IOMallocZeroData(sizeof(*fSlots) * SWEET_SURFACE_MAX_ID);
++	}
+ 	return fLock != NULL && fRefs != NULL;
+ }
+ 
+@@ -565,6 +575,10 @@ void
+ IOSurfaceRootUserClient::free()
+ {
+ 	OSSafeReleaseNULL(fRefs);
++	if (fSlots) {
++		IOFreeData(fSlots, sizeof(*fSlots) * SWEET_SURFACE_MAX_ID);
++		fSlots = NULL;
++	}
+ 	if (fLock != NULL) {
+ 		IOLockFree(fLock);
+ 		fLock = NULL;
+@@ -576,6 +590,7 @@ IOReturn
+ IOSurfaceRootUserClient::clientClose(void)
+ {
+ 	IOLockLock(fLock);
++	fClosing = true;
+ 	fRefs->flushCollection();
+ 	IOLockUnlock(fLock);
+ 	terminate();
+@@ -586,6 +601,15 @@ IOSurfaceRootUserClient::clientClose(void)
+ SweetSurfaceRef *
+ IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index)
+ {
++	if (fClosing || !id || id >= SWEET_SURFACE_MAX_ID) { return NULL; }
++	if (fSlots) {
++		unsigned int i = fSlots[id];
++		if (!i || i > fRefs->getCount()) { return NULL; }
++		SweetSurfaceRef *ref = (SweetSurfaceRef *)fRefs->getObject(i - 1);
++		if (!ref || ref->surface->id != id) { return NULL; }
++		if (index) { *index = i - 1; }
++		return ref;
++	}
+ 	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
+ 		SweetSurfaceRef *ref = (SweetSurfaceRef *)fRefs->getObject(i);
+ 		if (ref->surface->id == id) {
+@@ -598,6 +622,33 @@ IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index)
+ 	return NULL;
+ }
+ 
++/* fRefs owns the mapping. Preserve the linear fallback on allocation
++ * failure. No caller relies on enumeration order. */
++bool
++IOSurfaceRootUserClient::installRef(SweetSurfaceRef *ref)
++{
++	uint32_t id = ref->surface->id;
++	if (fClosing || !id || id >= SWEET_SURFACE_MAX_ID || !fRefs->setObject(ref)) { return false; }
++	if (fSlots) { fSlots[id] = (uint16_t)fRefs->getCount(); }
++	return true;
++}
++
++void
++IOSurfaceRootUserClient::detachRef(SweetSurfaceRef *ref, unsigned int index)
++{
++	if (fSlots) {
++		unsigned int tail = fRefs->getCount() - 1;
++		fSlots[ref->surface->id] = 0;
++		if (index != tail) {
++			SweetSurfaceRef *last = (SweetSurfaceRef *)fRefs->getObject(tail);
++			fRefs->replaceObject(index, last);
++			fSlots[last->surface->id] = (uint16_t)(index + 1);
++		}
++		index = tail;
++	}
++	fRefs->removeObject(index);
++}
++
+ /*
+  * Count one more create/lookup of s by this client, mapping it into the
+  * task the first time. Takes over the caller's user count on s.
+@@ -616,6 +667,7 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool
+ 	IOLockLock(fLock);
+ 	SweetSurfaceRef *ref = findRef(s->id, NULL);
+ 	if (ref != NULL && ref->surface == s) {
++		ref->retain();   /* through returnSurface, including concurrent close */
+ 		IOLockUnlock(fLock);
+ 		sweet_surface_put(s);
+ 		*refOut = ref;
+@@ -645,14 +697,18 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool
+ 	if (raced != NULL && raced->surface == s) {
+ 		/* Another thread mapped it meanwhile: count there, drop ours. */
+ 		raced->count++;
++		raced->retain();
+ 		IOLockUnlock(fLock);
+ 		ref->release();
+ 		*refOut = raced;
+ 		return kIOReturnSuccess;
+ 	}
+-	fRefs->setObject(ref);
++	bool ok = installRef(ref);
+ 	IOLockUnlock(fLock);
+-	ref->release();         /* fRefs holds it */
++	if (!ok) {
++		ref->release();
++		return kIOReturnNoMemory;
++	}
+ 	*refOut = ref;
+ 	return kIOReturnSuccess;
+ }
+@@ -750,6 +806,7 @@ IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArgument
+ 		/* The caller never learns the id: undo this create/lookup. */
+ 		trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
+ 	}
++	ref->release();
+ 	return ret;
+ }
+ 
+@@ -967,20 +1024,14 @@ sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
+ }
+ 
+ /* Retained surface this client created or looked up, or NULL. */
+-static SweetSurface *
+-sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
++SweetSurface *
++IOSurfaceRootUserClient::held(uint32_t id)
+ {
+-	SweetSurface *s = NULL;
+-	IOLockLock(lock);
+-	for (unsigned int i = 0; i < refs->getCount(); i++) {
+-		SweetSurfaceRef *ref = (SweetSurfaceRef *)refs->getObject(i);
+-		if (ref->surface->id == id) {
+-			s = ref->surface;
+-			s->retain();
+-			break;
+-		}
+-	}
+-	IOLockUnlock(lock);
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(id, NULL);
++	SweetSurface *s = ref ? ref->surface : NULL;
++	if (s) { s->retain(); }
++	IOLockUnlock(fLock);
+ 	return s;
+ }
+ 
+@@ -991,7 +1042,7 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+     void *, void *, void *)
+ {
+ 	if (sagit_watch) { sagit_wait_mark(2); }
+-	SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
++	SweetSurface *s = held((uint32_t)(uintptr_t)id);
+ 	if (s == NULL) {
+ 		if (sagit_watch) { sagit_wait_mark(0); }
+ 		return kIOReturnNotFound;
+@@ -1021,7 +1072,7 @@ IOReturn
+ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+     void *, void *, void *)
+ {
+-	SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
++	SweetSurface *s = held((uint32_t)(uintptr_t)id);
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
+@@ -1040,10 +1091,13 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 	unsigned int index;
+ 	IOLockLock(fLock);
+ 	SweetSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, &index);
+-	if (ref != NULL && --ref->count == 0) {
+-		fRefs->removeObject(index);     /* unmaps and drops the user count */
++	bool drop = ref && --ref->count == 0;
++	if (drop) {
++		ref->retain();
++		detachRef(ref, index);
+ 	}
+ 	IOLockUnlock(fLock);
++	if (drop) { ref->release(); } /* unmap outside the per-client lock */
+ 	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+ }
+ 
+-- 
+2.53.0
+

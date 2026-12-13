@@ -1,0 +1,118 @@
+From 556bbe939e2476871dde9c94be567c50fd5be4ae Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:57:22 +0100
+Subject: [PATCH] Coalesce moves per contact without losing flick endpoints or
+ held contacts on sleep
+
+---
+ bsd/dev/sweet_touch.c | 55 ++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 52 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 4614770..7712e6f 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -604,9 +604,36 @@ touch_phase(uint64_t last, uint64_t now, uint64_t step)
+ }
+ static int touch_sent_x[TOUCH_MAX], touch_sent_y[TOUCH_MAX];
+ 
++/* One phase per contact. A controller report may arrive just before
++ * the deadline and be the last one until lift. Keep that position. */
++static bool touch_flow;
++static uint64_t touch_slot_last[TOUCH_MAX];
++static uint32_t touch_pending;
++extern unsigned sagit_touch_sleep;
++static void
++touch_drain(uint32_t releasing, uint64_t now)
++{
++	if (!touch_pending) { return; }
++	if (__atomic_load_n(&sagit_touch_sleep, __ATOMIC_ACQUIRE)) {
++		touch_pending = 0;
++		return;
++	}
++	for (unsigned id = 0; id < TOUCH_MAX; id++) {
++		uint32_t bit = 1u << id;
++		if (!(touch_pending & bit)) { continue; }
++		if (releasing ? !(releasing & bit) : now - touch_slot_last[id] < touch_move_gap) { continue; }
++		touch_pending &= ~bit;
++		if (!(st.active & bit)) { continue; }
++		sweet_hid_touch((int)id, 1, st.x[id], st.y[id]);
++		touch_sent_x[id] = st.x[id];
++		touch_sent_y[id] = st.y[id];
++		touch_slot_last[id] = touch_phase(touch_slot_last[id], now, touch_move_gap);
++		sweet_touch_moves++;
++	}
++}
++
+ /* Retire an existing contact once. Fingers held through wake must
+  * lift before being eligible again. The separate Home keys stay live. */
+-extern unsigned sagit_touch_sleep;
+ static uint32_t
+ sagit_awake_mask(uint32_t mask)
+ {
+@@ -626,17 +653,28 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC / 4, &log_gap);
+ 	}
+ 	if (sagit_touch) { mask=sagit_awake_mask(mask); }
++	if (touch_flow && (st.active & ~mask)) { touch_drain(st.active & ~mask, now); }
+ 	if (sagit_touch && (mask || st.active)) { sagit_pace_touch(mask != 0); }
+ 	bool move_ok = now - touch_move_last >= touch_move_gap;
+ 	for (unsigned id = 0; id < TOUCH_MAX; ++id) {
+ 		uint32_t bit = 1u << id;
+ 		if (mask & bit) {
+ 			bool down = !(st.active & bit);
+-			if (down || ((x[id] != touch_sent_x[id] || y[id] != touch_sent_y[id]) && move_ok)) {
++			bool moved = x[id] != touch_sent_x[id] || y[id] != touch_sent_y[id];
++			if (touch_flow) {
++				move_ok = now - touch_slot_last[id] >= touch_move_gap;
++				touch_pending &= ~bit;
++				if (!down && moved && !move_ok) { touch_pending |= bit; }
++			}
++			if (down || (moved && move_ok)) {
+ 				sweet_hid_touch((int)id, 1, x[id], y[id]);
+ 				touch_sent_x[id] = x[id];
+ 				touch_sent_y[id] = y[id];
+-				touch_move_last = touch_paced && !down ? touch_phase(touch_move_last, now, touch_move_gap) : now;
++				if (touch_flow) {
++					touch_slot_last[id] = down ? now : touch_phase(touch_slot_last[id], now, touch_move_gap);
++				} else {
++					touch_move_last = touch_paced && !down ? touch_phase(touch_move_last, now, touch_move_gap) : now;
++				}
+ 				sweet_touch_moves++;
+ 				if (down || (id == 0 && now - move_logged >= log_gap)) {
+ 					sagit_input_note("F12 slot %u %s %d,%d active %03x", id,
+@@ -1023,6 +1061,8 @@ found:
+ 	uint32_t pace = 0;
+ 	touch_paced = sagit_touch && PE_parse_boot_argn("sagit_pace", &pace, sizeof(pace)) &&
+ 	    pace <= 7 && (pace & 2);
++	uint32_t flow = 0;
++	touch_flow = touch_paced && PE_parse_boot_argn("sagit_flow", &flow, sizeof(flow)) && (flow & 8u);
+ 	uint32_t hz = 60;
+ 	(void)PE_parse_boot_argn("sweettouchhz", &hz, sizeof(hz));
+ 	if (hz) {
+@@ -1053,6 +1093,7 @@ found:
+ 				}
+ 				if (errors == 10) {
+ 					sagit_input_note("QUP recovery err %d: releasing stale touches", err);
++					touch_pending = 0;
+ 					touch_report(0, st.x, st.y);   /* release after persistent bad reads */
+ 					if (capkeys.down & capkeys.home) {
+ 						sagit_home_event(false, false);
+@@ -1064,6 +1105,14 @@ found:
+ 				errors = 0;
+ 			}
+ 		}
++		if (touch_flow) {
++			if (st.active && __atomic_load_n(&sagit_touch_sleep, __ATOMIC_ACQUIRE)) {
++				/* Retire even a completely still finger through display sleep. */
++				touch_report(st.active, st.x, st.y);
++			} else if (touch_pending) {
++				touch_drain(0, mach_absolute_time());
++			}
++		}
+ 		if (touch_irq_on) {
+ 			touch_irq_wait(1000);
+ 		} else {
+-- 
+2.53.0
+

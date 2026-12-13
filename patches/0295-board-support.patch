@@ -1,0 +1,192 @@
+From 00628f63b1022f5297b1a4b49ae180a05389adac Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:54:03 +0100
+Subject: [PATCH] Keep CPU shadow cached, narrow IPC sampling and rank five
+ active tasks
+
+---
+ bsd/dev/sweet_perf.c                  | 51 +++++++++++++++++++++++++--
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  7 ++--
+ osfmk/ipc/ipc_kmsg.c                  |  4 ++-
+ osfmk/ipc/ipc_mqueue.c                |  5 ++-
+ 4 files changed, 61 insertions(+), 6 deletions(-)
+
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index b9f7e01..b62b50c 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -389,7 +389,7 @@ extern uint64_t get_task_cpu_time(task_t task);
+ static struct {
+ 	int pid;
+ 	uint32_t gen;
+-	uint64_t last, delta;
++	uint64_t last, delta, identity;
+ 	char name[20];
+ } top_tab[TOP_SLOTS];
+ static uint32_t top_gen;
+@@ -420,6 +420,11 @@ top_visit(proc_t p, __unused void *arg)
+ 		top_tab[i].pid = pid;
+ 		top_tab[i].last = ns;
+ 	}
++	uint64_t identity = proc_uniqueid(p);
++	if (top_tab[i].gen + 1 != top_gen || top_tab[i].identity != identity) {
++		top_tab[i].last = ns;
++	}
++	top_tab[i].identity = identity;
+ 	strlcpy(top_tab[i].name, proc_best_name(p), sizeof(top_tab[i].name));	/* every time, launchd's children start as xpcproxy */
+ 	top_tab[i].delta = ns >= top_tab[i].last ? ns - top_tab[i].last : 0;	/* pid reused */
+ 	top_tab[i].last = ns;
+@@ -427,6 +432,36 @@ top_visit(proc_t p, __unused void *arg)
+ 	return PROC_RETURNED;
+ }
+ 
++/* Keep one bounded list for the same interval as SB and BB. 100%
++ * is one CPU. Do not rank stale records or synthesize missing CPU. */
++static char flow_row[68];
++static unsigned flow_mode;
++static void
++flow_top(uint64_t span)
++{
++	unsigned best[5], count = 0;
++	for (unsigned i = 0; i < TOP_SLOTS; i++) {
++		if (top_tab[i].gen != top_gen || !top_tab[i].delta) { continue; }
++		unsigned pos = count;
++		while (pos && top_tab[best[pos-1]].delta < top_tab[i].delta) {
++			if (pos < 5) { best[pos] = best[pos-1]; }
++			pos--;
++		}
++		if (pos < 5) {
++			best[pos] = i;
++			if (count < 5) { count++; }
++		}
++	}
++	strlcpy(flow_row, "TOP%", sizeof(flow_row));
++	for (unsigned j = 0; j < count; j++) {
++		unsigned i = best[j];
++		uint64_t scale = MIN(top_tab[i].delta, UINT64_MAX / 1000) * 1000 / MAX(span, 1ull);
++		unsigned pct = (unsigned)((MIN(9990ull, scale) + 5) / 10);
++		size_t off = strlen(flow_row);
++		snprintf(flow_row + off, sizeof(flow_row)-off, " %.7s:%u", top_tab[i].name, pct);
++	}
++}
++
+ static char top_line[400];      /* the last one, for the overlay */
+ 
+ static void
+@@ -733,6 +768,15 @@ ov_full(void)
+ }
+ 
+ #include "sagit_watch.h"
++
++/* Do not collect per-call service metadata for tasks the UI monitor
++ * cannot report. This never changes message delivery or deadlines. */
++bool sagit_trace_pid(unsigned);
++bool
++sagit_trace_pid(unsigned pid)
++{
++	return !(flow_mode & 4u) || watch_client(pid) != 0;
++}
+ extern uint64_t sagit_gauge;
+ extern unsigned sagit_touch_sleep;
+ static bool
+@@ -860,6 +904,7 @@ pace_update(void)
+ 			if (!strcmp(top_tab[i].name,"backboardd")) { bb += top_tab[i].delta; }
+ 			if (!strcmp(top_tab[i].name,"SpringBoard")) { sb += top_tab[i].delta; }
+ 		}
++		if (flow_mode & 2u) { flow_top(span); }
+ 		snprintf(pace_rows[11],68,"CPU ms/s backboardd %u SpringBoard %u",
+ 		    (unsigned)(bb*1000/MAX(span,1ull)),(unsigned)(sb*1000/MAX(span,1ull)));
+ 	} else {
+@@ -870,7 +915,7 @@ pace_update(void)
+ 	previous = now;
+ 	prev_mask = mask;
+ 	pace_valid = true;
+-	if (++iteration % 5 == 0) {
++	if (++iteration % 5 == 0 && !(flow_mode & 4u)) {
+ 		for (unsigned i=0; i<12; i++) { printf("SAGIT %s\n",pace_rows[i]); }
+ 	}
+ }
+@@ -914,6 +959,7 @@ sagit_input_overlay_full(void)
+ 	}
+ 	if (pace_valid) {
+ 		for (unsigned i=0; i<12; i++) { rows[offset++]=pace_rows[i]; }
++		if (flow_row[0]) { rows[offset++] = flow_row; }
+ 	}
+ 	if (sagit_hwdiag) {
+ 		uint32_t state = sagit_center_snapshot(), wires = sagit_center_wiring_snapshot();
+@@ -1142,6 +1188,7 @@ sweet_perf_init(void)
+ 	(void)PE_parse_boot_argn("sagit_overlay", &overlay, sizeof(overlay));
+ 	uint32_t diag = 0;
+ 	sagit_hwdiag = PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1;
++	(void)PE_parse_boot_argn("sagit_flow", &flow_mode, sizeof(flow_mode));
+ 	sagit_input_trace_on = overlay != 0 || sagit_hwdiag;     /* the compact strip shows the last key */
+ 	if (PE_parse_boot_argn("sagit_top", &top, sizeof(top)) && top > 0 &&
+ 	    kernel_thread_start(sagit_top_thread, (void *)(uintptr_t)top, &thread) == KERN_SUCCESS) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 8f4a951..8750b35 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -821,11 +821,14 @@ AppleCLCD::start(IOService *provider)
+ 	fLock = IOLockAlloc();
+ 	fPresentLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+-	uint32_t timeline = 0, pacing = 0;
++	uint32_t timeline = 0, pacing = 0, flow = 0;
++	(void)PE_parse_boot_argn("sagit_flow", &flow, sizeof(flow));
+ 	(void)PE_parse_boot_argn("sagit_pace", &pacing, sizeof(pacing));
+ 	tl_on = PE_parse_boot_argn("sagit_tl", &timeline, sizeof(timeline)) && timeline == 1;
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA,
+-	    (tl_on || (fast_cpu && pacing == 7)) && fScaled && fShadow != NULL && sweet_fbcon_inherited());
++	    /* Shadow is ordinary DRAM. Keep every alias cacheable when CPU
++	     * composition reads it. The physical WC panel remains separate. */
++	    (tl_on || (fast_cpu && (pacing == 7 || (fast_cached && (flow & 1u))))) && fScaled && fShadow != NULL && sweet_fbcon_inherited());
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fPresentLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index bbbad64..750f10c 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -2918,8 +2918,10 @@ ipc_kmsg_send(
+ 	ip_mq_lock(port);
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	extern unsigned sagit_watch;
++	extern bool sagit_trace_pid(unsigned);
+ 	extern void sagit_sent(uintptr_t, unsigned, const char *);
+-	if (sagit_watch && !(option64 & MACH64_SEND_KERNEL) && IP_VALID(hdr->msgh_local_port)) {
++	if (sagit_watch && !(option64 & MACH64_SEND_KERNEL) && IP_VALID(hdr->msgh_local_port) &&
++	    sagit_trace_pid((unsigned)task_pid(current_task()))) {
+ 		unsigned peer=0;
+ 		if (ip_active(port) && ip_in_a_space(port) && !ip_in_space(port,ipc_space_kernel)) {
+ 			ipc_space_t owner=ip_get_receiver(port);
+diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
+index b2aadf7..7cc854e 100644
+--- a/osfmk/ipc/ipc_mqueue.c
++++ b/osfmk/ipc/ipc_mqueue.c
+@@ -111,11 +111,14 @@ int ipc_mqueue_rcv;             /* address is event for message arrival */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <ipc/ipc_service_port.h>
+ extern unsigned sagit_watch;
++extern bool sagit_trace_pid(unsigned);
+ extern void sagit_enqueue(uintptr_t,uintptr_t,unsigned,unsigned,const char *);
+ extern void sagit_dequeue(uintptr_t,uintptr_t,unsigned);
+ static void
+ sagit_record_post(ipc_port_t port,ipc_kmsg_t kmsg)
+ {
++	unsigned from=(unsigned)task_pid(current_task());
++	if (!sagit_trace_pid(from)) { return; }
+ 	unsigned peer=0;
+ 	const char *name=NULL;
+ 	if (ip_active(port) && ip_in_a_space(port) && !ip_in_space(port,ipc_space_kernel)) {
+@@ -127,7 +130,7 @@ sagit_record_post(ipc_port_t port,ipc_kmsg_t kmsg)
+ 		name=((ipc_service_port_label_t)port->ip_splabel)->ispl_service_name;
+ 	}
+ #endif
+-	sagit_enqueue((uintptr_t)kmsg,(uintptr_t)port,(unsigned)task_pid(current_task()),peer,name);
++	sagit_enqueue((uintptr_t)kmsg,(uintptr_t)port,from,peer,name);
+ }
+ #endif
+ 
+-- 
+2.53.0
+
