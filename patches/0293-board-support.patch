@@ -1,0 +1,309 @@
+From 3bceb6d700985e838a35a6b0d0bea2124ed537b9 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 08:28:38 +0100
+Subject: [PATCH] Correlate reply senders, user lock owners and delayed service
+ pickup
+
+---
+ bsd/dev/sagit_events.h  | 33 +++++++++++++++++++++++++++++++++
+ bsd/dev/sagit_watch.h   | 28 ++++++++++++++++++++++------
+ bsd/dev/sweet_perf.c    |  2 +-
+ bsd/kern/sys_ulock.c    |  7 +++++++
+ osfmk/ipc/ipc_kmsg.c    |  5 +++++
+ osfmk/ipc/mach_msg.c    | 15 +++++++++++++--
+ osfmk/kern/sagit_wait.h | 39 +++++++++++++++++++++++++++++++++++----
+ 7 files changed, 116 insertions(+), 13 deletions(-)
+
+diff --git a/bsd/dev/sagit_events.h b/bsd/dev/sagit_events.h
+index 43705a3..111b0f9 100644
+--- a/bsd/dev/sagit_events.h
++++ b/bsd/dev/sagit_events.h
+@@ -90,6 +90,39 @@ watch_short(char *name)
+ {
+ 	return !strncmp(name,"com.apple.",10)?name+10:name;
+ }
++/* A send-once right can die before a receive. Invalidate the token
++ * before allocator reuse, without waiting behind a monitor sample. */
++void sagit_drop(uintptr_t);
++void
++sagit_drop(uintptr_t token)
++{
++	struct watch_msg *m=&watch_queue[((token>>6)^(token>>15))&511];
++	if (__atomic_load_n(&m->token,__ATOMIC_RELAXED)==token) {
++		(void)__atomic_compare_exchange_n(&m->token,&token,0,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
++	}
++}
++static void
++watch_pending(uint64_t now)
++{
++	unsigned peak=0;
++	char *row=watch_rows[15];
++	*row=0;
++	for (unsigned j=0;j<512;j++) {
++		struct watch_msg *m=&watch_queue[j];
++		if (!__atomic_load_n(&m->token,__ATOMIC_RELAXED) || !watch_enter(m)) { continue; }
++		uint64_t ms=now>m->stamp ? perf_ns(now-m->stamp)/1000000 : 0;
++		if (ms>=500 && ms<120000 && ms>peak && __atomic_load_n(&m->token,__ATOMIC_RELAXED)) {
++			char label[40];
++			strlcpy(label,m->name,sizeof(label));
++			unsigned pid=m->peer,who=m->who;
++			watch_leave(m);
++			peak=(unsigned)ms;
++			watch_peer(pid,label);
++			snprintf(row,68,"PENDING %s %.30s[%u] %ums",who==1?"SB":"BB",watch_short(label),pid,peak);
++		} else { watch_leave(m); }
++	}
++	if (*row) { printf("SAGIT %s\n",row); }
++}
+ static void
+ watch_messages(void)
+ {
+diff --git a/bsd/dev/sagit_watch.h b/bsd/dev/sagit_watch.h
+index c5fe055..0062ade 100644
+--- a/bsd/dev/sagit_watch.h
++++ b/bsd/dev/sagit_watch.h
+@@ -6,7 +6,7 @@ extern uint64_t sagit_watch_touch(void);
+ extern void sagit_disk_line(char *,uint64_t);
+ extern unsigned sagit_wait_snapshot(task_t,uint64_t (*)[11],unsigned);
+ uint32_t sagit_new_fps;
+-static char watch_rows[15][68];
++static char watch_rows[16][68];
+ static bool watch_show;
+ static unsigned watch_sb,watch_bb;
+ static uint64_t watch_threads[2][96][11];
+@@ -16,7 +16,8 @@ static LCK_MTX_DECLARE(job_lock,&job_group);
+ struct watch_job {
+ 	char name[32];
+ 	int pid, status;
+-	unsigned starts, exits;
++	unsigned starts, exits, restart_ms;
++	uint64_t exited;
+ };
+ static struct watch_job jobs[768];
+ static unsigned jobs_used;
+@@ -49,8 +50,14 @@ sagit_job_event(const char *name,int pid,int parent,int status)
+ 	if (j==jobs_used) { strlcpy(job->name,name,sizeof(job->name)); jobs_used++; }
+ 	unsigned up=job->starts, down=job->exits;
+ 	if (status==-1) {
+-		if (job->pid!=pid) { up=++job->starts; }
+-	} else { down=++job->exits; }
++		if (job->pid!=pid) {
++			up=++job->starts;
++			if (job->exited) {
++				job->restart_ms=(unsigned)(perf_ns(mach_absolute_time()-job->exited)/1000000);
++				job->exited=0;
++			}
++		}
++	} else { down=++job->exits; job->exited=mach_absolute_time(); }
+ 	job->pid=pid; job->status=status;
+ 	const char *what=status==-1 ? (up>1?"restart":"exec") : (status&127) ? "signal":"exit";
+ 	int code=status==-1 ? 0 : (status&127) ? (status&127) : ((status>>8)&255);
+@@ -106,9 +113,12 @@ watch_describe(unsigned which,uint64_t now,bool logall,unsigned age)
+ 	for (unsigned j=0;j<watch_count[which];j++) {
+ 		uint64_t *v=watch_threads[which][j];
+ 		unsigned ms=v[2] && now>v[2] ? (unsigned)(perf_ns(now-v[2])/1000000) : 0;
+-		unsigned rank=(v[5]?100:v[3]?90:v[1]==6?40:v[1]==1||v[1]==10?35:0)+(j==0?25:0)+MIN(ms/500,15u);
++		unsigned rank=(v[5]?100:(v[3]||v[6])?90:v[1]==6?40:v[1]==1||v[1]==10?35:0)+(j==0?25:0)+MIN(ms/500,15u);
+ 		if (ms>age+500) { rank=0; }
+ 		if (j==0 || rank>score) { best=j;score=rank; }
++		if (logall && v[1]==10) {
++			printf("SAGIT LOCK %s t%llu op%u owner t%llu timeout %llums\n",who,v[0],(unsigned)v[8],v[7],v[4]);
++		}
+ 		if (logall && v[1]!=15) {
+ 			printf("SAGIT WAIT %s t%llu %s hint%u %ums peer%u deadline%u %.39s\n",
+ 			    who,v[0],watch_kind(v),(unsigned)v[1],ms,(unsigned)v[3],(unsigned)v[4],(char *)&v[6]);
+@@ -123,6 +133,11 @@ watch_describe(unsigned which,uint64_t now,bool logall,unsigned age)
+ 			watch_peer((unsigned)v[3],name);
+ 		}
+ 		unsigned ms=v[2] && now>v[2] ? (unsigned)(perf_ns(now-v[2])/1000000) : 0;
++		if (v[1]==10) {
++			snprintf(j?text:watch_rows[13+which],68,"%s%s t%llu ulock%u %ums%s owner%llu to%llu",who,j?"":" first",v[0],
++			    (unsigned)v[8],ms,ms>age+500?" old":"",v[7],v[4]);
++			continue;
++		}
+ 		snprintf(j?text:watch_rows[13+which],68,"%s%s t%llu %s %ums%s %.25s[%u]",who,j?"":" first",v[0],
+ 		    v[6]?"reply":watch_kind(v),ms,ms>age+500?" old":"",watch_short(name),(unsigned)v[3]);
+ 	}
+@@ -149,6 +164,7 @@ watch_update(void)
+ 	stamp=now;fresh=n;repeat=r;
+ 	sagit_disk_line(watch_rows[1],ms);
+ 	watch_messages();
++	watch_pending(now);
+ 	lck_mtx_lock(&job_lock);
+ 	static unsigned rotate;
+ 	unsigned count=0;
+@@ -157,7 +173,7 @@ watch_update(void)
+ 	for (unsigned j=0,seen=0;j<jobs_used;j++) {
+ 		struct watch_job *job=&jobs[j];
+ 		if (job->exits<2 || seen++!=target) { continue; }
+-		snprintf(watch_rows[9],68,"JOBS %u/%u %.24s up%u down%u raw%d",target+1,count,job->name,job->starts,job->exits,job->status);
++		snprintf(watch_rows[9],68,"JOBS %u/%u %.18s up%u down%u raw%d gap%ums",target+1,count,job->name,job->starts,job->exits,job->status,job->restart_ms);
+ 		break;
+ 	}
+ 	strlcpy(watch_rows[6],watch_event,68);
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index dee8516..b9f7e01 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -908,7 +908,7 @@ sagit_input_overlay_full(void)
+ 	uint32_t offset = 1;
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
+ 	if (sagit_watch) {
+-		for (unsigned i=0;i<15;i++) {
++		for (unsigned i=0;i<16;i++) {
+ 			if (watch_rows[i][0]) { rows[offset++]=watch_rows[i]; }
+ 		}
+ 	}
+diff --git a/bsd/kern/sys_ulock.c b/bsd/kern/sys_ulock.c
+index ee848d5..2db6b0e 100644
+--- a/bsd/kern/sys_ulock.c
++++ b/bsd/kern/sys_ulock.c
+@@ -699,6 +699,13 @@ sys_ulock_wait2(struct proc *p, struct ulock_wait2_args *args, int32_t *retval)
+ 	ts = turnstile_prepare((uintptr_t)ull, &ull->ull_turnstile,
+ 	    TURNSTILE_NULL, TURNSTILE_ULOCK);
+ 	thread_set_pending_block_hint(self, kThreadWaitUserLock);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern unsigned sagit_watch;
++	extern void sagit_lock_begin(unsigned,uint64_t,uint64_t);
++	if (sagit_watch) {
++		sagit_lock_begin(opcode,owner_thread ? thread_tid(owner_thread) : 0,timeout);
++	}
++#endif
+ 
+ 	if (flags & ULF_WAIT_WORKQ_DATA_CONTENTION) {
+ 		interruptible |= THREAD_WAIT_NOREPORT;
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 758d0b9..bbbad64 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -1884,6 +1884,11 @@ void
+ ipc_kmsg_free(
+ 	ipc_kmsg_t      kmsg)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern unsigned sagit_watch;
++	extern void sagit_drop(uintptr_t);
++	if (sagit_watch) { sagit_drop((uintptr_t)kmsg); }
++#endif
+ 	mach_msg_size_t msg_buf_size = 0, udata_buf_size = 0, dsc_count = 0;
+ 	void *msg_buf = NULL, *udata_buf = NULL;
+ 	ipc_kmsg_vector_t *vec = NULL;
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index 56c7ce7..2cfc9a0 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -193,6 +193,16 @@ static const vm_size_t ipc_kmsg_max_aux_data_space = 1024;
+  *      MACH_RCV_INVALID_NOTIFY Bad notify port.
+  *      MACH_RCV_HEADER_ERROR
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* Same metadata as ipc_importance. Only during successful receive,
++ * before copyout and only on a slow reply. Never retain the message. */
++unsigned sagit_reply_sender(void *);
++unsigned
++sagit_reply_sender(void *message)
++{
++	return ipc_kmsg_get_trailer((ipc_kmsg_t)message,false)->msgh_audit.val[5];
++}
++#endif
+ mach_msg_return_t
+ mach_msg_receive_results_kevent(
+ 	mach_msg_size_t   *sizep,     /* copied out msg size */
+@@ -216,8 +226,9 @@ mach_msg_receive_results_kevent(
+ 	mach_msg_return_t mr = self->ith_state;
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	extern unsigned sagit_watch;
+-	extern void sagit_received(uintptr_t,bool);
+-	if (sagit_watch) { sagit_received((uintptr_t)object,mr==MACH_RCV_TIMED_OUT); }
++	extern void sagit_received(uintptr_t,bool,void *);
++	if (sagit_watch) { sagit_received((uintptr_t)object,mr==MACH_RCV_TIMED_OUT,
++		    mr==MACH_MSG_SUCCESS ? (void *)self->ith_kmsg : NULL); }
+ #endif
+ 	mach_vm_address_t msg_rcv_addr = self->ith_msg_addr;
+ 	mach_msg_size_t   msg_rcv_size = self->ith_max_msize;
+diff --git a/osfmk/kern/sagit_wait.h b/osfmk/kern/sagit_wait.h
+index 6171772..daf6d32 100644
+--- a/osfmk/kern/sagit_wait.h
++++ b/osfmk/kern/sagit_wait.h
+@@ -8,6 +8,24 @@ struct sw_note {
+ 	unsigned pid, timeout, io;
+ };
+ static struct sw_note sw_notes[1024];
++struct sw_ulock {
++	uint64_t tid, stamp, owner, timeout;
++	unsigned opcode;
++};
++static struct sw_ulock sw_locks[1024];
++void sagit_lock_begin(unsigned,uint64_t,uint64_t);
++void
++sagit_lock_begin(unsigned opcode,uint64_t owner,uint64_t timeout)
++{
++	uint64_t id=thread_tid(current_thread());
++	struct sw_ulock *l=&sw_locks[id%1024];
++	__atomic_store_n(&l->tid,0ull,__ATOMIC_RELEASE);
++	l->stamp=mach_absolute_time();
++	l->owner=owner;
++	l->timeout=timeout/1000000;
++	l->opcode=opcode;
++	__atomic_store_n(&l->tid,id,__ATOMIC_RELEASE);
++}
+ static struct sw_note *
+ sw_slot(uint64_t tid)
+ {
+@@ -16,7 +34,7 @@ sw_slot(uint64_t tid)
+ void sagit_wait_mark(unsigned);
+ void sagit_sent(uintptr_t, unsigned,const char *);
+ void sagit_receiving(uintptr_t, unsigned);
+-void sagit_received(uintptr_t, bool);
++void sagit_received(uintptr_t, bool,void *);
+ unsigned sagit_wait_snapshot(task_t, uint64_t (*)[11], unsigned);
+ void
+ sagit_wait_mark(unsigned kind)
+@@ -55,7 +73,7 @@ sagit_receiving(uintptr_t port, unsigned timeout)
+ }
+ extern void sagit_slow_reply(unsigned,unsigned,unsigned,unsigned,bool,const char *);
+ void
+-sagit_received(uintptr_t port, bool expired)
++sagit_received(uintptr_t port, bool expired,void *message)
+ {
+ 	uint64_t id=thread_tid(current_thread());
+ 	struct sw_note *n=sw_slot(id);
+@@ -64,7 +82,9 @@ sagit_received(uintptr_t port, bool expired)
+ 	uint64_t elapsed;
+ 	absolutetime_to_nanoseconds(mach_absolute_time()-n->stamp,&elapsed);
+ 	if (elapsed>=500000000ull) {
+-		sagit_slow_reply((unsigned)task_pid(current_task()),n->pid,(unsigned)(elapsed/1000000),n->timeout,expired,n->service);
++		extern unsigned sagit_reply_sender(void *);
++		unsigned sender=message?sagit_reply_sender(message):0;
++		sagit_slow_reply((unsigned)task_pid(current_task()),sender?sender:n->pid,(unsigned)(elapsed/1000000),n->timeout,expired,n->service);
+ 	}
+ }
+ /* Snapshot scalars under scheduler lock. Resolve names in BSD afterwards. */
+@@ -90,12 +110,23 @@ sagit_wait_snapshot(task_t task, uint64_t (*out)[11], unsigned limit)
+ 		out[i][2]=asleep ? th->last_run_time : 0;
+ 		out[i][3]=reply ? n->pid : 0;
+ 		out[i][6]=0;
++		out[i][4]=port && !n->io ? n->timeout : 0;
++		if (hint==kThreadWaitUserLock) {
++			struct sw_ulock *l=&sw_locks[id%1024];
++			if (__atomic_load_n(&l->tid,__ATOMIC_ACQUIRE)==id) {
++				out[i][2]=l->stamp;
++				out[i][4]=l->timeout;
++				out[i][7]=l->owner;
++				out[i][8]=l->opcode;
++			} else {
++				out[i][7]=out[i][8]=0;
++			}
++		}
+ 		if (reply) {
+ 			memcpy(&out[i][6],n->service,40);
+ 			((char *)&out[i][6])[39]=0;
+ 			if (n->stamp) { out[i][2]=n->stamp; }
+ 		}
+-		out[i][4]=port && !n->io ? n->timeout : 0;
+ 		out[i][5]=hit ? n->io : 0;
+ 		thread_unlock(th);
+ 		splx(s);
+-- 
+2.53.0
+
