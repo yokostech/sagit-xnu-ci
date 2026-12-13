@@ -1,0 +1,349 @@
+From bab51cbe115b697db47bfda9549da9e6a7c0d08b Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 15:20:54 +0100
+Subject: [PATCH] Track actual data interface and endpoint state for wired iOS
+ Ethernet
+
+---
+ bsd/dev/sweet_usb.c | 153 ++++++++++++++++++++++++++++++--------------
+ 1 file changed, 106 insertions(+), 47 deletions(-)
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 4fcad2c..b3a252b 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -15,8 +15,8 @@
+  * Same controller type at 0x0a800000 (msm8998.dtsi), clock registers from gcc-msm8998.c. No regulator, clock,
+  * reset or PHY register is written: if the bootloader did not leave USB running, the driver stops.
+  * The device is CDC-NCM, which Windows 11, macOS and Linux know. The phone is 169.254.7.2/16, so a PC that
+- * gets no address by itself (link-local) reaches it without any setup. The kernel log is sent to whoever
+- * sends a datagram to UDP port 5140.
++ * gets no address by itself (link-local) reaches it without any setup in mode 2.
++ * Mode 3 leaves addressing to iOS and disables the live log by default.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -271,6 +271,7 @@ static struct {
+ 	bool        data_in;        /* data stage direction */
+ 	uint32_t    events;
+ 	bool        configured;
++	bool        halted;         /* failed endpoint stop, wait for a bus reset */
+ 	uint8_t     data_alt;       /* data interface alternate setting */
+ 	uint8_t     notify;         /* 1: speed notification running, 2: connection notification running */
+ 	uint16_t    tx_seq;
+@@ -313,6 +314,12 @@ ud_sleep_ms(unsigned ms)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++static bool
++ud_halted(void)
++{
++	return __atomic_load_n(&ud.halted, __ATOMIC_ACQUIRE);
++}
++
+ static int
+ ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
+ {
+@@ -332,12 +339,15 @@ ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
+ 		}
+ 		delay(1);
+ 	}
++	/* The resource may still be owned by DWC3. Do not retry its
++	 * DMA descriptor until USB reset, even after SET_INTERFACE. */
++	if (sagit_usb == 3 && ep > 1) { __atomic_store_n(&ud.halted, true, __ATOMIC_RELEASE); }
+ 	printf("SWEET USB: ep%u cmd 0x%x timeout\n", ep, cmd & 0xf);
+ 	return -1;
+ }
+ 
+ /* One TRB (at DMA offset trb) on physical endpoint ep. */
+-static void
++static bool
+ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl)
+ {
+ 	volatile uint32_t *t = (volatile uint32_t *)(ud.dma + trb);
+@@ -357,7 +367,10 @@ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
+ 	}
+ 	if (ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0) == 0 && ep < 8) {
+ 		ud.resource[ep] = (dwc_rd(DEPCMD(ep)) >> 16) & 0x7f;
++		return true;
+ 	}
++	if (ep < 8) { ud.active[ep] = false; }
++	return false;
+ }
+ 
+ static void
+@@ -511,11 +524,11 @@ extern void sagit_usbnet_input(mbuf_t m);
+ extern void sagit_usbnet_link(bool up);
+ void sagit_usb_output(mbuf_t m);
+ 
+-static void ud_rx_arm(void);
++static bool ud_rx_arm(void);
+ static void ud_tx_kick_locked(void);
+ 
+ /* NETWORK_CONNECTION notification: the host brings its link up on it. */
+-static void
++static bool
+ ud_notify_connected(void)
+ {
+ 	uint8_t *n = (uint8_t *)(ud.dma + UD_NOTIFY);
+@@ -524,49 +537,82 @@ ud_notify_connected(void)
+ 			0xa1, 0x2a, 0, 0, 0, 0, 8, 0, 0x00, 0x38, 0x9c, 0x1c, 0x00, 0x38, 0x9c, 0x1c,
+ 		};
+ 		memcpy(n, speed, 16);
+-		ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 16, TRBCTL_NORMAL);
+-		return;
++		return ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 16, TRBCTL_NORMAL);
+ 	}
+ 	n[0] = 0xa1; n[1] = 0x00;       /* NETWORK_CONNECTION */
+ 	n[2] = 1; n[3] = 0;             /* connected */
+ 	n[4] = 0; n[5] = 0;             /* interface 0 */
+ 	n[6] = 0; n[7] = 0;
+-	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 8, TRBCTL_NORMAL);
++	return ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 8, TRBCTL_NORMAL);
+ }
+ 
+-/*
+- * Bus reset (or cable pulled) while the data endpoints were in use: end their transfers and forget the
+- * configuration, the host sets it again (Linux dwc3_gadget_reset_interrupt, dwc3_stop_active_transfer).
+- */
++/* Stop data before returning alternate 0 to the host. A queued
++ * packet belongs to this link only. Never recycle a live descriptor
++ * after a failed stop. The control endpoints are independent. */
+ static void
+-ud_unconfigure(void)
++ud_stop_data_locked(void)
+ {
+ 	static const uint8_t eps[3] = { EP_RX, EP_TX, EP_INT };
+-	if (!ud.configured) {
+-		return;
+-	}
+-	lck_mtx_lock(ud.lock);
+-	ud.configured = false;
+-	for (int i = 0; i < 3; i++) {
+-		if (ud.active[eps[i]]) {
+-			ud_epcmd(eps[i], DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | ((uint32_t)ud.resource[eps[i]] << 16), 0, 0, 0);
+-			delay(100);
+-			ud.active[eps[i]] = false;
+-		}
++	ud.data_alt = 0;
++	for (unsigned i = 0; i < 3; i++) {
++		unsigned ep = eps[i];
++		if (!ud.active[ep]) { continue; }
++		if (ud_epcmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM |
++		    ((uint32_t)ud.resource[ep] << 16), 0, 0, 0)) { __atomic_store_n(&ud.halted, true, __ATOMIC_RELEASE); }
++		delay(100);
++		ud.active[ep] = false;
+ 	}
+-	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
+ 	ud.tx_busy = false;
+ 	ud.notify = 0;
+-	ud.data_alt = 0;
+ 	while (ud.txq_count > 0) {
+ 		mbuf_freem(ud.txq[ud.txq_head]);
+ 		ud.txq_head = (ud.txq_head + 1) % UD_TXQ;
+ 		ud.txq_count--;
+ 	}
++}
++
++static void
++ud_unconfigure(void)
++{
++	if (!ud.configured) { return; }
++	lck_mtx_lock(ud.lock);
++	ud.configured = false;
++	ud_stop_data_locked();
++	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
+ 	lck_mtx_unlock(ud.lock);
+-	if (sagit_usb == 3) {
+-		sagit_usbnet_link(false);
++	if (sagit_usb == 3) { sagit_usbnet_link(false); }
++}
++
++/* iOS publishes the same interface throughout enumeration. Do not
++ * report carrier before the bulk OUT and notification TRBs are live.
++ * A duplicate SET_INTERFACE must not double-submit EP_INT. */
++static bool
++ud_ios_data(bool up)
++{
++	lck_mtx_lock(ud.lock);
++	if (!ud.configured || ud_halted()) {
++		lck_mtx_unlock(ud.lock);
++		return false;
++	}
++	if (ud.data_alt == (unsigned)up) {
++		lck_mtx_unlock(ud.lock);
++		return true;
++	}
++	if (up) {
++		ud.notify = 1;
++		if (ud_rx_arm() && ud_notify_connected()) {
++			ud.data_alt = 1;
++		} else {
++			ud_stop_data_locked();
++		}
++	} else {
++		ud_stop_data_locked();
+ 	}
++	bool live = ud.data_alt == 1;
++	bool ok = !ud_halted() && up == live;
++	lck_mtx_unlock(ud.lock);
++	sagit_usbnet_link(live);
++	return ok;
+ }
+ 
+ /* SET_CONFIGURATION(1): bulk IN/OUT and the interrupt endpoint. */
+@@ -588,8 +634,10 @@ ud_configure(void)
+ 		return;
+ 	}
+ 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
++	lck_mtx_lock(ud.lock);
+ 	ud.configured = true;
+-	ud_rx_arm();
++	if (sagit_usb != 3) { (void)ud_rx_arm(); }
++	lck_mtx_unlock(ud.lock);
+ 	printf("SWEET USB: NCM endpoints configured\n");
+ }
+ 
+@@ -631,8 +679,14 @@ ud_setup(void)
+ 		dwc_wr(DCFG, dcfg | ((uint32_t)(value & 0x7f) << 3));
+ 		printf("SWEET USB: address %u\n", value & 0x7f);
+ 	} else if (req == 9) {          /* SET_CONFIGURATION */
+-		if (value == 1) {
+-			ud_configure();
++		if (type || length || index || value > 1 || ud_halted()) {
++			ok = false;
++		} else if (!value) {
++			ud_unconfigure();
++		} else {
++			if (ud.configured && sagit_usb == 3) { ud_unconfigure(); }
++			if (!ud_halted()) { ud_configure(); }
++			ok = ud.configured;
+ 		}
+ 		printf("SWEET USB: configured (%u)\n", value);
+ 	} else if (req == 8) {          /* GET_CONFIGURATION */
+@@ -640,11 +694,12 @@ ud_setup(void)
+ 	} else if (req == 0) {          /* GET_STATUS */
+ 		data[0] = 0; data[1] = 0; n = 2;
+ 	} else if (req == 11) {         /* SET_INTERFACE */
+-		if (index == 1) {
++		if (type != 1 || length || index > 1 || value > index || !ud.configured) {
++			ok = false;
++		} else if (index == 1 && sagit_usb == 3) {
++			ok = ud_ios_data(value != 0);
++		} else if (index == 1) {
+ 			ud.data_alt = (uint8_t)value;
+-			if (value == 1 && ud.configured && sagit_usb == 3) {
+-				sagit_usbnet_link(true);
+-			}
+ 			if (value == 1 && ud.configured && ud.notify != 1) {
+ 				ud.notify = 1;
+ 				ud_notify_connected();
+@@ -677,10 +732,10 @@ ud_setup(void)
+ 
+ /* ---- network interface (ue0) ---- */
+ 
+-static void
++static bool
+ ud_rx_arm(void)
+ {
+-	ud_start_trb(EP_RX, UD_TRB_RX, UD_RX, UD_RX_MAX, TRBCTL_NORMAL);
++	return ud_start_trb(EP_RX, UD_TRB_RX, UD_RX, UD_RX_MAX, TRBCTL_NORMAL);
+ }
+ 
+ static void
+@@ -730,14 +785,14 @@ ud_rx_done(void)
+ 	uint32_t size = left <= UD_RX_MAX ? UD_RX_MAX - left : 0;
+ 	ud_sync(UD_RX, UD_RX_MAX);
+ 	ncm_unwrap((const uint8_t *)(ud.dma + UD_RX), size, ud_rx_frame);
+-	ud_rx_arm();
++	if (!ud_rx_arm() && sagit_usb == 3) { (void)ud_ios_data(false); }
+ }
+ 
+ /* Start the next queued frame if the IN endpoint is idle. ud.lock held. */
+ static void
+ ud_tx_kick_locked(void)
+ {
+-	while (!ud.tx_busy && ud.txq_count > 0 && ud.configured) {
++	while (!ud.tx_busy && ud.txq_count > 0 && ud.configured && !ud_halted()) {
+ 		mbuf_t m = ud.txq[ud.txq_head];
+ 		ud.txq_head = (ud.txq_head + 1) % UD_TXQ;
+ 		ud.txq_count--;
+@@ -749,9 +804,8 @@ ud_tx_kick_locked(void)
+ 		mbuf_copydata(m, 0, len, (void *)(ud.dma + UD_TX + NCM_TX_HEAD));
+ 		mbuf_freem(m);
+ 		len = ncm_wrap((uint8_t *)(ud.dma + UD_TX), (uint32_t)len, ud.tx_seq++);
+-		ud.tx_busy = true;
+-		ud.tx_frames++;
+-		ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, (uint32_t)len, TRBCTL_NORMAL);
++		ud.tx_busy = ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, (uint32_t)len, TRBCTL_NORMAL);
++		if (ud.tx_busy) { ud.tx_frames++; }
+ 	}
+ }
+ 
+@@ -782,7 +836,7 @@ sagit_usb_output(mbuf_t m)
+ 		return;
+ 	}
+ 	lck_mtx_lock(ud.lock);
+-	if (ud.txq_count == UD_TXQ || !ud.configured) {
++	if (ud.txq_count == UD_TXQ || !ud.configured || !ud.data_alt || ud_halted()) {
+ 		lck_mtx_unlock(ud.lock);
+ 		mbuf_freem(m);
+ 		return;
+@@ -900,6 +954,7 @@ ud_event(uint32_t ev)
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
+ 			ud_unconfigure();
++			__atomic_store_n(&ud.halted, false, __ATOMIC_RELEASE);
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
+ 			printf("SWEET USB: bus reset\n");
+ 		} else if (type == 2) { /* connect done */
+@@ -919,10 +974,10 @@ ud_event(uint32_t ev)
+ 	unsigned ep = (ev >> 1) & 0x1f;
+ 	unsigned type = (ev >> 6) & 0xf;
+ 	unsigned status = (ev >> 12) & 0xf;
+-	if (type == 1 && ep < 8) {
++	if (type == 1 && ep < 8 && ep != EP_TX) {
+ 		ud.active[ep] = false;
+ 	}
+-	if (ep > 1 && !ud.configured) {
++	if (ep > 1 && (!ud.configured || ud_halted() || (sagit_usb == 3 && !ud.data_alt))) {
+ 		return;                         /* an event from before the reset */
+ 	}
+ 
+@@ -933,12 +988,15 @@ ud_event(uint32_t ev)
+ 	if (ep == EP_INT && type == 1) {
+ 		if (ud.notify == 1) {
+ 			ud.notify = 2;
+-			ud_notify_connected();
++			if (!ud_notify_connected() && sagit_usb == 3) { (void)ud_ios_data(false); }
++		} else {
++			ud.notify = 0;
+ 		}
+ 		return;
+ 	}
+ 	if (ep == EP_TX && type == 1) {
+ 		lck_mtx_lock(ud.lock);
++		ud.active[EP_TX] = false;
+ 		ud.tx_busy = false;
+ 		ud_tx_kick_locked();
+ 		lck_mtx_unlock(ud.lock);
+@@ -997,6 +1055,7 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 			}
+ 			dwc_wr(GEVNTCOUNT, count);
+ 		}
++		if (ud_halted() && ud.configured) { ud_unconfigure(); }
+ 		if ((++ticks % 30000) == 0) {
+ 			printf("SWEET USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
+ 		}
+@@ -1155,7 +1214,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+-	int livelog = 1;
++	int livelog = sagit_usb != 3;
+ 	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
+ 	if (livelog && (ud.ifp != NULL || sagit_usb == 3) && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+-- 
+2.53.0
+
