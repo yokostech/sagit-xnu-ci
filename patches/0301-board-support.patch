@@ -1,0 +1,277 @@
+From dd0e214eca2a22290642c0868ecff961842ec7cd Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:29:19 +0100
+Subject: [PATCH] Route compact strip Home taps to the existing HID key path
+
+---
+ bsd/dev/sagit_strip_key.h             | 16 +++++
+ bsd/dev/sweet_touch.c                 | 97 ++++++++++++++++++++++++++-
+ iokit/Kernel/arm/SagitPanel.h         | 14 ++++
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 19 +++++-
+ 4 files changed, 144 insertions(+), 2 deletions(-)
+ create mode 100644 bsd/dev/sagit_strip_key.h
+
+diff --git a/bsd/dev/sagit_strip_key.h b/bsd/dev/sagit_strip_key.h
+new file mode 100644
+index 0000000..03c0d25
+--- /dev/null
++++ b/bsd/dev/sagit_strip_key.h
+@@ -0,0 +1,16 @@
++#ifndef SAGIT_STRIP_KEY_H
++#define SAGIT_STRIP_KEY_H
++
++/* Native panel pixels. Only the opaque compact strip can own input. */
++#define STRIP_KEY_X 408u
++#define STRIP_KEY_END 672u
++#define STRIP_KEY_Y 1872u
++#define STRIP_KEY_BOTTOM 1920u
++#ifdef __cplusplus
++extern "C" {
++#endif
++extern unsigned sagit_strip_visible;
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 7712e6f..6faa62c 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -389,9 +389,13 @@ extern void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
+ 
+ #include <kern/locks.h>
+ #include "sagit_home.h"
++#include "sagit_strip_key.h"
+ static LCK_GRP_DECLARE(home_group, "sagit home");
+ static LCK_MTX_DECLARE(home_lock, &home_group);
+ static struct sagit_home home;
++static bool strip_enabled, strip_pressed, side_pressed;
++static void strip_report(unsigned, const int *, const int *);
++static void strip_tick(bool);
+ bool sagit_home_center(void);
+ void sagit_home_event(bool center, bool down);
+ bool
+@@ -407,6 +411,10 @@ void
+ sagit_home_event(bool center, bool down)
+ {
+ 	lck_mtx_lock(&home_lock);
++	if (!center) {
++		side_pressed = down;
++		down = down || strip_pressed;
++	}
+ 	int edge = home_change(&home, center, down);
+ 	if (edge >= 0) {
+ 		sweet_hid_key(3, edge);
+@@ -752,10 +760,94 @@ touch_poll(void)
+ 			}
+ 		}
+ 	}
+-	touch_report(mask, x, y);
++	if (strip_enabled) { strip_report(mask, x, y); }
++	else { touch_report(mask, x, y); }
+ 	return 0;
+ }
+ 
++/* Tap on the painted HOME control. Only the touch worker edits this
++ * state. Never mark it as a fingerprint press or take away F1A Home. */
++static struct {
++	unsigned seen, bit, generation;
++	int x, y;
++	uint64_t limit, release;
++} strip_touch;
++
++static void
++strip_event(bool down)
++{
++	lck_mtx_lock(&home_lock);
++	strip_pressed = down;
++	int edge = home_change(&home, false, down || side_pressed);
++	if (edge >= 0) { sweet_hid_key(3, edge); }
++	lck_mtx_unlock(&home_lock);
++	if (edge == 1) { sagit_input_note("Screen Home"); }
++}
++
++static void
++strip_tick(bool cancel)
++{
++	unsigned gen = __atomic_load_n(&sagit_strip_visible, __ATOMIC_ACQUIRE);
++	if (cancel || !(gen & 1u) || __atomic_load_n(&sagit_touch_sleep, __ATOMIC_ACQUIRE)) {
++		strip_touch.generation = 0;
++	}
++	if (strip_touch.release && (!strip_touch.generation || gen != strip_touch.generation ||
++	    mach_absolute_time() >= strip_touch.release)) {
++		strip_touch.release = 0;
++		strip_event(false);
++	}
++}
++
++/* Delay only a solitary contact that begins inside the marked rectangle.
++ * An upward swipe or second finger replays the original point to iOS.
++ * After hiding the control, discard that contact until its actual lift. */
++static void
++strip_report(unsigned mask, const int *x, const int *y)
++{
++	strip_tick(false);
++	unsigned gen = __atomic_load_n(&sagit_strip_visible, __ATOMIC_ACQUIRE);
++	unsigned prior = strip_touch.seen;
++	strip_touch.seen = mask;
++	bool live = (gen & 1u) && !__atomic_load_n(&sagit_touch_sleep, __ATOMIC_ACQUIRE);
++	if (!strip_touch.bit && !prior && !st.active && live && mask && !(mask & (mask - 1))) {
++		unsigned i = (unsigned)__builtin_ctz(mask);
++		if (i < TOUCH_MAX && (unsigned)x[i] >= STRIP_KEY_X && (unsigned)x[i] < STRIP_KEY_END &&
++		    (unsigned)y[i] >= STRIP_KEY_Y && (unsigned)y[i] < STRIP_KEY_BOTTOM) {
++			strip_touch.bit = mask;
++			strip_touch.generation = gen;
++			strip_touch.x = x[i];
++			strip_touch.y = y[i];
++			clock_interval_to_deadline(420, NSEC_PER_MSEC, &strip_touch.limit);
++			return;
++		}
++	}
++	unsigned bit = strip_touch.bit;
++	if (bit) {
++		unsigned i = (unsigned)__builtin_ctz(bit);
++		if (!live || gen != strip_touch.generation) {
++			if (!(mask & bit)) { strip_touch.bit = 0; }
++			mask &= ~bit;
++		} else if (!(mask & bit)) {
++			strip_touch.bit = 0;
++			if (!mask && mach_absolute_time() <= strip_touch.limit) {
++				if (strip_touch.release) { strip_event(false); }
++				strip_event(true);
++				clock_interval_to_deadline(46, NSEC_PER_MSEC, &strip_touch.release);
++			}
++		} else if (mask != bit || x[i] < strip_touch.x - 36 || x[i] > strip_touch.x + 36 ||
++		    y[i] < strip_touch.y - 24) {
++			int ox[TOUCH_MAX] = {0}, oy[TOUCH_MAX] = {0};
++			ox[i] = strip_touch.x;
++			oy[i] = strip_touch.y;
++			strip_touch.bit = 0;
++			touch_report(bit, ox, oy);
++		} else {
++			return;
++		}
++	}
++	touch_report(mask, x, y);
++}
++
+ /*
+  * The center pad under the glass (owner, 2026-12-09 evening: power and configure the fingerprint
+  * module the way stock does; never read fingerprints, never touch the secure world).
+@@ -1063,6 +1155,7 @@ found:
+ 	    pace <= 7 && (pace & 2);
+ 	uint32_t flow = 0;
+ 	touch_flow = touch_paced && PE_parse_boot_argn("sagit_flow", &flow, sizeof(flow)) && (flow & 8u);
++	strip_enabled = touch_flow && (flow & 64u);
+ 	uint32_t hz = 60;
+ 	(void)PE_parse_boot_argn("sweettouchhz", &hz, sizeof(hz));
+ 	if (hz) {
+@@ -1078,6 +1171,7 @@ found:
+ 	printf("SWEET TOUCH: running, %s on attention gpio%u\n", touch_irq_on ? "interrupt" : "poll 10 ms", TOUCH_ATTN);
+ 	unsigned errors = 0, ticks = 0;
+ 	for (;;) {
++		if (strip_enabled) { strip_tick(false); }
+ 		sagit_center_sample(center);
+ 		/*
+ 		 * Attention is low while a report is pending. Polling: look every
+@@ -1091,6 +1185,7 @@ found:
+ 					printf("SWEET TOUCH: read err=%d status=%#x flags=%#x\n",
+ 					    err, st.last_status, st.last_err);
+ 				}
++				if (strip_enabled) { strip_tick(true); }
+ 				if (errors == 10) {
+ 					sagit_input_note("QUP recovery err %d: releasing stale touches", err);
+ 					touch_pending = 0;
+diff --git a/iokit/Kernel/arm/SagitPanel.h b/iokit/Kernel/arm/SagitPanel.h
+index 6601f40..facc7b1 100644
+--- a/iokit/Kernel/arm/SagitPanel.h
++++ b/iokit/Kernel/arm/SagitPanel.h
+@@ -285,6 +285,20 @@ scan_strip(uintptr_t target, bool wide)
+ 			uint32_t *dst = (uint32_t *)(target + (r * ch + y) * stride);
+ 			for (unsigned x = 0; x < width; x++) {
+ 				uint32_t i = x / cw;
++				if (wide && strip_key && strip_n == 2) {
++					if (x >= STRIP_KEY_X && x < STRIP_KEY_END) {
++						unsigned row = r * ch + y;
++						bool edge = row < 2 || row >= 46 || x < STRIP_KEY_X + 2 || x >= STRIP_KEY_END - 2;
++						bool ink = false;
++						if (x >= 492 && x < 588) {
++							uint8_t glyph = (uint8_t)"HOME"[(x - 492) / 24];
++							ink = (iso_font[glyph * 16 + row / 3] >> (((x - 492) % 24) / 3)) & 1;
++						}
++						dst[x] = ink ? 0xffffffffu : edge ? 0xff81e6e9u : 0xff075b68u;
++						continue;
++					}
++					if (x >= STRIP_KEY_END) { i -= (STRIP_KEY_END - STRIP_KEY_X) / cw; }
++				}
+ 				uint8_t c = i && i - 1 < len ? (uint8_t)s[i - 1] : 0;
+ 				bool on = c && ((iso_font[c * 16 + y * 16 / ch] >> (x % cw * 8 / cw)) & 1);
+ 				dst[x] = on ? 0xffffffffu : 0xff081220u;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 909f9d6..9026108 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -405,6 +405,19 @@ sagitIsIPhone8(IOService *disp)
+ }
+ 
+ static AppleCLCD *sagit_fb;
++#include "../../../bsd/dev/sagit_strip_key.h"
++unsigned sagit_strip_visible;
++static bool strip_key;
++/* Odd generations mean the complete control is visible. A finger held
++ * across an overlay change or lock cannot invoke it on the next screen. */
++static void
++strip_visibility(bool visible)
++{
++	unsigned v = __atomic_load_n(&sagit_strip_visible, __ATOMIC_RELAXED);
++	if ((v & 1u) != (unsigned)visible) {
++		__atomic_store_n(&sagit_strip_visible, v + 1u, __ATOMIC_RELEASE);
++	}
++}
+ static uint32_t sagit_overlay_rows;     /* panel rows at the top that belong to sagit_overlay(), 0 without boot-arg sagit_overlay */
+ extern "C" unsigned char iso_font[256 * 16];    /* osfmk/console, bit 0 is the left pixel */
+ extern "C" void sagit_overlay(const char *const *lines, uint32_t count);
+@@ -866,6 +879,7 @@ AppleCLCD::start(IOService *provider)
+ 				SagitPace::snapshot = (uint8_t *)IOMallocData(SagitPace::MirrorSize);
+ 			}
+ 		}
++		strip_key = fast_cpu && pacing == 3 && !sagit_renderer && !panel_target && (flow & 64u);
+ 		SagitPace::mode = pacing;
+ 	}
+ 	thread_t clockThread;
+@@ -1522,6 +1536,7 @@ AppleCLCD::overlay(const char *const *lines, uint32_t count)
+ 		scanRestore(0);
+ 		if (fast_strip_valid) { strip_full_next = true; restore = true; }
+ 		fast_strip_valid = false;
++		strip_visibility(false);
+ 		strip_n = 0;
+ 		stripRestore();                 /* the compact strip goes while the full overlay shows */
+ 		sagit_overlay_rows = height;
+@@ -1587,6 +1602,7 @@ AppleCLCD::stripCompose(void)
+ 		if (!fast_strip_valid) {
+ 			scan_strip(fPanel + (fPanelH - 48u) * fPanelStride, true);
+ 			fast_strip_valid = true;
++			strip_visibility(strip_key);
+ 		}
+ 		return;
+ 	}
+@@ -1629,6 +1645,7 @@ AppleCLCD::overlayCompact(const char *const *lines, uint32_t count)
+ 	}
+ 	stripRestore();
+ 	if (strip_n != count) { SagitPace::invalidate(); }
++	if (count != 2) { strip_visibility(false); }
+ 	if (fast_strip_valid && count < 2) { strip_full_next = true; }
+ 	fast_strip_valid = false;
+ 	strip_n = MIN(count, STRIP_ROWS);
+@@ -1698,7 +1715,7 @@ AppleCLCD::setPower(bool on)
+ 	IOLockUnlock(fLock);
+ 	SagitPace::invalidate();
+ 	fast_strip_valid = false;
+-	if (!on) { scanRestore(0); }
++	if (!on) { strip_visibility(false); scanRestore(0); }
+ 	strip_drawn = 0;
+ 	sweet_fbcon_blank(!on);
+ 	if (inherited && !on) {
+-- 
+2.53.0
+
