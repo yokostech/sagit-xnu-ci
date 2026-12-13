@@ -1,0 +1,136 @@
+From 194e95fc12c43fe79cbd9980f09621c643477c57 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:04:54 +0100
+Subject: [PATCH] Separate visible RGB changes from repeated framebuffer swaps
+
+---
+ iokit/Kernel/arm/SagitContent.h       | 41 +++++++++++++++++++++++++++
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 21 ++++++++++----
+ 2 files changed, 57 insertions(+), 5 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitContent.h
+
+diff --git a/iokit/Kernel/arm/SagitContent.h b/iokit/Kernel/arm/SagitContent.h
+new file mode 100644
+index 0000000..8f3e75b
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitContent.h
+@@ -0,0 +1,41 @@
++/* Only the final visible RGB matters. Ignore alpha, row padding, surface
++ * identity, and the diagnostic strip. Read the cached scaler scratch once.
++ * A 4x4 grid limits overhead, so sub-grid changes can be missed. */
++extern "C" unsigned sagit_watch;
++namespace SagitContent {
++static uint32_t pixels[334][188];
++static bool changed, sampled;
++static uint64_t fresh, repeats, last, swaps;
++static bool count;
++static void row(unsigned y,unsigned x,unsigned width,const uint8_t *src)
++{
++	if (!count || y>=1334 || (y&3) || x>=750 || width>750-x) { return; }
++	for (unsigned j=(x+3)&~3u;j<x+width;j+=4) {
++		uint32_t p;
++		memcpy(&p,src+(j-x)*4,4);
++		p &= 0xffffffu;
++		uint32_t &old=pixels[y/4][j/4];
++		if (old!=p) { changed=true; old=p; }
++	}
++	sampled=true;
++}
++static bool finish(uint64_t now)
++{
++	count=false;
++	__atomic_add_fetch(&swaps,1ull,__ATOMIC_RELAXED);
++	bool update=sampled && (changed || !last);
++	if (update) {
++		__atomic_store_n(&last,now,__ATOMIC_RELEASE);
++		__atomic_add_fetch(&fresh,1ull,__ATOMIC_RELAXED);
++	} else {
++		__atomic_add_fetch(&repeats,1ull,__ATOMIC_RELAXED);
++	}
++	return update;
++}
++}
++extern "C" uint64_t
++sagit_content(unsigned key)
++{
++	using namespace SagitContent;
++	return __atomic_load_n(key==0?&fresh:key==1?&repeats:key==2?&last:&swaps,__ATOMIC_ACQUIRE);
++}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f35711e..daa0f62 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -443,12 +443,14 @@ static struct {
+  */
+ static uint64_t renderer_frames, renderer_last, renderer_win_start, renderer_win_frames, renderer_win_ns;
+ static uint32_t renderer_fps10, renderer_draw_us;
++#include "SagitContent.h"
++extern "C" uint32_t sagit_new_fps;
+ 
+ /* The presenter's rate over its last window, for the R ladder row (sagit_crash.c). */
+ extern "C" uint32_t
+ sagit_present_fps10(void)
+ {
+-	return __atomic_load_n(&renderer_fps10, __ATOMIC_RELAXED);
++	return sagit_watch ? __atomic_load_n(&sagit_new_fps,__ATOMIC_RELAXED) : __atomic_load_n(&renderer_fps10, __ATOMIC_RELAXED);
+ }
+ static bool last_frame_gpu;
+ /* FRAME rows (owner, 2026-12-09 night): GPU/CPU frames and swap gaps of the last window. */
+@@ -596,7 +598,7 @@ sagit_frame_lines(char *a, char *b, size_t size)
+ 		snprintf(a, size, "FRAME%s ms/s out%u fls%u drw%u up%u cmp%u imp%u wb%u fl%u fb%u", ns > 3 * NSEC_PER_SEC ? "*" : "", ca, ms[0], ms[3], ms[2],
+ 		    ms[1], ms[4], ms[5], (uint32_t)((uint64_t)v[1] * 1000000 / span), v[14]);
+ 	}
+-	uint32_t fps10 = __atomic_load_n(&renderer_fps10, __ATOMIC_RELAXED), us = __atomic_load_n(&renderer_draw_us, __ATOMIC_RELAXED);
++	uint32_t fps10 = sagit_present_fps10(), us = __atomic_load_n(&renderer_draw_us, __ATOMIC_RELAXED);
+ 	snprintf(b, size, "PRESENT %u.%u fps gpu %u cpu %u | scale %u.%u ms | gaps %u/%u/%u/%u", fps10 / 10, fps10 % 10,
+ 	    __atomic_load_n(&renderer_last_gpu, __ATOMIC_RELAXED), __atomic_load_n(&renderer_last_cpu, __ATOMIC_RELAXED),
+ 	    us / 1000, us % 1000 / 100, renderer_last_gaps[0], renderer_last_gaps[1], renderer_last_gaps[2], renderer_last_gaps[3]);
+@@ -610,7 +612,7 @@ renderer_rate(char *out, size_t size)
+ 	if (last) {
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - last, &ns);
+ 	}
+-	uint32_t fps10 = __atomic_load_n(&renderer_fps10, __ATOMIC_RELAXED);
++	uint32_t fps10 = sagit_present_fps10();
+ 	if (ns > 2 * NSEC_PER_SEC || fps10 == 0) {
+ 		strlcpy(out, "idle", size);
+ 	} else {
+@@ -1008,6 +1010,7 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 		if (ly != last) {
+ 			uint64_t loadAt = (tl_on || SagitPace::mode) ? mach_absolute_time() : 0;
+ 			memcpy(fRow, (const void *)(src + (uint64_t)(sy + ly) * bpr + (uint64_t)sx * 4), (size_t)w * 4);
++			if (SagitContent::count) { SagitContent::row((unsigned)(ly+dy),(unsigned)dx,(unsigned)w,fRow); }
+ 			same = compare && SagitPace::unchanged((unsigned)(ly+dy),(unsigned)dx,(unsigned)w,fRow);
+ 			if (loadAt) {
+ 				uint64_t cost = mach_absolute_time() - loadAt;
+@@ -1386,10 +1389,16 @@ AppleCLCD::presentPending(void)
+ 	fDirty = false;
+ 	IOLockUnlock(fLock);
+ 	uint64_t t0 = mach_absolute_time();
+-	if (present(rec)) {
++	SagitContent::sampled = SagitContent::changed = false;
++	SagitContent::count = sagit_watch && !panel_target && !fGpu && fScaled;
++	bool displayed = present(rec);
++	bool measure = SagitContent::count;
++	SagitContent::count = false;
++	if (displayed) {
+ 		fLastPresent = t0;
+ 		uint64_t end = mach_absolute_time();
+ 		sweet_fb_stat_present_abs += end - t0;
++		if (measure && !SagitContent::finish(end)) { return; }
+ 		SagitPace::record(fSwapTime, t0, end);
+ 		SagitPace::adapt(end);
+ 		__atomic_add_fetch(&sweet_fb_stat_presents, 1, __ATOMIC_RELAXED);
+@@ -1904,7 +1913,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		absolutetime_to_nanoseconds(now - entered, &draw_ns);
+ 		frame.gpu = rendered && sagit_renderer_live();
+ 		if (rendered && !frame.gpu) { frame.why = "renderer retired"; }
+-		renderer_account(now, draw_ns, frame.gpu, frame.repeat);
++		if (!SagitContent::count || SagitContent::changed || !SagitContent::last) {
++			renderer_account(now, draw_ns, frame.gpu, frame.repeat);
++		}
+ 	}
+ 	if (flipped || scan.plan.active) {
+ 		return flipped;
+-- 
+2.53.0
+

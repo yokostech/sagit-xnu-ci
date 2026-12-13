@@ -1,0 +1,526 @@
+From 929f7d27d6bdac6d65f712ec74bf2b4642335819 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:07:58 +0100
+Subject: [PATCH] Observe task waits, reply deadlines and job restarts during
+ display stalls
+
+---
+ bsd/dev/sagit_watch.h                 | 178 ++++++++++++++++++++++++++
+ bsd/dev/sweet_perf.c                  |  16 ++-
+ bsd/kern/kern_exec.c                  |   4 +
+ bsd/kern/kern_exit.c                  |   4 +
+ iokit/Kernel/arm/SweetFramebuffer.cpp |   4 +
+ iokit/Kernel/arm/SweetSurface.cpp     |   5 +
+ osfmk/ipc/ipc_kmsg.c                  |  12 ++
+ osfmk/ipc/mach_msg.c                  |  10 ++
+ osfmk/kern/processor.c                |   7 +
+ osfmk/kern/sagit_wait.h               |  97 ++++++++++++++
+ 10 files changed, 333 insertions(+), 4 deletions(-)
+ create mode 100644 bsd/dev/sagit_watch.h
+ create mode 100644 osfmk/kern/sagit_wait.h
+
+diff --git a/bsd/dev/sagit_watch.h b/bsd/dev/sagit_watch.h
+new file mode 100644
+index 0000000..98a690f
+--- /dev/null
++++ b/bsd/dev/sagit_watch.h
+@@ -0,0 +1,178 @@
++/* Included in sweet_perf.c. Watch from the independent diagnostic thread.
++ * Never suspend a task, inspect its memory, or change IPC semantics. */
++extern unsigned sagit_watch;
++extern uint64_t sagit_content(unsigned);
++extern uint64_t sagit_watch_touch(void);
++extern void sagit_disk_line(char *,uint64_t);
++extern unsigned sagit_wait_snapshot(task_t,uint64_t (*)[6],unsigned);
++uint32_t sagit_new_fps;
++static char watch_rows[9][68];
++static bool watch_show;
++static unsigned watch_sb,watch_bb;
++static uint64_t watch_threads[2][96][6];
++static unsigned watch_count[2];
++static LCK_GRP_DECLARE(job_group,"sagit jobs");
++static LCK_MTX_DECLARE(job_lock,&job_group);
++struct watch_job {
++	char name[32];
++	int pid, status;
++	unsigned starts, exits;
++};
++static struct watch_job jobs[384];
++static unsigned jobs_used;
++static char watch_event[68], watch_search[68];
++static bool
++watch_is_search(const char *n)
++{
++	return !strncmp(n,"searchd",7) || !strncmp(n,"spotlight",9) ||
++	       !strncmp(n,"CoreSpotlight",13) || !strncmp(n,"com.apple.spot",14) ||
++	       !strcmp(n,"kbd") || !strcmp(n,"suggestd");
++}
++void sagit_job_event(const char *,int,int,int);
++void
++sagit_job_event(const char *name,int pid,int parent,int status)
++{
++	if (!sagit_watch || !name || !*name) { return; }
++	if (!strcmp(name,"SpringBoard")) { __atomic_store_n(&watch_sb,(unsigned)pid,__ATOMIC_RELAXED); }
++	if (!strcmp(name,"backboardd")) { __atomic_store_n(&watch_bb,(unsigned)pid,__ATOMIC_RELAXED); }
++	bool relevant=watch_is_search(name);
++	if (parent!=1 && !relevant) { return; }
++	lck_mtx_lock(&job_lock);
++	unsigned j=0;
++	while (j<jobs_used && strncmp(name,jobs[j].name,31)) { j++; }
++	if (j>=384) { lck_mtx_unlock(&job_lock); printf("SAGIT JOB %.31s[%d] raw %d\n",name,pid,status); return; }
++	struct watch_job *job=&jobs[j];
++	if (j==jobs_used) { strlcpy(job->name,name,sizeof(job->name)); jobs_used++; }
++	unsigned up=job->starts, down=job->exits;
++	if (status==-1) {
++		if (job->pid!=pid) { up=++job->starts; }
++	} else { down=++job->exits; }
++	job->pid=pid; job->status=status;
++	const char *what=status==-1 ? (up>1?"restart":"exec") : (status&127) ? "signal":"exit";
++	int code=status==-1 ? 0 : (status&127) ? (status&127) : ((status>>8)&255);
++	if (status!=-1 || up>1 || relevant) {
++		snprintf(watch_event,68,"JOB %.23s[%d] %s %d up%u down%u",name,pid,what,code,up,down);
++		if (relevant) { strlcpy(watch_search,watch_event,68); }
++	}
++	lck_mtx_unlock(&job_lock);
++	if (status!=-1 || up>1 || relevant) {
++		printf("SAGIT JOB %.31s[%d] %s %d starts%u exits%u\n",name,pid,what,code,up,down);
++	}
++}
++/* No lookups or printing on a message receive path. */
++static uint64_t watch_reply;
++static unsigned reply_timeout;
++void sagit_slow_reply(unsigned,unsigned,unsigned,unsigned,bool);
++void
++sagit_slow_reply(unsigned from,unsigned peer,unsigned elapsed,unsigned deadline,bool expired)
++{
++	unsigned who=from==__atomic_load_n(&watch_sb,__ATOMIC_RELAXED)?1:
++	    from==__atomic_load_n(&watch_bb,__ATOMIC_RELAXED)?2:0;
++	if (!who || !from) { return; }
++	__atomic_store_n(&reply_timeout,deadline,__ATOMIC_RELAXED);
++	__atomic_store_n(&watch_reply,((uint64_t)peer<<32)|((uint64_t)MIN(elapsed,0xfffffffu)<<4)|
++	    (expired?4u:0u)|who,__ATOMIC_RELEASE);
++}
++static int
++watch_visit(proc_t p,__unused void *arg)
++{
++	const char *name=proc_best_name(p);
++	int which=!strcmp(name,"SpringBoard")?0:!strcmp(name,"backboardd")?1:-1;
++	if (which>=0) {
++		unsigned pid=(unsigned)proc_pid(p);
++		__atomic_store_n(which?&watch_bb:&watch_sb,pid,__ATOMIC_RELAXED);
++		watch_count[which]=sagit_wait_snapshot(proc_task(p),watch_threads[which],96);
++	}
++	return PROC_RETURNED;
++}
++static const char *
++watch_kind(uint64_t *v)
++{
++	if (v[5]) { return v[5]==1?"UFS":"IOSurface"; }
++	if (v[3]) { return "reply"; }
++	switch (v[1]) {
++	case 1: return "mutex";
++	case 2: return "mach_recv";
++	case 3: return "portset";
++	case 4: case 5: return "mach_send";
++	case 6: return "semaphore";
++	case 7: case 8: case 9: return "rwlock";
++	case 10: return "ulock";
++	case 11: case 12: case 13: case 14: return "pthread";
++	case 15: return "parked";
++	case 16: return "workloop";
++	case 255: return "runnable";
++	default: return "other";
++	}
++}
++static void
++watch_describe(unsigned which,uint64_t now,bool logall)
++{
++	unsigned best=0,score=0;
++	char *text=watch_rows[3+which];
++	const char *who=which?"BB":"SB";
++	snprintf(text,68,"%s no snapshot",who);
++	for (unsigned j=0;j<watch_count[which];j++) {
++		uint64_t *v=watch_threads[which][j];
++		unsigned ms=v[2] && now>v[2] ? (unsigned)(perf_ns(now-v[2])/1000000) : 0;
++		unsigned rank=(v[5]?100:v[3]?90:v[1]==6?40:v[1]==1||v[1]==10?35:0)+(j==0?25:0)+MIN(ms/500,15u);
++		if (j==0 || rank>score) { best=j;score=rank; }
++		if (logall && v[1]!=15) {
++			printf("SAGIT WAIT %s t%llu %s hint%u %ums peer%u deadline%u\n",
++			    who,v[0],watch_kind(v),(unsigned)v[1],ms,(unsigned)v[3],(unsigned)v[4]);
++		}
++	}
++	if (!watch_count[which]) { return; }
++	uint64_t *v=watch_threads[which][best];
++	char peer[24]="";
++	if (v[3]) { proc_name((int)v[3],peer,sizeof(peer)); }
++	unsigned ms=v[2] && now>v[2] ? (unsigned)(perf_ns(now-v[2])/1000000) : 0;
++	snprintf(text,68,"%s t%llu %s %ums %.18s[%u] to%u",who,v[0],watch_kind(v),ms,peer,(unsigned)v[3],(unsigned)v[4]);
++}
++/* One report per second. Keep an interaction stall visible after recovery. */
++static void
++watch_update(void)
++{
++	if (!sagit_watch) { return; }
++	static uint64_t stamp,fresh,repeat,saved,previousLast;
++	static unsigned held;
++	uint64_t now=mach_absolute_time(), n=sagit_content(0), r=sagit_content(1), last=sagit_content(2), touch=sagit_watch_touch();
++	uint64_t ms=stamp && now>stamp ? MAX(perf_ns(now-stamp)/1000000,1ull):1000;
++	unsigned rate=(unsigned)((n-fresh)*10000/ms);
++	__atomic_store_n(&sagit_new_fps,rate,__ATOMIC_RELAXED);
++	snprintf(watch_rows[0],68,"NEW %u.%ufps repeat %u/s total %llu/%llu",rate/10,rate%10,(unsigned)((r-repeat)*1000/ms),n,r);
++	stamp=now;fresh=n;repeat=r;
++	sagit_disk_line(watch_rows[1],ms);
++	uint64_t reply=__atomic_exchange_n(&watch_reply,0ull,__ATOMIC_ACQUIRE);
++	if (reply) {
++		unsigned pid=(unsigned)(reply>>32);
++		char peer[24]="";
++		if (pid) { proc_name((int)pid,peer,sizeof(peer)); }
++		snprintf(watch_rows[5],68,"IPC %s %.18s[%u] %ums to%u %s",(reply&1)?"SB":"BB",peer,pid,
++		    (unsigned)reply>>4,__atomic_load_n(&reply_timeout,__ATOMIC_RELAXED),(reply&4)?"EXPIRED":"ended");
++		printf("SAGIT %s\n",watch_rows[5]);
++	}
++	lck_mtx_lock(&job_lock);
++	strlcpy(watch_rows[6],watch_event,68);
++	strlcpy(watch_rows[7],watch_search,68);
++	lck_mtx_unlock(&job_lock);
++	unsigned age=last && now>last ? (unsigned)(perf_ns(now-last)/1000000):0;
++	bool recent=touch && now>=touch && perf_ns(now-touch)<12000000000ull;
++	watch_show=false;
++	if (age>=1000 && (recent || saved!=last)) {
++		bool first=previousLast!=last;
++		previousLast=last;
++		saved=last;
++		watch_count[0]=watch_count[1]=0;
++		proc_iterate(PROC_ALLPROCLIST,watch_visit,NULL,NULL,NULL);
++		if (recent || !held) {
++			watch_describe(0,now,first);
++			watch_describe(1,now,first);
++			snprintf(watch_rows[2],68,"%s %ums %.21s | %.21s",recent?"STALL":"IDLE",age,watch_rows[3],watch_rows[4]);
++			watch_show=recent;
++			if (recent) { held=20; snprintf(watch_rows[8],68,"AT %.63s",watch_rows[1]); }
++			for (unsigned i=1;i<=4;i++) { printf("SAGIT %s\n",watch_rows[i]); }
++		}
++	}
++	if (held) { held--; }
++}
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 9945772..b05ccec 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -732,6 +732,7 @@ ov_full(void)
+ 	return ov_forced || __atomic_load_n(&ov_toggled, __ATOMIC_ACQUIRE) || ns < 20 * NSEC_PER_SEC;
+ }
+ 
++#include "sagit_watch.h"
+ /* The compact strip: fps from the shown frames since the last call. */
+ static void
+ ov_compact(const char *extra2)
+@@ -762,7 +763,7 @@ ov_compact(const char *extra2)
+ 	in.renderer = sagit_renderer;
+ 	in.gpu_live = sagit_renderer && sagit_renderer_live();
+ 	in.gpu_mhz = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE);
+-	in.fps10 = fps10;
++	in.fps10 = sagit_watch ? __atomic_load_n(&sagit_new_fps,__ATOMIC_RELAXED) : fps10;
+ 	in.cpu_mhz = sagit_cpu_mhz(&in.cpu_capped);
+ 	in.temp10 = sagit_temp_hot;
+ 	in.rlevel = sagit_renderer ? (int)sagit_rlevel() : -1;
+@@ -791,6 +792,7 @@ ov_compact(const char *extra2)
+ 	if (tl[0] && sec % 4 != 0) {
+ 		strlcpy(rows[1], sec % 4 == 3 && sw[0] ? sw : tl, sizeof(rows[1]));
+ 	}
++	if (watch_show) { strlcpy(rows[1],watch_rows[2],sizeof(rows[1])); }
+ 	const char *lines[SAGIT_STATUS_ROWS] = {rows[0], rows[1]};
+ 	sagit_overlay_compact(lines, n);
+ }
+@@ -878,14 +880,19 @@ sagit_input_overlay_full(void)
+ 	/* Owner, 2026-12-10 (Job 1): the renderer rows of the last live second, shown frozen after a life ends. */
+ 	static char keep_frame[68], keep_sub[68], keep_dyl[3][68];
+ 	static unsigned keep_dyl_n;
+-	const char *rows[INPUT_ROWS + 64];
++	const char *rows[INPUT_ROWS + 80];
+ 	char raster[68];
+ 	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1], heat[OV_COLS + 1], wlan[OV_COLS + 1];
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
++	if (sagit_watch) {
++		for (unsigned i=0;i<9;i++) {
++			if (watch_rows[i][0]) { rows[offset++]=watch_rows[i]; }
++		}
++	}
+ 	if (pace_valid) {
+-		for (unsigned i=0; i<12; i++) { rows[offset++]=pace_rows[i]; }
++		for (unsigned i=0; i<12; i++) { if (!sagit_watch || (i!=8 && i!=9)) { rows[offset++]=pace_rows[i]; } }
+ 	}
+ 	if (sagit_hwdiag) {
+ 		uint32_t state = sagit_center_snapshot(), wires = sagit_center_wiring_snapshot();
+@@ -1017,7 +1024,7 @@ sagit_input_overlay_full(void)
+ 	for (uint32_t i = 0; i < INPUT_ROWS; ++i) {
+ 		rows[i + offset] = text[i];
+ 	}
+-	sagit_overlay(rows, INPUT_ROWS + offset);
++	sagit_overlay(rows, MIN(INPUT_ROWS + offset, 57u));
+ }
+ 
+ static void
+@@ -1056,6 +1063,7 @@ sagit_top_thread(void *arg, wait_result_t result)
+ 	(void)PE_parse_boot_argn("sagit_overlay", &overlay, sizeof(overlay));
+ 	if (overlay == 2 || sagit_hwdiag) {
+ 		for (;;) {
++			watch_update();
+ 			pace_update();
+ 			sagit_input_overlay();
+ 			perf_wait(1);
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index dadd1e8..ae8dd69 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7559,6 +7559,10 @@ process_signature(proc_t p, struct image_params *imgp)
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 			/* SWEET runs every iOS binary this way: one short line per exec. */
+ 			printf("exec %s\n", p->p_name);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			extern void sagit_job_event(const char *,int,int,int);
++			sagit_job_event(p->p_name,proc_getpid(p),proc_ppid(p),-1);
++#endif
+ #else
+ 			printf("Allowing spawn of iOS binary %s since it has "
+ 			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index ad26d91..37ae91f 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1850,6 +1850,10 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		/* Owner, 2026-12-10 (Job 1): a kill (jetsam, watchdog) told from a crash, on the overlay. */
+ 		extern void sagit_crash_exit(const char *, int, int, uint32_t, uint64_t, const char *);
+ 		bool has_reason = PROC_HAS_EXITREASON(p);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		extern void sagit_job_event(const char *,int,int,int);
++		sagit_job_event(proc_best_name(p),proc_getpid(p),proc_ppid(p),rv);
++#endif
+ 		sagit_crash_exit(p->p_comm, proc_getpid(p), rv, has_reason ? p->p_exit_reason->osr_namespace : 0,
+ 		    has_reason ? p->p_exit_reason->osr_code : 0,
+ 		    has_reason ? exit_reason_get_string_desc(p->p_exit_reason) : NULL);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index daa0f62..0fb1c1a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -501,6 +501,10 @@ renderer_account(uint64_t now, uint64_t draw_ns, bool gpu, bool repeat)
+  */
+ #include "SagitTimeline.h"
+ #include "SagitPace.h"
++extern "C" uint64_t sagit_watch_touch(void)
++{
++	return SagitPace::read64(&SagitPace::lastTouch);
++}
+ static void
+ sagit_light_note(void)
+ {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 1a431f0..f1611b0 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -984,12 +984,16 @@ sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
+ 	return s;
+ }
+ 
++extern "C" unsigned sagit_watch;
++extern "C" void sagit_wait_mark(unsigned);
+ IOReturn
+ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
+     void *, void *, void *)
+ {
++	if (sagit_watch) { sagit_wait_mark(2); }
+ 	SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
+ 	if (s == NULL) {
++		if (sagit_watch) { sagit_wait_mark(0); }
+ 		return kIOReturnNotFound;
+ 	}
+ 	/* Async GPU submissions (Job 1c): a CPU reader waits until the GPU finished writing it. */
+@@ -1009,6 +1013,7 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+ 	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
++	if (sagit_watch) { sagit_wait_mark(0); }
+ 	return ret;
+ }
+ 
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index b4d1276..4ee7c77 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -2911,6 +2911,18 @@ ipc_kmsg_send(
+ 	port = hdr->msgh_remote_port;
+ 	assert(IP_VALID(port));
+ 	ip_mq_lock(port);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern unsigned sagit_watch;
++	extern void sagit_sent(uintptr_t, unsigned);
++	if (sagit_watch && !(option64 & MACH64_SEND_KERNEL) && IP_VALID(hdr->msgh_local_port)) {
++		unsigned peer=0;
++		if (ip_active(port) && ip_in_a_space(port) && !ip_in_space(port,ipc_space_kernel)) {
++			ipc_space_t owner=ip_get_receiver(port);
++			if (owner && is_active(owner) && owner->is_task) { peer=(unsigned)task_pid(owner->is_task); }
++		}
++		sagit_sent((uintptr_t)hdr->msgh_local_port,peer);
++	}
++#endif
+ 
+ 	/*
+ 	 * If the destination has been guarded with a reply context, and the
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index 9771464..56c7ce7 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -214,6 +214,11 @@ mach_msg_receive_results_kevent(
+ 	 */
+ 	ipc_object_t      object = self->ith_object;
+ 	mach_msg_return_t mr = self->ith_state;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern unsigned sagit_watch;
++	extern void sagit_received(uintptr_t,bool);
++	if (sagit_watch) { sagit_received((uintptr_t)object,mr==MACH_RCV_TIMED_OUT); }
++#endif
+ 	mach_vm_address_t msg_rcv_addr = self->ith_msg_addr;
+ 	mach_msg_size_t   msg_rcv_size = self->ith_max_msize;
+ 	mach_port_name_t  receiver_name = self->ith_receiver_name;
+@@ -923,6 +928,11 @@ mach_msg_trap_receive(
+ 
+ 	self->ith_object = object;
+ 	self->ith_option = option64;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern unsigned sagit_watch;
++	extern void sagit_receiving(uintptr_t,unsigned);
++	if (sagit_watch) { sagit_receiving((uintptr_t)object,(option64 & MACH_RCV_TIMEOUT) ? msg_timeout : 0); }
++#endif
+ 	self->ith_receiver_name = MACH_PORT_NULL;
+ 	self->ith_knote = ITH_KNOTE_NULL;
+ 
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 0a88dc4..4f6be9e 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -77,6 +77,9 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/timer.h>
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/clock.h>
++#endif
+ #if KPERF
+ #include <kperf/kperf.h>
+ #endif /* KPERF */
+@@ -1746,3 +1749,7 @@ sagit_online_idle(uint64_t idle[4])
+ 	return mask;
+ }
+ #endif
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sagit_wait.h"
++#endif
+diff --git a/osfmk/kern/sagit_wait.h b/osfmk/kern/sagit_wait.h
+new file mode 100644
+index 0000000..2d7d9c9
+--- /dev/null
++++ b/osfmk/kern/sagit_wait.h
+@@ -0,0 +1,97 @@
++/* Diagnostic hints only. No port references or message contents. An address
++ * is used strictly as a transient equality token, never dereferenced. */
++extern unsigned sagit_watch;
++struct sw_note {
++	uint64_t tid, stamp;
++	uintptr_t reply;
++	unsigned pid, timeout, io;
++};
++static struct sw_note sw_notes[1024];
++static struct sw_note *
++sw_slot(uint64_t tid)
++{
++	return &sw_notes[tid % 1024];
++}
++void sagit_wait_mark(unsigned);
++void sagit_sent(uintptr_t, unsigned);
++void sagit_receiving(uintptr_t, unsigned);
++void sagit_received(uintptr_t, bool);
++unsigned sagit_wait_snapshot(task_t, uint64_t (*)[6], unsigned);
++void
++sagit_wait_mark(unsigned kind)
++{
++	uint64_t id=thread_tid(current_thread());
++	struct sw_note *n=sw_slot(id);
++	if (__atomic_load_n(&n->tid,__ATOMIC_ACQUIRE)!=id) {
++		if (!kind) { return; }
++		n->reply=0;
++		n->timeout=n->pid=0;
++	}
++	n->io=kind;
++	__atomic_store_n(&n->tid,id,__ATOMIC_RELEASE);
++}
++void
++sagit_sent(uintptr_t reply, unsigned pid)
++{
++	uint64_t id=thread_tid(current_thread());
++	struct sw_note *n=sw_slot(id);
++	n->reply=reply;
++	n->stamp=mach_absolute_time();
++	n->pid=pid;
++	n->timeout=n->io=0;
++	__atomic_store_n(&n->tid,id,__ATOMIC_RELEASE);
++}
++void
++sagit_receiving(uintptr_t port, unsigned timeout)
++{
++	uint64_t id=thread_tid(current_thread());
++	struct sw_note *n=sw_slot(id);
++	if (__atomic_load_n(&n->tid,__ATOMIC_ACQUIRE)!=id) { return; }
++	if (n->reply!=port) { n->reply=0; n->pid=0; }
++	n->timeout=timeout;
++}
++extern void sagit_slow_reply(unsigned,unsigned,unsigned,unsigned,bool);
++void
++sagit_received(uintptr_t port, bool expired)
++{
++	uint64_t id=thread_tid(current_thread());
++	struct sw_note *n=sw_slot(id);
++	if (__atomic_load_n(&n->tid,__ATOMIC_ACQUIRE)!=id || n->reply!=port || !port) { return; }
++	n->reply=0;
++	uint64_t elapsed;
++	absolutetime_to_nanoseconds(mach_absolute_time()-n->stamp,&elapsed);
++	if (elapsed>=1000000000ull) {
++		sagit_slow_reply((unsigned)task_pid(current_task()),n->pid,(unsigned)(elapsed/1000000),n->timeout,expired);
++	}
++}
++/* Snapshot scalars under scheduler lock. Resolve names in BSD afterwards. */
++unsigned
++sagit_wait_snapshot(task_t task, uint64_t (*out)[6], unsigned limit)
++{
++	if (!task || !task_lock_try(task)) { return 0; }
++	unsigned i=0;
++	thread_t th;
++	queue_iterate(&task->threads,th,thread_t,task_threads) {
++		if (i>=limit) { break; }
++		uint64_t id=thread_tid(th);
++		struct sw_note *n=sw_slot(id);
++		spl_t s=splsched();
++		thread_lock(th);
++		bool asleep=(th->state & TH_WAIT)!=0;
++		unsigned hint=asleep ? (unsigned)th->block_hint : 255;
++		bool hit=__atomic_load_n(&n->tid,__ATOMIC_ACQUIRE)==id;
++		bool port=hit && hint==kThreadWaitPortReceive;
++		bool reply=port && n->reply && (uintptr_t)th->ith_object==n->reply;
++		out[i][0]=id;
++		out[i][1]=hint;
++		out[i][2]=asleep ? th->last_run_time : 0;
++		out[i][3]=reply ? n->pid : 0;
++		out[i][4]=port && !n->io ? n->timeout : 0;
++		out[i][5]=hit ? n->io : 0;
++		thread_unlock(th);
++		splx(s);
++		i++;
++	}
++	task_unlock(task);
++	return i;
++}
+-- 
+2.53.0
+

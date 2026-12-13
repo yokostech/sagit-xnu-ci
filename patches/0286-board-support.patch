@@ -1,0 +1,193 @@
+From 561aaaa60b9e823ee5946b01215cda2c515e84f8 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:04:08 +0100
+Subject: [PATCH] Track read queue and DMA costs and avoid redundant root reads
+
+---
+ bsd/dev/sagit_read.h | 49 +++++++++++++++++++++++++++++++
+ bsd/dev/sweet_ufs.c  | 70 ++++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 116 insertions(+), 3 deletions(-)
+ create mode 100644 bsd/dev/sagit_read.h
+
+diff --git a/bsd/dev/sagit_read.h b/bsd/dev/sagit_read.h
+new file mode 100644
+index 0000000..16c7f57
+--- /dev/null
++++ b/bsd/dev/sagit_read.h
+@@ -0,0 +1,49 @@
++/* Caller holds sweet_ufs_lock. Only clean on-disk bytes enter the window.
++ * Always merge the current RAM layer after retrieving those bytes. */
++#define WATCH_BLOCKS 16u
++static uint8_t *watch_window;
++static uint64_t watch_start, watch_next;
++static unsigned watch_blocks;
++static uint64_t watch_hits;
++static int
++watch_read(uint64_t lba, unsigned blocks)
++{
++	uint8_t *dst = (uint8_t *)(su.dma + DMA_BOUNCE);
++	if (lba >= su.nblocks || !blocks || blocks > su.nblocks-lba ||
++	    blocks > BOUNCE_SIZE/UFS_BLOCK) { return EINVAL; }
++	bool stream = watch_next && watch_next == lba;
++	watch_next = lba+blocks;
++	unsigned i = 0;
++	for (; su.ram_used && i < blocks; i++) {
++		uint32_t at;
++		const uint8_t *page = sagit_ram_find(lba+i,&at);
++		if (!page) { break; }
++		memcpy(dst+i*UFS_BLOCK,page,UFS_BLOCK);
++	}
++	if (i == blocks) {
++		__atomic_add_fetch(&watch_hits,1ull,__ATOMIC_RELAXED);
++		return 0;
++	}
++	if (watch_window && lba >= watch_start && lba+blocks <= watch_start+watch_blocks) {
++		memcpy(dst,watch_window+(lba-watch_start)*UFS_BLOCK,blocks*UFS_BLOCK);
++		__atomic_add_fetch(&watch_hits,1ull,__ATOMIC_RELAXED);
++	} else {
++		unsigned fetch = blocks;
++		if (watch_window && stream && blocks <= WATCH_BLOCKS/2) {
++			fetch = (unsigned)MIN((uint64_t)WATCH_BLOCKS,su.nblocks-lba);
++		}
++		int error = ufs_read_blocks(su.first_block+lba,fetch);
++		if (error && fetch != blocks) {
++			fetch = blocks;
++			error = ufs_read_blocks(su.first_block+lba,fetch);
++		}
++		if (error) { return error; }
++		if (fetch > blocks) {
++			watch_start = lba;
++			watch_blocks = fetch;
++			memcpy(watch_window,dst,fetch*UFS_BLOCK);
++		}
++	}
++	sagit_ram_overlay(lba,blocks);
++	return 0;
++}
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index be372a7..6978e02 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -308,6 +308,19 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	return 0;
+ }
+ 
++/* 1 diagnostics, 3 also coalesce small sequential root reads. */
++unsigned sagit_watch;
++static uint64_t watch_reads, watch_ticks, watch_peak, watch_bytes, watch_errors;
++static unsigned watch_depth, watch_high;
++#define WLOAD(x) __atomic_load_n(&(x),__ATOMIC_RELAXED)
++#define WADD(x,y) __atomic_add_fetch(&(x),(y),__ATOMIC_RELAXED)
++static void
++watch_peak_add(uint64_t cost)
++{
++	uint64_t v = WLOAD(watch_peak);
++	while (cost > v && !__atomic_compare_exchange_n(&watch_peak,&v,cost,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
++}
++
+ /* READ(10) of count device blocks at lba into the bounce buffer. */
+ static int
+ ufs_read_blocks(uint64_t lba, uint32_t count)
+@@ -320,7 +333,17 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+ 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+ 		0, (uint8_t)(count >> 8), (uint8_t)count, 0
+ 	};
+-	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, false);
++	uint64_t start = sagit_watch ? mach_absolute_time() : 0;
++	int result = ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, false);
++	if (start) {
++		uint64_t cost=mach_absolute_time()-start;
++		WADD(watch_ticks,cost);
++		WADD(watch_bytes,count*UFS_BLOCK);
++		if (result) { WADD(watch_errors,1ull); }
++		watch_peak_add(cost);
++		WADD(watch_reads,1ull);
++	}
++	return result;
+ }
+ 
+ /*
+@@ -550,6 +573,24 @@ sagit_ram_overlay(uint64_t block, uint32_t count)
+ 	}
+ }
+ 
++#include "sagit_read.h"
++extern void sagit_wait_mark(unsigned);
++void sagit_disk_line(char *out, uint64_t ms);
++void
++sagit_disk_line(char *out, uint64_t ms)
++{
++	static uint64_t r, t, b, h;
++	uint64_t nr=WLOAD(watch_reads), nt=WLOAD(watch_ticks), nb=WLOAD(watch_bytes), nh=WLOAD(watch_hits);
++	uint64_t n=nr-r, avg, peak;
++	absolutetime_to_nanoseconds((nt-t)/MAX(n,1ull),&avg);
++	absolutetime_to_nanoseconds(__atomic_exchange_n(&watch_peak,0ull,__ATOMIC_RELAXED),&peak);
++	unsigned q=__atomic_exchange_n(&watch_high,0u,__ATOMIC_RELAXED);
++	snprintf(out,68,"UFS DMA/poll %u/s %uK %u/%uus q%u/%u hit%u e%u",
++	    (unsigned)(n*1000/MAX(ms,1ull)),(unsigned)((nb-b)/MAX(n,1ull)/1024),
++	    (unsigned)(avg/1000),(unsigned)(peak/1000),WLOAD(watch_depth),q,(unsigned)(nh-h),(unsigned)WLOAD(watch_errors));
++	r=nr; t=nt; b=nb; h=nh;
++}
++
+ /* Store count bytes at byte offset off of the partition. Never sends a write. */
+ static int
+ sagit_ram_write(uint64_t off, const uint8_t *from, uint32_t count)
+@@ -717,6 +758,11 @@ sweet_ufs_strategy(buf_t bp)
+ 		goto done;
+ 	}
+ 
++	if (sagit_watch && rd) {
++		sagit_wait_mark(1);
++		unsigned depth=WADD(watch_depth,1u), old=WLOAD(watch_high);
++		while (depth>old && !__atomic_compare_exchange_n(&watch_high,&old,depth,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
++	}
+ 	lck_mtx_lock(&sweet_ufs_lock);
+ 	if (!rd && su.ram) {
+ 		error = sagit_ram_write(off, (const uint8_t *)vaddr, count);
+@@ -733,9 +779,13 @@ sweet_ufs_strategy(buf_t bp)
+ 		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
+ 		void *bounce = (void *)(su.dma + DMA_BOUNCE);
+ 		if (rd) {
+-			error = ufs_read_blocks(su.first_block + lba, blocks);
++			if (sagit_watch == 3 && !su.writable && su.ram) {
++				error = watch_read(lba,blocks);
++			} else {
++				error = ufs_read_blocks(su.first_block+lba,blocks);
++				if (!error) { sagit_ram_overlay(lba,blocks); }
++			}
+ 			if (!error) {
+-				sagit_ram_overlay(lba, blocks);
+ 				memcpy(vaddr + done, (const char *)bounce + skip, want);
+ 			}
+ 		} else {
+@@ -756,6 +806,10 @@ sweet_ufs_strategy(buf_t bp)
+ 	}
+ unlock:
+ 	lck_mtx_unlock(&sweet_ufs_lock);
++	if (sagit_watch && rd) {
++		__atomic_sub_fetch(&watch_depth,1u,__ATOMIC_RELAXED);
++		sagit_wait_mark(0);
++	}
+ 	buf_unmap(bp);
+ 
+ done:
+@@ -902,6 +956,16 @@ sweet_ufs_init(bool probe_only)
+ 	PE_parse_boot_argn("ufswait", &wait, sizeof(wait));
+ 	su.cache = (cache == 1);
+ 	su.wait = (wait == 1);
++	unsigned diagnostic = 0;
++	(void)PE_parse_boot_argn("sagit_watch",&diagnostic,sizeof(diagnostic));
++	if ((diagnostic == 1 || diagnostic == 3) && !rw && !strcmp(want,"userdata")) {
++		sagit_watch = diagnostic;
++		vm_offset_t scratch = 0;
++		if (diagnostic == 3 && kmem_alloc(kernel_map,&scratch,WATCH_BLOCKS*UFS_BLOCK,
++		    KMA_DATA | KMA_ZERO,VM_KERN_MEMORY_IOKIT)==KERN_SUCCESS) {
++			watch_window = (uint8_t *)scratch;
++		}
++	}
+ 
+ 	su.regs = ml_io_map(reg[0], reg[1]);
+ 	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+-- 
+2.53.0
+
