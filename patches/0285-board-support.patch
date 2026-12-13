@@ -1,0 +1,44 @@
+From 18f64e1d04390bbfbbbe5cad725d75cdbe890e44 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:29:31 +0100
+Subject: [PATCH] Disambiguate the input interval counter from the BSD session
+ type
+
+---
+ iokit/Kernel/arm/SagitPace.h | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SagitPace.h b/iokit/Kernel/arm/SagitPace.h
+index f7fe3b9..ed026e2 100644
+--- a/iokit/Kernel/arm/SagitPace.h
++++ b/iokit/Kernel/arm/SagitPace.h
+@@ -4,7 +4,7 @@
+ namespace SagitPace {
+ static unsigned mode;
+ static uint64_t second, lastTouch, lastLight, tick, late, worst, missed, delivered;
+-static uint32_t contact, session;
++static uint32_t contact, touchSession;
+ static uint64_t begin, loads, writes, blit, stripes, waitFence, kept, scanned, compared;
+ static uint32_t testPhase;
+ static uint64_t testLast;
+@@ -89,7 +89,7 @@ static void record(uint64_t swap, uint64_t enter, uint64_t end)
+ 	uint64_t prev = lastEnd;
+ 	lastSwap = swap;
+ 	lastEnd = end;
+-	unsigned id = __atomic_load_n(&session, __ATOMIC_RELAXED);
++	unsigned id = __atomic_load_n(&touchSession, __ATOMIC_RELAXED);
+ 	bool continuous = id == lastSession;
+ 	lastSession = id;
+ 	if (!prev || end <= prev) { return; }
+@@ -190,7 +190,7 @@ sagit_pace_touch(bool down)
+ 	using namespace SagitPace;
+ 	if (!mode) { return; }
+ 	uint64_t now = mach_absolute_time();
+-	if (down && !active(now)) { __atomic_add_fetch(&session,1u,__ATOMIC_RELAXED); }
++	if (down && !active(now)) { __atomic_add_fetch(&touchSession,1u,__ATOMIC_RELAXED); }
+ 	store64(&lastTouch,now);
+ 	__atomic_store_n(&contact,down ? 1u : 0u,__ATOMIC_RELAXED);
+ }
+-- 
+2.53.0
+

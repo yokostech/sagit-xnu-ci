@@ -1,0 +1,76 @@
+From 4b9284ce4d8bb0d8c06c0efccd9807e4c5245ded Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:24:47 +0100
+Subject: [PATCH] Recover row reuse after fast motion and track cold rows
+ separately
+
+---
+ iokit/Kernel/arm/SagitPace.h          | 21 ++++++++++++++++-----
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  2 +-
+ 2 files changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SagitPace.h b/iokit/Kernel/arm/SagitPace.h
+index 71a15cc..f7fe3b9 100644
+--- a/iokit/Kernel/arm/SagitPace.h
++++ b/iokit/Kernel/arm/SagitPace.h
+@@ -5,7 +5,7 @@ namespace SagitPace {
+ static unsigned mode;
+ static uint64_t second, lastTouch, lastLight, tick, late, worst, missed, delivered;
+ static uint32_t contact, session;
+-static uint64_t begin, loads, writes, blit, stripes, waitFence, kept, scanned;
++static uint64_t begin, loads, writes, blit, stripes, waitFence, kept, scanned, compared;
+ static uint32_t testPhase;
+ static uint64_t testLast;
+ static const unsigned RowBytes = 750*4, MirrorSize = RowBytes*1334;
+@@ -132,9 +132,12 @@ static void invalidate()
+ static bool unchanged(unsigned y, unsigned start, unsigned width, const uint8_t *src)
+ {
+ 	if (!mirror || y>=1334 || start>=750 || width>750-start || (forcing && !testPhase)) { return false; }
+-	if (!forcing && bypass) { valid[y]=false; return false; }
++	/* During sustained motion sample every 16th row. Every other
++	 * touched row loses validity, so a change can never be missed. */
++	if (!forcing && bypass && (y & 15u)) { valid[y]=false; return false; }
+ 	uint8_t *dst = mirror + RowBytes*y + 4*start;
+ 	scanned++;
++	if (valid[y]) { compared++; }
+ 	if (valid[y] && !memcmp(dst,src,4*width)) {
+ 		kept++;
+ 		return true;
+@@ -146,10 +149,18 @@ static bool unchanged(unsigned y, unsigned start, unsigned width, const uint8_t
+ static void adapt(uint64_t now)
+ {
+ 	if (!mirror || forcing) { return; }
+-	if (bypass) { bypass--; return; }
++	if (bypass) {
++		if (compared >= 32) {
++			bypass = kept*10 >= compared ? 0 : 4;
++		} else {
++			bypass--;
++		}
++		return;
++	}
+ 	/* Leave the mirror populated until the self-test, then stop
+-	 * maintaining it for four frames during full-motion scenes. */
+-	if ((!(mode & 4) || testPhase==2 || now>second*150) && scanned>=600 && kept*10<scanned) {
++	 * maintaining most rows during full-motion scenes. Cold
++	 * rows following bypass or overlay invalidation are never misses. */
++	if ((!(mode & 4) || testPhase==2 || now>second*150) && compared>=600 && kept*10<compared) {
+ 		bypass=4;
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9e1dbe7..f35711e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1671,7 +1671,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 	frame.swap = fSwapTime;
+ 	tl_write = tl_copy = 0;
+ 	SagitPace::loads = SagitPace::writes = SagitPace::blit = SagitPace::stripes = 0;
+-	SagitPace::waitFence = SagitPace::kept = SagitPace::scanned = 0;
++	SagitPace::waitFence = SagitPace::kept = SagitPace::scanned = SagitPace::compared = 0;
+ 
+ 	if (fScaled && !fGpuTried && sweet_gpu_ready()) {
+ 		fGpuTried = true;
+-- 
+2.53.0
+
