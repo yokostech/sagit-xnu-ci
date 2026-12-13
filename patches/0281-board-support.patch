@@ -1,0 +1,247 @@
+From 0cd2a3bd1db072ec45f426ae6fc87e7a11914f37 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:18:44 +0100
+Subject: [PATCH] Skip unchanged logical rows and replay a private frame for
+ paired redraw measurements
+
+---
+ iokit/Kernel/arm/SagitPace.h          | 44 +++++++++++++++-
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 75 ++++++++++++++++++++++++---
+ 2 files changed, 109 insertions(+), 10 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SagitPace.h b/iokit/Kernel/arm/SagitPace.h
+index e286307..71a15cc 100644
+--- a/iokit/Kernel/arm/SagitPace.h
++++ b/iokit/Kernel/arm/SagitPace.h
+@@ -6,8 +6,12 @@ static unsigned mode;
+ static uint64_t second, lastTouch, lastLight, tick, late, worst, missed, delivered;
+ static uint32_t contact, session;
+ static uint64_t begin, loads, writes, blit, stripes, waitFence, kept, scanned;
+-static uint32_t testPhase, testFrames;
+-static uint64_t testExpiry;
++static uint32_t testPhase;
++static uint64_t testLast;
++static const unsigned RowBytes = 750*4, MirrorSize = RowBytes*1334;
++static uint8_t *mirror, *snapshot;
++static bool valid[1334];
++static unsigned bypass, stripRows;
+ static bool forcing;
+ struct Sample {
+ 	unsigned gap, beginEnd, queue, load, scale, write, fence, strip, next, skip, wake;
+@@ -118,6 +122,42 @@ static void clockNote(uint64_t now, uint64_t deadline, uint64_t skips)
+ 	store64(&delivered,read64(&delivered)+1);
+ 	store64(&tick,now);
+ }
++static void invalidate()
++{
++	if (mirror) { bzero(valid,sizeof(valid)); }
++}
++/* Compare after loading into cacheable scratch. Never read WC panel RAM.
++ * Only whole source rows establish validity. A partial damage rect can
++ * update an already valid row but never validate its untouched remainder. */
++static bool unchanged(unsigned y, unsigned start, unsigned width, const uint8_t *src)
++{
++	if (!mirror || y>=1334 || start>=750 || width>750-start || (forcing && !testPhase)) { return false; }
++	if (!forcing && bypass) { valid[y]=false; return false; }
++	uint8_t *dst = mirror + RowBytes*y + 4*start;
++	scanned++;
++	if (valid[y] && !memcmp(dst,src,4*width)) {
++		kept++;
++		return true;
++	}
++	memcpy(dst,src,4*width);
++	if (width==750) { valid[y]=true; }
++	return false;
++}
++static void adapt(uint64_t now)
++{
++	if (!mirror || forcing) { return; }
++	if (bypass) { bypass--; return; }
++	/* Leave the mirror populated until the self-test, then stop
++	 * maintaining it for four frames during full-motion scenes. */
++	if ((!(mode & 4) || testPhase==2 || now>second*150) && scanned>=600 && kept*10<scanned) {
++		bypass=4;
++	}
++}
++static bool testWindow(uint64_t now)
++{
++	return (mode & 4) && snapshot && now>=second*60 && now<second*150 &&
++	    __atomic_load_n(&testPhase,__ATOMIC_ACQUIRE)<2 && !active(now);
++}
+ static void lines(char (*out)[68])
+ {
+ 	report(all,"TOUCH",out[0],out[1],out[2]);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 75832ba..46365dd 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -180,6 +180,7 @@ public:
+ 	void vsyncDeliver(uint64_t t);
+ 	static void scanFired(OSObject *, IOInterruptEventSource *, int);
+ 	void presentPending(void);
++	void benchFrame(void);
+ 	void redraw(void);
+ 	void overlay(const char *const *lines, uint32_t count);
+ 	void overlayCompact(const char *const *lines, uint32_t count);
+@@ -802,10 +803,11 @@ AppleCLCD::start(IOService *provider)
+ 	fLock = IOLockAlloc();
+ 	fPresentLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+-	uint32_t timeline = 0;
++	uint32_t timeline = 0, pacing = 0;
++	(void)PE_parse_boot_argn("sagit_pace", &pacing, sizeof(pacing));
+ 	tl_on = PE_parse_boot_argn("sagit_tl", &timeline, sizeof(timeline)) && timeline == 1;
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA,
+-	    tl_on && fScaled && fShadow != NULL && sweet_fbcon_inherited());
++	    (tl_on || (fast_cpu && pacing == 7)) && fScaled && fShadow != NULL && sweet_fbcon_inherited());
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fPresentLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+@@ -831,10 +833,15 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_vsync_hz", &vhz, sizeof(vhz));
+ 	sweet_fb_vsync_us = 1000000 / MAX(vhz, 10u);
+ 	scanStart();
+-	uint32_t pacing = 0;
+ 	if (sweet_fbcon_inherited() && fScaled && !scan.mask && vhz == 60 &&
+-	    PE_parse_boot_argn("sagit_pace", &pacing, sizeof(pacing)) && pacing > 0 && pacing <= 7) {
++	    (pacing == 1 || pacing == 3 || pacing == 7)) {
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC, &SagitPace::second);
++		if (fast_cpu && pacing == 7) {
++			SagitPace::mirror = (uint8_t *)IOMallocData(SagitPace::MirrorSize);
++			if (SagitPace::mirror) {
++				SagitPace::snapshot = (uint8_t *)IOMallocData(SagitPace::MirrorSize);
++			}
++		}
+ 		SagitPace::mode = pacing;
+ 	}
+ 	thread_t clockThread;
+@@ -990,17 +997,24 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 	for (uint32_t i = 0; !fast && i < n; i++) {
+ 		fXmap[i] = ((x0 + i) * lw / fPanelW - (uint32_t)dx) * 4;
+ 	}
++	bool compare = fast && SagitPace::mirror && sagit_dim == 256 && !sagit_overlay_rows &&
++	    fHeight == 1334 && fPanelH == 1920;
++	if (!compare || SagitPace::stripRows != strip_n) { SagitPace::invalidate(); }
++	SagitPace::stripRows = strip_n;
++	bool same = false;
+ 	int32_t last = -1;
+ 	for (uint32_t y = y0; y < y1; y++) {
+ 		int32_t ly = (int32_t)(y * lh / fPanelH) - dy;
+ 		if (ly != last) {
+ 			uint64_t loadAt = (tl_on || SagitPace::mode) ? mach_absolute_time() : 0;
+ 			memcpy(fRow, (const void *)(src + (uint64_t)(sy + ly) * bpr + (uint64_t)sx * 4), (size_t)w * 4);
++			same = compare && SagitPace::unchanged((unsigned)(ly+dy),(unsigned)dx,(unsigned)w,fRow);
+ 			if (loadAt) {
+-			uint64_t cost = mach_absolute_time() - loadAt;
+-			tl_copy += cost;
+-			SagitPace::loads += cost;
+-		}
++				uint64_t cost = mach_absolute_time() - loadAt;
++				tl_copy += cost;
++				SagitPace::loads += cost;
++			}
++			if (same) { last = ly; continue; }
+ 			uint32_t dim = sagit_dim;
+ 			for (int32_t k = 0; dim < 256 && k < w; k++) {
+ 				uint32_t p = ((const uint32_t *)fRow)[k];
+@@ -1033,6 +1047,7 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 			}
+ 			last = ly;
+ 		}
++		if (same) { continue; }
+ 		uint64_t writeAt = (tl_on || SagitPace::mode) ? mach_absolute_time() : 0;
+ 		memcpy((void *)(fPanel + (uint64_t)y * fPanelStride + (uint64_t)x0 * fPanelBpp), fOut, (size_t)n * fPanelBpp);
+ 		if (writeAt) {
+@@ -1251,6 +1266,7 @@ AppleCLCD::vsyncDeliver(uint64_t now)
+ 	IOLockLock(fb->fLock);
+ 	if (SagitPace::mode & 2) {
+ 		fb->fPermit = true;
++		fb->fBenchPending = !fb->fBlanked && !fb->fDirty && SagitPace::testWindow(now);
+ 		if (fb->fDirty || fb->fBenchPending) { IOLockWakeup(fb->fLock, &fb->fDirty, true); }
+ 	}
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+@@ -1350,6 +1366,8 @@ AppleCLCD::presenter(void *arg, __unused wait_result_t wr)
+ 		IOLockLock(fb->fPresentLock);
+ 		if (fb->fDirty && !fb->fBlanked) {
+ 			fb->presentPending();
++		} else if (!fb->fBlanked) {
++			fb->benchFrame();
+ 		}
+ 		IOLockUnlock(fb->fPresentLock);
+ 		IOLockLock(fb->fLock);
+@@ -1373,10 +1391,48 @@ AppleCLCD::presentPending(void)
+ 		uint64_t end = mach_absolute_time();
+ 		sweet_fb_stat_present_abs += end - t0;
+ 		SagitPace::record(fSwapTime, t0, end);
++		SagitPace::adapt(end);
+ 		__atomic_add_fetch(&sweet_fb_stat_presents, 1, __ATOMIC_RELAXED);
+ 	}
+ }
+ 
++/* fPresentLock held. Replay from CPU-owned logical pixels only. Never
++ * retain a client buffer, invent a swap, submit HID or count test redraws
++ * as iOS frames. Real damage and touch always take precedence. */
++void
++AppleCLCD::benchFrame(void)
++{
++	using namespace SagitPace;
++	uint64_t now = mach_absolute_time();
++	if (!testWindow(now) || fGpu || !fConsolePaused || sagit_overlay_rows || strip_n != 2 ||
++	    sagit_dim != 256 || fBlanked || !mirror || !fast_cpu) { return; }
++	unsigned visible = ((1920u-48u-1u)*1334u/1920u)+1u;
++	for (unsigned i=0;i<visible;i++) { if (!valid[i]) { return; } }
++	/* Refresh the private input only when iOS actually changed. */
++	static uint64_t captured;
++	if (!captured || captured != fLastPresent) {
++		memcpy(snapshot,mirror,visible*RowBytes);
++		captured = fLastPresent;
++	}
++	uint64_t start = mach_absolute_time();
++	forcing = true;
++	blitScaled((uintptr_t)snapshot,RowBytes,0,0,0,0,750,1334);
++	sweet_fbcon_kick(true);
++	forcing = false;
++	uint64_t end = mach_absolute_time();
++	unsigned phase = testPhase;
++	Summary &result = test[phase];
++	uint64_t prev = testLast ? testLast : read64(&tick);
++	unsigned interval = prev && end>prev ? us(end-prev) : 0;
++	add(result,interval,us(end-start));
++	testLast = end;
++	if (result.n == 300) {
++		IOLog("SAGIT TEST phase %u: 300 forced, %u.%u/s peak %u us, copy %u us\n",
++		    phase,result.fps10/10,result.fps10%10,result.peak,(unsigned)(result.copy/300));
++		__atomic_store_n(&testPhase,phase+1,__ATOMIC_RELEASE);
++	}
++}
++
+ void
+ AppleCLCD::redraw(void)
+ {
+@@ -1421,6 +1477,7 @@ AppleCLCD::overlay(const char *const *lines, uint32_t count)
+ 		strip_n = 0;
+ 		stripRestore();                 /* the compact strip goes while the full overlay shows */
+ 		sagit_overlay_rows = height;
++		SagitPace::invalidate();
+ 		if (restore) {
+ 			redraw();
+ 		}
+@@ -1523,6 +1580,7 @@ AppleCLCD::overlayCompact(const char *const *lines, uint32_t count)
+ 		strip_full_next = true;
+ 	}
+ 	stripRestore();
++	if (strip_n != count) { SagitPace::invalidate(); }
+ 	if (fast_strip_valid && count < 2) { strip_full_next = true; }
+ 	fast_strip_valid = false;
+ 	strip_n = MIN(count, STRIP_ROWS);
+@@ -1575,6 +1633,7 @@ AppleCLCD::setPower(bool on)
+ 		return;
+ 	}
+ 	fBlanked = !on;
++	SagitPace::invalidate();
+ 	fast_strip_valid = false;
+ 	if (!on) {
+ 		scanRestore(0);
+-- 
+2.53.0
+

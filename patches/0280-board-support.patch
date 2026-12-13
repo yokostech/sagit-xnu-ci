@@ -1,0 +1,229 @@
+From 7feb221a4fbcddf4e7541ffebe103f4379258036 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:14:37 +0100
+Subject: [PATCH] Pace display callbacks and presentation by absolute deadlines
+ and preserve touch phase
+
+---
+ bsd/dev/sweet_perf.c                  | 13 +++++++-
+ bsd/dev/sweet_touch.c                 | 29 ++++++++++++++++--
+ iokit/Kernel/arm/SagitPace.h          |  9 ++++++
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 43 +++++++++++++++++++++++++--
+ 4 files changed, 87 insertions(+), 7 deletions(-)
+
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 3b65891..9945772 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -795,6 +795,17 @@ ov_compact(const char *extra2)
+ 	sagit_overlay_compact(lines, n);
+ }
+ 
++void sagit_frame_sleep(uint64_t deadline);
++void
++sagit_frame_sleep(uint64_t deadline)
++{
++	static unsigned channel;
++	if (assert_wait_deadline_with_leeway((event_t)&channel, THREAD_UNINT,
++	    TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0) == THREAD_WAITING) {
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
+ extern unsigned sagit_online_idle(uint64_t idle[4]);
+ extern bool sagit_pace_lines(char (*out)[68]);
+ static char pace_rows[12][68];
+@@ -829,7 +840,7 @@ pace_update(void)
+ 		snprintf(pace_rows[11],68,"CPU ms/s backboardd %u SpringBoard %u",
+ 		    (unsigned)(bb*1000/MAX(span,1ull)),(unsigned)(sb*1000/MAX(span,1ull)));
+ 	} else {
+-		top_gen = 1;
++		top_gen = 2;
+ 		proc_iterate(PROC_ALLPROCLIST, top_visit, NULL, NULL, NULL);
+ 		strlcpy(pace_rows[11], "CPU sampling", 68);
+ 	}
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 4741019..212f809 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -584,7 +584,15 @@ uint32_t sweet_touch_moves;     /* finger positions sent to iOS (SWEET PERF) */
+  * and SpringBoard more CPU than a frame shows (0182i).
+  */
+ extern void sagit_pace_touch(bool down);
+-static uint64_t touch_move_gap, touch_move_last;
++static uint64_t touch_move_gap, touch_move_last, touch_fast_until;
++static bool touch_paced;
++static uint64_t
++touch_phase(uint64_t last, uint64_t now, uint64_t step)
++{
++	/* A 10 ms poll and a 16.67 ms minimum used to quantize motion
++	 * to every other poll. Carry phase across small overruns. */
++	return step && now >= last && now-last >= step && now-last < 2*step ? last+step : now;
++}
+ static int touch_sent_x[TOUCH_MAX], touch_sent_y[TOUCH_MAX];
+ 
+ static void
+@@ -606,7 +614,7 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ 				sweet_hid_touch((int)id, 1, x[id], y[id]);
+ 				touch_sent_x[id] = x[id];
+ 				touch_sent_y[id] = y[id];
+-				touch_move_last = now;
++				touch_move_last = touch_paced && !down ? touch_phase(touch_move_last, now, touch_move_gap) : now;
+ 				sweet_touch_moves++;
+ 				if (down || (id == 0 && now - move_logged >= log_gap)) {
+ 					sagit_input_note("F12 slot %u %s %d,%d active %03x", id,
+@@ -633,6 +641,9 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ 			}
+ 		}
+ 	}
++	if (touch_paced && (mask || st.active)) {
++		clock_interval_to_deadline(500, NSEC_PER_MSEC, &touch_fast_until);
++	}
+ 	st.active = mask;
+ }
+ 
+@@ -987,6 +998,9 @@ found:
+ 	if (sagit_touch) {
+ 		printf("SAGIT TOUCH: RESULT: TOUCH CHIP FOUND. Touch the screen.\n");
+ 	}
++	uint32_t pace = 0;
++	touch_paced = sagit_touch && PE_parse_boot_argn("sagit_pace", &pace, sizeof(pace)) &&
++	    pace <= 7 && (pace & 2);
+ 	uint32_t hz = 60;
+ 	(void)PE_parse_boot_argn("sweettouchhz", &hz, sizeof(hz));
+ 	if (hz) {
+@@ -1035,7 +1049,16 @@ found:
+ 				touch_irq_others = 2000;
+ 				printf("SWEET TOUCH: summary interrupt held by another pin (%u interrupts): polling\n", touch_irqs);
+ 			}
+-			touch_wait(10);
++			if (touch_paced && mach_absolute_time() < touch_fast_until) {
++				uint64_t deadline;
++				clock_interval_to_deadline(4, NSEC_PER_MSEC, &deadline);
++				if (assert_wait_deadline_with_leeway((event_t)&touch_sleep_chan, THREAD_UNINT,
++				    TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0) == THREAD_WAITING) {
++					thread_block(THREAD_CONTINUE_NULL);
++				}
++			} else {
++				touch_wait(10);
++			}
+ 		}
+ 	}
+ out:
+diff --git a/iokit/Kernel/arm/SagitPace.h b/iokit/Kernel/arm/SagitPace.h
+index 036c606..e286307 100644
+--- a/iokit/Kernel/arm/SagitPace.h
++++ b/iokit/Kernel/arm/SagitPace.h
+@@ -100,6 +100,15 @@ static void record(uint64_t swap, uint64_t enter, uint64_t end)
+ 	if (lit && end >= lit && end-lit < second/6) { light.put(s); }
+ 	else { move.put(s); }
+ }
++/* Absolute phase. Skip missed deadlines instead of sending a catch-up
++ * burst. 19.2 MHz gives an integral 320000 ticks per period. */
++static uint64_t advanceClock(uint64_t now, uint64_t due, uint64_t period, uint64_t &skipped)
++{
++	skipped = now > due ? (now-due)/period : 0;
++	uint64_t next = due + (skipped+1)*period;
++	if (next-now < period/2) { next += period; skipped++; }
++	return next;
++}
+ static void clockNote(uint64_t now, uint64_t deadline, uint64_t skips)
+ {
+ 	uint64_t lag = now > deadline ? now-deadline : 0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9682c69..75832ba 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -124,6 +124,8 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static void presenter(void *arg, wait_result_t wr);
++	static void beat(void *arg, wait_result_t wr);
++	bool fPermit, fBenchPending;
+ 
+ public:
+ 	uint64_t      fPhys;
+@@ -835,7 +837,14 @@ AppleCLCD::start(IOService *provider)
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC, &SagitPace::second);
+ 		SagitPace::mode = pacing;
+ 	}
+-	fVsync->setTimeoutUS(sweet_fb_vsync_us);
++	thread_t clockThread;
++	if ((SagitPace::mode & 2) && SagitPace::second >= 60 &&
++	    kernel_thread_start(&AppleCLCD::beat, this, &clockThread) == KERN_SUCCESS) {
++		thread_deallocate(clockThread);
++	} else {
++		SagitPace::mode &= 1;
++		fVsync->setTimeoutUS(sweet_fb_vsync_us);
++	}
+ 	thread_t pt;
+ 	if (kernel_thread_start(&AppleCLCD::presenter, this, &pt) != KERN_SUCCESS) {
+ 		IOLog("SWEET FB: no presenter thread\n");
+@@ -1192,11 +1201,33 @@ AppleCLCD::gpuLayer(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t
+ 	return sweet_gpu_quad(&q) == 0;
+ }
+ 
++extern "C" void sagit_frame_sleep(uint64_t deadline);
++void
++AppleCLCD::beat(void *arg, __unused wait_result_t wr)
++{
++	AppleCLCD *fb = (AppleCLCD *)arg;
++	uint64_t period = SagitPace::second / 60;
++	uint64_t due = mach_absolute_time() + period;
++	for (;;) {
++		uint64_t now = mach_absolute_time();
++		if (now < due) { sagit_frame_sleep(due); continue; }
++		uint64_t skipped;
++		uint64_t next = SagitPace::advanceClock(now, due, period, skipped);
++		SagitPace::clockNote(now, due, skipped);
++		due = next;
++		fb->vsyncDeliver(now);
++	}
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = mach_absolute_time();
++	if (SagitPace::mode == 1) {
++		uint64_t prev = SagitPace::read64(&SagitPace::tick);
++		SagitPace::clockNote(now, prev ? prev + SagitPace::second/60 : now, 0);
++	}
+ 	fb->scanWatch(now);
+ 	if (!scan.lastSent || (now > scan.lastSent && scan_ns(now - scan.lastSent) >= sweet_fb_vsync_us * 750ull)) {
+ 		fb->vsyncDeliver(now);
+@@ -1218,6 +1249,10 @@ AppleCLCD::vsyncDeliver(uint64_t now)
+ 	};
+ 
+ 	IOLockLock(fb->fLock);
++	if (SagitPace::mode & 2) {
++		fb->fPermit = true;
++		if (fb->fDirty || fb->fBenchPending) { IOLockWakeup(fb->fLock, &fb->fDirty, true); }
++	}
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+@@ -1300,15 +1335,17 @@ AppleCLCD::presenter(void *arg, __unused wait_result_t wr)
+ 	IOLockLock(fb->fLock);
+ 	for (;;) {
+ 		/* blanked: setPower(true) presents what is pending */
+-		if (!fb->fDirty || fb->fBlanked) {
++		if ((!fb->fDirty && !fb->fBenchPending) || fb->fBlanked ||
++		    ((SagitPace::mode & 2) && !fb->fPermit)) {
+ 			IOLockSleep(fb->fLock, &fb->fDirty, THREAD_UNINT);
+ 			continue;
+ 		}
+ 		uint64_t due = fb->fLastPresent + fb->fMinAbs;
+-		if (mach_absolute_time() < due) {
++		if (!(SagitPace::mode & 2) && mach_absolute_time() < due) {
+ 			IOLockSleepDeadline(fb->fLock, &fb->fDirty, due, THREAD_UNINT);
+ 			continue;
+ 		}
++		fb->fPermit = false;
+ 		IOLockUnlock(fb->fLock);
+ 		IOLockLock(fb->fPresentLock);
+ 		if (fb->fDirty && !fb->fBlanked) {
+-- 
+2.53.0
+

@@ -1,0 +1,475 @@
+From 34671119521a3b2778fd2ba2faa2f685856ad7d7 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:13:01 +0100
+Subject: [PATCH] Track active display gaps, brightness windows and process and
+ processor time
+
+---
+ bsd/dev/sweet_perf.c                  |  52 +++++++++-
+ bsd/dev/sweet_touch.c                 |   2 +
+ iokit/Kernel/arm/SagitPace.h          | 136 ++++++++++++++++++++++++++
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  63 ++++++++++--
+ osfmk/kern/processor.c                |  18 ++++
+ 5 files changed, 261 insertions(+), 10 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitPace.h
+
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 4141e43..3b65891 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -795,6 +795,52 @@ ov_compact(const char *extra2)
+ 	sagit_overlay_compact(lines, n);
+ }
+ 
++extern unsigned sagit_online_idle(uint64_t idle[4]);
++extern bool sagit_pace_lines(char (*out)[68]);
++static char pace_rows[12][68];
++static bool pace_valid;
++static void
++pace_update(void)
++{
++	static uint64_t previous, last[4];
++	static unsigned prev_mask, iteration;
++	if (!sagit_pace_lines(pace_rows)) { return; }
++	uint64_t now = mach_absolute_time(), idle[4] = {0};
++	unsigned mask = sagit_online_idle(idle), pct[4];
++	for (unsigned i = 0; i < 4; i++) {
++		pct[i] = (mask & prev_mask & (1u<<i)) && now > previous && idle[i] >= last[i] ?
++		    (unsigned)MIN(100ull, (idle[i]-last[i])*100/(now-previous)) : 101;
++		last[i] = idle[i];
++	}
++	bool capped = false;
++	uint32_t mhz = sagit_cpu_mhz(&capped);
++	snprintf(pace_rows[10],68,"Gold%u%s on%x allow%d idle %u/%u/%u/%u%% Silver off",
++	    mhz, capped ? "c" : "", mask, sagit_temp_cores, pct[0],pct[1],pct[2],pct[3]);
++	if (previous && now > previous) {
++		uint64_t span = perf_ns(now-previous);
++		uint64_t bb=0, sb=0;
++		top_gen++;
++		proc_iterate(PROC_ALLPROCLIST, top_visit, NULL, NULL, NULL);
++		for (unsigned i=0; i<TOP_SLOTS; i++) {
++			if (top_tab[i].gen != top_gen) { continue; }
++			if (!strcmp(top_tab[i].name,"backboardd")) { bb += top_tab[i].delta; }
++			if (!strcmp(top_tab[i].name,"SpringBoard")) { sb += top_tab[i].delta; }
++		}
++		snprintf(pace_rows[11],68,"CPU ms/s backboardd %u SpringBoard %u",
++		    (unsigned)(bb*1000/MAX(span,1ull)),(unsigned)(sb*1000/MAX(span,1ull)));
++	} else {
++		top_gen = 1;
++		proc_iterate(PROC_ALLPROCLIST, top_visit, NULL, NULL, NULL);
++		strlcpy(pace_rows[11], "CPU sampling", 68);
++	}
++	previous = now;
++	prev_mask = mask;
++	pace_valid = true;
++	if (++iteration % 5 == 0) {
++		for (unsigned i=0; i<12; i++) { printf("SAGIT %s\n",pace_rows[i]); }
++	}
++}
++
+ static void sagit_input_overlay_full(void);
+ 
+ static void
+@@ -821,12 +867,15 @@ sagit_input_overlay_full(void)
+ 	/* Owner, 2026-12-10 (Job 1): the renderer rows of the last live second, shown frozen after a life ends. */
+ 	static char keep_frame[68], keep_sub[68], keep_dyl[3][68];
+ 	static unsigned keep_dyl_n;
+-	const char *rows[INPUT_ROWS + 52];
++	const char *rows[INPUT_ROWS + 64];
+ 	char raster[68];
+ 	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1], heat[OV_COLS + 1], wlan[OV_COLS + 1];
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
++	if (pace_valid) {
++		for (unsigned i=0; i<12; i++) { rows[offset++]=pace_rows[i]; }
++	}
+ 	if (sagit_hwdiag) {
+ 		uint32_t state = sagit_center_snapshot(), wires = sagit_center_wiring_snapshot();
+ 		sagit_gpu_diag_lines(registry, probe, sizeof(registry));
+@@ -996,6 +1045,7 @@ sagit_top_thread(void *arg, wait_result_t result)
+ 	(void)PE_parse_boot_argn("sagit_overlay", &overlay, sizeof(overlay));
+ 	if (overlay == 2 || sagit_hwdiag) {
+ 		for (;;) {
++			pace_update();
+ 			sagit_input_overlay();
+ 			perf_wait(1);
+ 		}
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 8d03df7..4741019 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -583,6 +583,7 @@ uint32_t sweet_touch_moves;     /* finger positions sent to iOS (SWEET PERF) */
+  * ~114 Hz while dragging, and each event costs backboardd's HID pipeline
+  * and SpringBoard more CPU than a frame shows (0182i).
+  */
++extern void sagit_pace_touch(bool down);
+ static uint64_t touch_move_gap, touch_move_last;
+ static int touch_sent_x[TOUCH_MAX], touch_sent_y[TOUCH_MAX];
+ 
+@@ -595,6 +596,7 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ 	if (!log_gap) {
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC / 4, &log_gap);
+ 	}
++	if (sagit_touch && (mask || st.active)) { sagit_pace_touch(mask != 0); }
+ 	bool move_ok = now - touch_move_last >= touch_move_gap;
+ 	for (unsigned id = 0; id < TOUCH_MAX; ++id) {
+ 		uint32_t bit = 1u << id;
+diff --git a/iokit/Kernel/arm/SagitPace.h b/iokit/Kernel/arm/SagitPace.h
+new file mode 100644
+index 0000000..036c606
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitPace.h
+@@ -0,0 +1,136 @@
++/* Included by SweetFramebuffer.cpp. Times use absolute ticks until the
++ * reporting boundary. One presenter, with history protected by fPresentLock.
++ * The two input hooks publish only scalar timestamps. */
++namespace SagitPace {
++static unsigned mode;
++static uint64_t second, lastTouch, lastLight, tick, late, worst, missed, delivered;
++static uint32_t contact, session;
++static uint64_t begin, loads, writes, blit, stripes, waitFence, kept, scanned;
++static uint32_t testPhase, testFrames;
++static uint64_t testExpiry;
++static bool forcing;
++struct Sample {
++	unsigned gap, beginEnd, queue, load, scale, write, fence, strip, next, skip, wake;
++};
++struct Window {
++	Sample samples[120];
++	unsigned n, index;
++	void put(Sample s) {
++		samples[index] = s;
++		index = (index + 1) % 120;
++		if (n < 120) { n++; }
++	}
++};
++static Window move, light, all;
++struct Summary {
++	unsigned n, bins[4], peak, low, fps10;
++	uint64_t total, copy;
++};
++static Summary test[2];
++static uint64_t read64(const uint64_t *v) { return __atomic_load_n(v, __ATOMIC_RELAXED); }
++static void store64(uint64_t *v, uint64_t t) { __atomic_store_n(v, t, __ATOMIC_RELAXED); }
++static unsigned us(uint64_t dt) { return (unsigned)MIN(tl_us(dt), 60000000ull); }
++static bool active(uint64_t now)
++{
++	uint64_t t = read64(&lastTouch);
++	return __atomic_load_n(&contact, __ATOMIC_RELAXED) || (t && now >= t && now - t < second / 2);
++}
++static unsigned bucket(unsigned gap)
++{
++	return gap <= 20000 ? 0 : gap <= 34000 ? 1 : gap <= 50000 ? 2 : 3;
++}
++static void add(Summary &s, unsigned gap, unsigned copy)
++{
++	s.n++;
++	s.bins[bucket(gap)]++;
++	s.peak = MAX(s.peak, gap);
++	s.total += gap;
++	s.copy += copy;
++	if (s.total) { s.fps10 = (unsigned)(10000000ull * s.n / s.total); }
++}
++static void report(const Window &w, const char *tag, char *line, char *hist, char *stage)
++{
++	Summary s = {};
++	uint64_t be=0, q=0, l=0, x=0, wr=0, f=0, z=0, idle=0, skip=0;
++	unsigned runner=0, wake=0, pairs=0;
++	for (unsigned i = 0; i < w.n; i++) {
++		const Sample &a = w.samples[i];
++		runner = MAX(runner, MIN(s.peak, a.gap));
++		add(s, a.gap, a.load+a.scale+a.write);
++		if (a.beginEnd) { be += a.beginEnd; pairs++; }
++		q += a.queue; l += a.load; x += a.scale; wr += a.write;
++		f += a.fence; z += a.strip; idle += a.next; skip += a.skip; wake = MAX(wake,a.wake);
++	}
++	/* Mean of the slowest ceil(1%) gaps, not the instantaneous minimum. */
++	unsigned tail = s.n > 100 ? (s.peak + runner) / 2 : s.peak;
++	s.low = tail ? 1000000 / tail : 0;
++	unsigned n = MAX(1u, s.n);
++	snprintf(line,68,"%s n%u %u.%ufps low%u max%ums copy%uus late%u",tag,s.n,
++	    s.fps10/10,s.fps10%10,s.low,s.peak/1000,(unsigned)(s.copy/n),wake);
++	if (hist) {
++		snprintf(hist,68,"GAPS <=20/34/50/>50 %u/%u/%u/%u skip%u%%",
++		    s.bins[0],s.bins[1],s.bins[2],s.bins[3],(unsigned)(skip/n));
++	}
++	if (stage) {
++		snprintf(stage,68,"us BE%u Q%u L%u X%u W%u F%u S%u N%u",
++		    (unsigned)(be/MAX(pairs,1u)),(unsigned)(q/n),(unsigned)(l/n),(unsigned)(x/n),
++		    (unsigned)(wr/n),(unsigned)(f/n),(unsigned)(z/n),(unsigned)(idle/n));
++	}
++}
++static uint64_t lastEnd, lastSwap;
++static unsigned lastSession;
++static void record(uint64_t swap, uint64_t enter, uint64_t end)
++{
++	if (!mode || forcing || !swap || swap == lastSwap || enter < swap || end < enter) { return; }
++	uint64_t prev = lastEnd;
++	lastSwap = swap;
++	lastEnd = end;
++	unsigned id = __atomic_load_n(&session, __ATOMIC_RELAXED);
++	bool continuous = id == lastSession;
++	lastSession = id;
++	if (!prev || end <= prev) { return; }
++	uint64_t lit = read64(&lastLight);
++	unsigned gap = us(end-prev);
++	Sample s = {gap, begin && swap > begin ? us(swap-begin) : 0, us(enter-swap),
++	    us(loads), blit > loads + writes ? us(blit-loads-writes) : 0, us(writes), us(waitFence),
++	    us(stripes), swap > prev ? us(swap-prev) : 0,
++	    scanned ? (unsigned)(100 * kept / scanned) : 0, us(read64(&late))};
++	if (!continuous || !active(end)) { return; }
++	all.put(s);
++	if (lit && end >= lit && end-lit < second/6) { light.put(s); }
++	else { move.put(s); }
++}
++static void clockNote(uint64_t now, uint64_t deadline, uint64_t skips)
++{
++	uint64_t lag = now > deadline ? now-deadline : 0;
++	store64(&late,lag);
++	if (lag > read64(&worst)) { store64(&worst,lag); }
++	store64(&missed, read64(&missed)+skips);
++	store64(&delivered,read64(&delivered)+1);
++	store64(&tick,now);
++}
++static void lines(char (*out)[68])
++{
++	report(all,"TOUCH",out[0],out[1],out[2]);
++	report(move,"OTHER",out[3],NULL,out[4]);
++	report(light,"LIGHT",out[5],NULL,out[6]);
++	unsigned high = us(__atomic_exchange_n(&worst,0ull,__ATOMIC_RELAXED));
++	snprintf(out[7],68,"CLOCK %s ticks%u miss%u late%u peak%uus",mode & 2 ? "abs60" : "timer",
++	    (unsigned)read64(&delivered),(unsigned)read64(&missed),us(read64(&late)),high);
++	for (unsigned i=0;i<2;i++) {
++		Summary &s = test[i];
++		snprintf(out[8+i],68,"TEST %s %u/300 %u.%ufps max%ums copy%uus",i?"new":"prev",s.n,
++		    s.fps10/10,s.fps10%10,s.peak/1000,(unsigned)(s.copy/MAX(1u,s.n)));
++	}
++}
++}
++extern "C" void
++sagit_pace_touch(bool down)
++{
++	using namespace SagitPace;
++	if (!mode) { return; }
++	uint64_t now = mach_absolute_time();
++	if (down && !active(now)) { __atomic_add_fetch(&session,1u,__ATOMIC_RELAXED); }
++	store64(&lastTouch,now);
++	__atomic_store_n(&contact,down ? 1u : 0u,__ATOMIC_RELAXED);
++}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9d35661..9682c69 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -137,7 +137,7 @@ public:
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
+-	uint64_t fSwapTime, fPendingTime;
++	uint64_t fSwapTime, fPendingTime, fPendingBegin;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
+ 	IOLock       *fPresentLock;     /* swaps and panel copies, in order */
+@@ -168,7 +168,7 @@ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+-	void swap(const uint8_t *rec);
++	void swap(const uint8_t *rec, uint64_t started);
+ 	bool present(const uint8_t *rec);
+ 	void scanStart(void);
+ 	void scanRestore(unsigned error);
+@@ -226,6 +226,7 @@ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+  *   2  the two backlight level registers (bsd/dev/sagit_wled.c), nothing else in the PMIC
+  */
+ static uint32_t sagit_bl;
++static void sagit_light_note(void);
+ static uint32_t sagit_dim = 256;        /* 256: picture as it is */
+ static void sagit_dim_set(uint32_t dim);
+ extern "C" void sagit_wled_sleep(bool sleeping);
+@@ -296,6 +297,7 @@ AppleARMBacklight::apply(uint32_t level)
+ 	if (sagit_bl == 1) {
+ 		sagit_dim_set(64 + level * 192 / SWEET_BL_MAX);         /* a quarter to all of each colour value */
+ 	} else if (sagit_bl == 2) {
++		sagit_light_note();
+ 		ok = sagit_wled_set(16 + level * (4095 - 16) / SWEET_BL_MAX);
+ 	} else {
+ 		ok = sweet_fbcon_dcs(0x51, (uint8_t)level);
+@@ -372,6 +374,7 @@ class IOMobileFramebufferUserClient : public IOUserClient {
+ public:
+ 	AppleCLCD          *fFB;
+ 	task_t              fTask;
++	uint64_t            fBeginAt;
+ 	mach_port_t         fPort;
+ 	io_user_reference_t fFunc[SWEET_FB_NOTIFY_TYPES];
+ 	io_user_reference_t fRefcon[SWEET_FB_NOTIFY_TYPES];
+@@ -492,6 +495,22 @@ renderer_account(uint64_t now, uint64_t draw_ns, bool gpu, bool repeat)
+  * then us and count of glFinish, compile+link, uploads, draws, imports, write-backs, then fallbacks.
+  */
+ #include "SagitTimeline.h"
++#include "SagitPace.h"
++static void
++sagit_light_note(void)
++{
++	if (SagitPace::mode) { SagitPace::store64(&SagitPace::lastLight, mach_absolute_time()); }
++}
++
++extern "C" bool
++sagit_pace_lines(char (*out)[68])
++{
++	if (!SagitPace::mode || !sagit_fb) { return false; }
++	IOLockLock(sagit_fb->fPresentLock);
++	SagitPace::lines(out);
++	IOLockUnlock(sagit_fb->fPresentLock);
++	return true;
++}
+ static uint32_t frame_dylib[16], frame_dylib_n;
+ static uint64_t frame_dylib_at;
+ /* Job 1d (owner, 2026-12-10): after the 64 bytes of counters, up to 3 text rows of 68 bytes. */
+@@ -810,6 +829,12 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_vsync_hz", &vhz, sizeof(vhz));
+ 	sweet_fb_vsync_us = 1000000 / MAX(vhz, 10u);
+ 	scanStart();
++	uint32_t pacing = 0;
++	if (sweet_fbcon_inherited() && fScaled && !scan.mask && vhz == 60 &&
++	    PE_parse_boot_argn("sagit_pace", &pacing, sizeof(pacing)) && pacing > 0 && pacing <= 7) {
++		nanoseconds_to_absolutetime(NSEC_PER_SEC, &SagitPace::second);
++		SagitPace::mode = pacing;
++	}
+ 	fVsync->setTimeoutUS(sweet_fb_vsync_us);
+ 	thread_t pt;
+ 	if (kernel_thread_start(&AppleCLCD::presenter, this, &pt) != KERN_SUCCESS) {
+@@ -960,9 +985,13 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 	for (uint32_t y = y0; y < y1; y++) {
+ 		int32_t ly = (int32_t)(y * lh / fPanelH) - dy;
+ 		if (ly != last) {
+-			uint64_t loadAt = tl_on ? mach_absolute_time() : 0;
++			uint64_t loadAt = (tl_on || SagitPace::mode) ? mach_absolute_time() : 0;
+ 			memcpy(fRow, (const void *)(src + (uint64_t)(sy + ly) * bpr + (uint64_t)sx * 4), (size_t)w * 4);
+-			if (tl_on) { tl_copy += mach_absolute_time() - loadAt; }
++			if (loadAt) {
++			uint64_t cost = mach_absolute_time() - loadAt;
++			tl_copy += cost;
++			SagitPace::loads += cost;
++		}
+ 			uint32_t dim = sagit_dim;
+ 			for (int32_t k = 0; dim < 256 && k < w; k++) {
+ 				uint32_t p = ((const uint32_t *)fRow)[k];
+@@ -995,9 +1024,13 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 			}
+ 			last = ly;
+ 		}
+-		uint64_t writeAt = tl_on ? mach_absolute_time() : 0;
++		uint64_t writeAt = (tl_on || SagitPace::mode) ? mach_absolute_time() : 0;
+ 		memcpy((void *)(fPanel + (uint64_t)y * fPanelStride + (uint64_t)x0 * fPanelBpp), fOut, (size_t)n * fPanelBpp);
+-		if (tl_on) { tl_write += mach_absolute_time() - writeAt; }
++		if (writeAt) {
++			uint64_t cost = mach_absolute_time() - writeAt;
++			tl_write += cost;
++			SagitPace::writes += cost;
++		}
+ 	}
+ }
+ 
+@@ -1239,7 +1272,7 @@ extern "C" void sweet_user_backtrace(const char *tag);
+  * the ~2 ms GPU quad has read it.
+  */
+ void
+-AppleCLCD::swap(const uint8_t *rec)
++AppleCLCD::swap(const uint8_t *rec, uint64_t started)
+ {
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+@@ -1248,6 +1281,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	uint64_t now = mach_absolute_time(), ns;
+ 	absolutetime_to_nanoseconds(now - sweet_fb_last_swap, &ns);
+ 	fPendingTime = now;
++	fPendingBegin = started;
+ 	sweet_fb_last_swap = now;
+ 	if (ns < 200 * NSEC_PER_MSEC) {         /* longer: idle, not a frame gap */
+ 		sweet_fb_stat_gap[ns < 20 * NSEC_PER_MSEC ? 0 : ns < 37 * NSEC_PER_MSEC ? 1 : ns < 54 * NSEC_PER_MSEC ? 2 : 3]++;
+@@ -1292,13 +1326,16 @@ AppleCLCD::presentPending(void)
+ 	uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
+ 	IOLockLock(fLock);
+ 	fSwapTime = fPendingTime;
++	SagitPace::begin = fPendingBegin;
+ 	memcpy(rec, fPending, sizeof(rec));
+ 	fDirty = false;
+ 	IOLockUnlock(fLock);
+ 	uint64_t t0 = mach_absolute_time();
+ 	if (present(rec)) {
+ 		fLastPresent = t0;
+-		sweet_fb_stat_present_abs += mach_absolute_time() - t0;
++		uint64_t end = mach_absolute_time();
++		sweet_fb_stat_present_abs += end - t0;
++		SagitPace::record(fSwapTime, t0, end);
+ 		__atomic_add_fetch(&sweet_fb_stat_presents, 1, __ATOMIC_RELAXED);
+ 	}
+ }
+@@ -1537,6 +1574,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 	frame.enter = entered;
+ 	frame.swap = fSwapTime;
+ 	tl_write = tl_copy = 0;
++	SagitPace::loads = SagitPace::writes = SagitPace::blit = SagitPace::stripes = 0;
++	SagitPace::waitFence = SagitPace::kept = SagitPace::scanned = 0;
+ 
+ 	if (fScaled && !fGpuTried && sweet_gpu_ready()) {
+ 		fGpuTried = true;
+@@ -1785,6 +1824,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 	} else if (sweet_fbcon_inherited()) {
+ 		sweet_fbcon_kick(false); /* Publish CPU writes to firmware scanout. */
+ 	}
++	if (SagitPace::mode) {
++		SagitPace::blit = frame.scale;
++		SagitPace::stripes = frame.strip;
++		SagitPace::waitFence = frame.wait;
++	}
+ 	if (tl_on && copied && sagit_renderer) {
+ 		frame.end = mach_absolute_time();
+ 		frame.kick = frame.end - kickAt;
+@@ -1880,6 +1924,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kSweetFBSwapBegin:
+ 		IOLockLock(fFB->fLock);
+ 		out[0] = ++fFB->fSwapID;
++		if (SagitPace::mode) { __atomic_store_n(&fBeginAt, mach_absolute_time(), __ATOMIC_RELAXED); }
+ 		IOLockUnlock(fFB->fLock);
+ 		outCount = 1;
+ 		break;
+@@ -1891,7 +1936,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			break;
+ 		}
+ 		memcpy(rec, args->structureInput, sizeof(rec));
+-		fFB->swap(rec);
++		fFB->swap(rec, SagitPace::mode ? __atomic_exchange_n(&fBeginAt, 0ull, __ATOMIC_RELAXED) : 0);
+ 		break;
+ 	}
+ 	case kSweetFBGetID:
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index aad9f3b..0a88dc4 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1728,3 +1728,21 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
+ }
+ 
+ #endif /* defined(__arm64__) */
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* Same accounting as PROCESSOR_CPU_LOAD_INFO. No PMU or idle-state writes. */
++unsigned sagit_online_idle(uint64_t idle[4]);
++unsigned
++sagit_online_idle(uint64_t idle[4])
++{
++	unsigned mask = 0;
++	for (unsigned i = 0; i < 4; i++) {
++		processor_t p = processor_array[i];
++		if (!p || p->state == PROCESSOR_OFF_LINE || p->state == PROCESSOR_PENDING_OFFLINE) { continue; }
++		struct recount_usage use = { 0 };
++		recount_processor_usage(&p->pr_recount, &use, &idle[i]);
++		mask |= 1u << i;
++	}
++	return mask;
++}
++#endif
+-- 
+2.53.0
+

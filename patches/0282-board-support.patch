@@ -1,0 +1,133 @@
+From 854ae12d46af8d27ea4022641fd6a93ae36f645a Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:20:07 +0100
+Subject: [PATCH] Require identified navigation hardware and restore side keys
+ on retirement
+
+---
+ bsd/dev/sagit_fpc.c   | 24 +++++++++++++++---------
+ bsd/dev/sagit_home.h  |  7 +++++++
+ bsd/dev/sweet_touch.c |  9 +++++++++
+ 3 files changed, 31 insertions(+), 9 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 532f448..bc7e5f1 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -1,4 +1,4 @@
+-/* sagit_fpc=1 inventory, 2 signed navigation from FAT, 3 from RAM disk, 4 RAM FPC first. */
++/* sagit_fpc=1 inventory, 2 signed navigation from FAT, 3 from RAM disk, 4 RAM with busy retry. Navigation requires a verified sagit_fp_id (1 FPC, 2 Goodix). */
+ #include <machine/machine_routines.h>
+ #include <libkern/crypto/sha2.h>
+ #include <sys/param.h>
+@@ -271,7 +271,7 @@ static uint32_t appid, sequence;
+ static bool vacant[2];
+ static struct app candidates[2];
+ static struct fat volume;
+-static int nav_mode;
++static int nav_mode, nav_vendor;
+ static char radio_state[68];
+ static bool radio_done;
+ const char *sagit_radio_state(void);
+@@ -282,6 +282,7 @@ sagit_radio_state(void)
+ }
+ int64_t sagit_nav_call(unsigned op, uint32_t id, uint32_t len, uint64_t r[3]);
+ void sagit_home_event(bool center, bool down);
++void sagit_home_retire(void);
+ void sagit_overlay_alert(void);
+ 
+ static bool
+@@ -538,11 +539,10 @@ nav_run(void)
+ 	spi[1] |= 1;
+ 	if (!nav_poll(spi + 1, 1u << 31, 0)) { goto restore; }
+ 	why = "app hash/layout";
+-	for (unsigned attempt = 0; attempt < 2 && !quarantine; attempt++) {
+-		int g = (int)(nav_mode == 4 ? attempt : 1 - attempt);
++	if (!quarantine && (nav_vendor == 1 || nav_vendor == 2)) {
++		int g = nav_vendor - 1;
+ 		nav_detail[0] = 0;
+-		if (!nav_image((unsigned)g)) { continue; }
+-		if (nav_mode == 4 && attempt) { fpc_sleep_ms(50); }
++		if (!nav_image((unsigned)g)) { goto restore; }
+ 		irq[2] = 0; irq[0] = g ? 192 : 1;
+ 		rst[1] = 0; rst[0] = 512; en[1] = 2; en[0] = 512;
+ 		fpc_sleep_ms(5);
+@@ -553,7 +553,7 @@ nav_run(void)
+ 			if (!(en[1] & 2) || !(rst[1] & 2)) {
+ 				rst[1] = 0; fpc_sleep_ms(1); en[1] = 0;
+ 				why = "power/reset latch";
+-				break;
++				goto restore;
+ 			}
+ 		}
+ 		why = "app/sensor";
+@@ -587,7 +587,7 @@ nav_run(void)
+ 				active = down ? active + 1 : 0;
+ 				if (active > 120) { break; }
+ 			}
+-			sagit_home_event(true, false);
++			sagit_home_retire();
+ 			snprintf(result, sizeof(result), "%c stop %u %.18s", g ? 'G' : 'F', count,
+ 			    storm > 32 ? "storm" : active > 120 ? "held" : nav_detail[0] ? nav_detail : fpc_state);
+ 			why = result;
+@@ -597,7 +597,6 @@ nav_run(void)
+ 			appid = 0;
+ 		}
+ 		irq[2] = 0; rst[1] = 0; fpc_sleep_ms(1); en[1] = 0;
+-		if (ready) { break; }
+ 	}
+ restore:
+ 	spi[1] &= ~1u;
+@@ -740,6 +739,13 @@ sagit_fpc_start(void)
+ 	int on = 0;
+ 	(void)PE_parse_boot_argn("sagit_fpc", &on, sizeof(on));
+ 	nav_mode = on;
++	nav_vendor = 0;
++	(void)PE_parse_boot_argn("sagit_fp_id", &nav_vendor, sizeof(nav_vendor));
++	if (on >= 2 && on <= 4 && nav_vendor != 1 && nav_vendor != 2) {
++		fpc_on = true;
++		fpc_status("vendor unknown, side keys");
++		return;
++	}
+ 	fpc_on = on == 1 || on == 2 || on == 3 || on == 4;
+ 	(void)PE_parse_boot_argn("sagit_mba", &mba_probe, sizeof(mba_probe));
+ 	if (!fpc_on && mba_probe != 1) {
+diff --git a/bsd/dev/sagit_home.h b/bsd/dev/sagit_home.h
+index 90f9007..cb3aa99 100644
+--- a/bsd/dev/sagit_home.h
++++ b/bsd/dev/sagit_home.h
+@@ -13,4 +13,11 @@ home_change(struct sagit_home *h, bool center, bool down)
+ 	h->down = down;
+ 	return down;
+ }
++static inline int
++home_retire(struct sagit_home *h)
++{
++	int edge = home_change(h, true, false);
++	h->center = false;
++	return edge;
++}
+ #endif
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 212f809..1a35794 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -414,6 +414,15 @@ sagit_home_event(bool center, bool down)
+ 	lck_mtx_unlock(&home_lock);
+ }
+ 
++void sagit_home_retire(void);
++void
++sagit_home_retire(void)
++{
++	lck_mtx_lock(&home_lock);
++	if (home_retire(&home) == 0) { sweet_hid_key(3, false); }
++	lck_mtx_unlock(&home_lock);
++}
++
+ static int
+ rmi_page(uint8_t page)
+ {
+-- 
+2.53.0
+

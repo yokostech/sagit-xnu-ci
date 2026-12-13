@@ -1,0 +1,91 @@
+From 650fcd064ecafa48968a17f6926b1d36a3a4dc1a Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:20:54 +0100
+Subject: [PATCH] Separate elapsed renderer residual from CPU usage and
+ identify rejected panel layouts
+
+---
+ iokit/Kernel/arm/SagitTimeline.h      |  7 +++++--
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 18 ++++++++++++------
+ 2 files changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SagitTimeline.h b/iokit/Kernel/arm/SagitTimeline.h
+index e64af12..a802afa 100644
+--- a/iokit/Kernel/arm/SagitTimeline.h
++++ b/iokit/Kernel/arm/SagitTimeline.h
+@@ -79,7 +79,9 @@ tl_publish(TLFrame f)
+ 	static unsigned mode;
+ 	static char change[68];
+ 	unsigned next = f.blit ? 3 : f.gpu ? 2 : 1;
+-	if (next != mode && !f.repeat) {
++	static const char *reason; /* text literals only */
++	if (!f.repeat && (next != mode || reason != f.why)) {
++		reason = f.why;
+ 		snprintf(change, sizeof(change), "SW %s surf%u fence%u %s", f.gpu ? "GPU" : "CPU", f.id, f.seq,
+ 		    f.why ? f.why : f.gpu ? "GPU write" : f.seq ? "renderer retired" : "no new GPU write");
+ 		IOLog("SAGIT %s\n", change);
+@@ -90,10 +92,11 @@ tl_publish(TLFrame f)
+ 	prev = f;
+ 	uint64_t wr = written, cp = copied, lk = locked;
+ 	written = tl_write; copied = tl_copy; locked = locks;
+-	if (!p.swap || f.swap <= p.swap || p.repeat || !tl_try()) { return; }
++	if (!tl_try()) { return; }
+ 	TLSlot t = tl_ring[p.seq % 128];
+ 	strlcpy(tl_switch, change, sizeof(tl_switch));
+ 	tl_unlock();
++	if (!p.swap || f.swap <= p.swap || p.repeat) { return; }
+ 	bool match = p.seq && t.seq == p.seq;
+ 	bool gl = match && t.gl;
+ 	const char *names[] = {"gap","draw","flush","read","shadow","upload","bind","compile","mutex","sync","otherGL","blit",
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 46365dd..9e1dbe7 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -569,7 +569,7 @@ sagit_frame_text_rows(char rows[][68], unsigned max)
+ }
+ 
+ /*
+- * a: where backboardd's last second went, in ms per second: ca = outside the GL paths below
++ * a: where backboardd's last second went, in ms per second: out = outside the GL paths below
+  * (CoreAnimation, the rest of GL, idle), gpu = glFinish (the GPU's work and its wait), drw = draws,
+  * up = texture uploads and CPU copies, cmp = shader compile and link, imp = surface imports,
+  * wb = shadow write-backs; fl flushes, fb fallbacks. b: the presenter's last window.
+@@ -593,7 +593,7 @@ sagit_frame_lines(char *a, char *b, size_t size)
+ 			used += v[2 + 2 * k];
+ 		}
+ 		uint32_t ca = used < span ? (uint32_t)((span - used) * 1000 / span) : 0;
+-		snprintf(a, size, "FRAME%s ms/s ca%u fls%u drw%u up%u cmp%u imp%u wb%u fl%u fb%u", ns > 3 * NSEC_PER_SEC ? "*" : "", ca, ms[0], ms[3], ms[2],
++		snprintf(a, size, "FRAME%s ms/s out%u fls%u drw%u up%u cmp%u imp%u wb%u fl%u fb%u", ns > 3 * NSEC_PER_SEC ? "*" : "", ca, ms[0], ms[3], ms[2],
+ 		    ms[1], ms[4], ms[5], (uint32_t)((uint64_t)v[1] * 1000000 / span), v[14]);
+ 	}
+ 	uint32_t fps10 = __atomic_load_n(&renderer_fps10, __ATOMIC_RELAXED), us = __atomic_load_n(&renderer_draw_us, __ATOMIC_RELAXED);
+@@ -1802,16 +1802,22 @@ AppleCLCD::present(const uint8_t *rec)
+ 			}
+ 		} else if (src != 0 && bpe == 4 && fScaled) {
+ 			uint32_t fence = sagit_renderer ? __atomic_exchange_n(&s->rendererFence, 0, __ATOMIC_ACQ_REL) : 0;
+-			bool compatible = mask == 1 && sx == dx && sy == dy && s->width == 750 &&
+-			    s->height == 1334 && s->bytesPerRow == 3008 && !s->offset &&
+-			    s->pixelFormat == SWEET_FB_FORMAT_BGRA && !s->planeCount && !s->clientMemory;
++			const char *reject = mask != 1 ? "multiple layers" :
++			    sx != dx || sy != dy ? "translated layer" :
++			    s->width != 750 || s->height != 1334 ? "surface size" :
++			    s->bytesPerRow != 3008 ? "pitch" : s->offset ? "surface offset" :
++			    s->pixelFormat != SWEET_FB_FORMAT_BGRA ? "format" :
++			    s->planeCount ? "planar" : s->clientMemory ? "client memory" : NULL;
++			bool compatible = !reject;
+ 			if (compatible && fence && panel_target) {
+ 				__atomic_store_n(&s->displaySeen, 1u, __ATOMIC_RELEASE);
+ 			}
+ 			uint32_t panel = sagit_panel_ready() ? __atomic_load_n(&sagit_panel_last, __ATOMIC_ACQUIRE) : 0;
+-			frame.why = !fence ? "no new GPU write" : !compatible ? "layer or layout" :
++			if (!layer || fence) {
++				frame.why = !fence ? "no new GPU write" : reject ? reject :
+ 			    !sagit_panel_ready() ? "no panel target" : !sagit_panel_allowed() ? "overlay or dim" :
+ 			    !panel ? "no panel submit" : "unmatched blit";
++			}
+ 			bool scaled = panel && fence && compatible && sagit_panel_allowed() &&
+ 			    panel == __atomic_load_n(&s->scaledSeq, __ATOMIC_ACQUIRE) &&
+ 			    fence == __atomic_load_n(&s->scaledFrom, __ATOMIC_ACQUIRE);
+-- 
+2.53.0
+
