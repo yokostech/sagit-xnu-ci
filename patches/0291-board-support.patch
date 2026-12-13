@@ -1,0 +1,146 @@
+From a808f89feafcb0effd8f92b5f8327529283be3fb Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 08:20:36 +0100
+Subject: [PATCH] Report gauge validity and filter sleeping touch contacts
+
+---
+ bsd/dev/sweet_perf.c                  | 23 +++++++++++++++++++++++
+ bsd/dev/sweet_touch.c                 | 13 +++++++++++++
+ iokit/Kernel/arm/SweetBattery.cpp     | 12 ++++++++++++
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  4 ++++
+ 4 files changed, 52 insertions(+)
+
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 2d914e1..dee8516 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -733,6 +733,23 @@ ov_full(void)
+ }
+ 
+ #include "sagit_watch.h"
++extern uint64_t sagit_gauge;
++extern unsigned sagit_touch_sleep;
++static bool
++sagit_gauge_line(char *out)
++{
++	uint64_t g=__atomic_load_n(&sagit_gauge,__ATOMIC_ACQUIRE);
++	if (!g) { return false; }
++	if (g>>56) {
++		snprintf(out,68,"FG read error %u, iOS last or fallback",(unsigned)(g>>56));
++	} else {
++		snprintf(out,68,"FG %u%% %umV %dmA %s fault%x touch %s",(unsigned)g&255,
++		    (unsigned)(g>>8)&65535,(int)(int16_t)(g>>24),
++		    g&(1ull<<42)?"full":g&(1ull<<41)?"charging":g&(1ull<<40)?"plugged":"battery",
++		    (unsigned)(g>>48)&255,__atomic_load_n(&sagit_touch_sleep,__ATOMIC_ACQUIRE)?"held":"on");
++	}
++	return true;
++}
+ /* The compact strip: fps from the shown frames since the last call. */
+ static void
+ ov_compact(const char *extra2)
+@@ -792,6 +809,10 @@ ov_compact(const char *extra2)
+ 	if (tl[0] && sec % 4 != 0) {
+ 		strlcpy(rows[1], sec % 4 == 3 && sw[0] ? sw : tl, sizeof(rows[1]));
+ 	}
++	if (sec%5==1) {
++		char gauge[68];
++		if (sagit_gauge_line(gauge)) { strlcpy(rows[1],gauge,sizeof(rows[1])); }
++	}
+ 	if (watch_show) { strlcpy(rows[1],watch_rows[2],sizeof(rows[1])); }
+ 	const char *lines[SAGIT_STATUS_ROWS] = {rows[0], rows[1]};
+ 	sagit_overlay_compact(lines, n);
+@@ -1013,6 +1034,8 @@ sagit_input_overlay_full(void)
+ 	sagit_scan_line(raster, sizeof(raster), true);
+ 	rows[offset++] = raster;
+ 	if (sagit_radio_state()) { rows[offset++] = sagit_radio_state(); }
++	char gauge[68];
++	if (sagit_gauge_line(gauge)) { rows[offset++]=gauge; }
+ 	if (sagit_devices()) { rows[offset++] = sagit_devices(); }
+ 	if (!sagit_renderer && sagit_fpc_line(fpc, sizeof(fpc))) { rows[offset++] = fpc; }
+ 	lck_mtx_lock(&sagit_input_trace_lock);
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 1a35794..4614770 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -604,6 +604,18 @@ touch_phase(uint64_t last, uint64_t now, uint64_t step)
+ }
+ static int touch_sent_x[TOUCH_MAX], touch_sent_y[TOUCH_MAX];
+ 
++/* Retire an existing contact once. Fingers held through wake must
++ * lift before being eligible again. The separate Home keys stay live. */
++extern unsigned sagit_touch_sleep;
++static uint32_t
++sagit_awake_mask(uint32_t mask)
++{
++	static uint32_t held;
++	if (__atomic_load_n(&sagit_touch_sleep,__ATOMIC_ACQUIRE)) { held=mask; return 0; }
++	held &= mask;
++	return mask & ~held;
++}
++
+ static void
+ touch_report(uint32_t mask, const int *x, const int *y)
+ {
+@@ -613,6 +625,7 @@ touch_report(uint32_t mask, const int *x, const int *y)
+ 	if (!log_gap) {
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC / 4, &log_gap);
+ 	}
++	if (sagit_touch) { mask=sagit_awake_mask(mask); }
+ 	if (sagit_touch && (mask || st.active)) { sagit_pace_touch(mask != 0); }
+ 	bool move_ok = now - touch_move_last >= touch_move_gap;
+ 	for (unsigned id = 0; id < TOUCH_MAX; ++id) {
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 4e993d7..26d735c 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -236,12 +236,24 @@ SweetBattery::setupCharger(void)
+ 	    ok ? "ok" : "FAILED", ma[icl], ma[fcc], cmd, il, fc, s1, s2);
+ }
+ 
++/* Publish the same sample as the power source. No extra PMIC transactions. */
++extern "C" uint64_t sagit_gauge;
++uint64_t sagit_gauge;
++static uint64_t
++sagit_pack_gauge(const struct sagit_battery *s,unsigned error)
++{
++	if (error) { return (uint64_t)error<<56; }
++	return s->percent | ((uint64_t)s->mv<<8) | ((uint64_t)(uint16_t)s->ma<<24) |
++	    ((uint64_t)s->external<<40) | ((uint64_t)s->charging<<41) | ((uint64_t)s->full<<42) |
++	    ((uint64_t)s->faults<<48);
++}
+ void
+ SweetBattery::pollSagit(void)
+ {
+ 	struct sagit_battery s;
+ 	bzero(&s, sizeof(s));
+ 	int error = sagit_battery_sample(&s);
++	if (fSagit>=2) { __atomic_store_n(&sagit_gauge,sagit_pack_gauge(&s,error),__ATOMIC_RELEASE); }
+ 	if (error == 0) {
+ 		bool changed = !fSampleValid || s.percent != fSample.percent || s.external != fSample.external ||
+ 		    s.charging != fSample.charging || s.state != fSample.state;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index eee4292..b3d0d0e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1643,6 +1643,8 @@ sagit_overlay(const char *const *lines, uint32_t count)
+ 	}
+ }
+ 
++extern "C" unsigned sagit_touch_sleep;
++unsigned sagit_touch_sleep;
+ /* Display sleep/wake (lock button): black panel, frames held back meanwhile. */
+ void
+ AppleCLCD::setPower(bool on)
+@@ -1671,7 +1673,9 @@ AppleCLCD::setPower(bool on)
+ 	}
+ 	int dim = 0;
+ 	if (sagit_bl == 2 && PE_parse_boot_argn("sagit_dim", &dim, sizeof(dim)) && dim == 1) {
++		if (!on) { __atomic_store_n(&sagit_touch_sleep,1u,__ATOMIC_RELEASE); }
+ 		sagit_wled_sleep(!on);
++		if (on) { __atomic_store_n(&sagit_touch_sleep,0u,__ATOMIC_RELEASE); }
+ 	}
+ 	if (on && fDirty) {
+ 		presentPending();
+-- 
+2.53.0
+

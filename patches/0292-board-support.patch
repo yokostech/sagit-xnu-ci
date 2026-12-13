@@ -1,0 +1,162 @@
+From 023986d78e404329bf362731983723dc2b132b36 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 08:21:34 +0100
+Subject: [PATCH] Decouple scanout setup from overlay visibility and count
+ completed direct frames
+
+---
+ bsd/dev/sagit_watch.h                 |  7 +++++++
+ bsd/dev/sweet_gpu.c                   |  2 +-
+ bsd/dev/sweet_gpu.h                   |  1 +
+ iokit/Kernel/arm/SagitContent.h       | 16 +++++++++++++++-
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 21 +++++++++++++++++----
+ 5 files changed, 41 insertions(+), 6 deletions(-)
+
+diff --git a/bsd/dev/sagit_watch.h b/bsd/dev/sagit_watch.h
+index 43df84f..c5fe055 100644
+--- a/bsd/dev/sagit_watch.h
++++ b/bsd/dev/sagit_watch.h
+@@ -139,6 +139,13 @@ watch_update(void)
+ 	unsigned rate=(unsigned)((n-fresh)*10000/ms);
+ 	__atomic_store_n(&sagit_new_fps,rate,__ATOMIC_RELAXED);
+ 	snprintf(watch_rows[0],68,"NEW %u.%ufps repeat %u/s total %llu/%llu",rate/10,rate%10,(unsigned)((r-repeat)*1000/ms),n,r);
++	uint64_t direct=sagit_content(4);
++	if (direct) {
++		static uint64_t prior;
++		snprintf(watch_rows[0],68,"RGB+fence %u.%ufps repeat %u/s direct %u/s total%llu",
++		    rate/10,rate%10,(unsigned)((r-repeat)*1000/ms),(unsigned)((direct-prior)*1000/ms),direct);
++		prior=direct;
++	}
+ 	stamp=now;fresh=n;repeat=r;
+ 	sagit_disk_line(watch_rows[1],ms);
+ 	watch_messages();
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 5af73a5..38730c3 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -4170,7 +4170,7 @@ a540_panel_target(void)
+ 	const uint64_t base = A540_PROBE_FRAMEBUFFER;
+ 	const uint32_t bytes = 4320u * 1920;
+ 	const uint64_t end = base + bytes;
+-	if (!sagit_panel_allowed() || !g_pad_pa[0] || (bytes & 4095u) ||
++	if (!sagit_panel_configured() || !g_pad_pa[0] || (bytes & 4095u) ||
+ 	    !a540_map_span(g_l1, base, bytes, true) || !a540_check_span(base, bytes, true)) {
+ 		return false;
+ 	}
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index babf1d4..6f3a24f 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -142,6 +142,7 @@ int sagit_gpu_cpu_cap(void);
+ void sagit_memory_note(uint32_t count, uint64_t owned, uint64_t va, uint32_t queued, uint32_t denied);
+ void sagit_memory_line(char *out, size_t size);
+ bool sagit_tl_enabled(void);
++bool sagit_panel_configured(void);
+ bool sagit_panel_allowed(void);
+ bool sagit_panel_ready(void);
+ extern uint32_t sagit_panel_last;
+diff --git a/iokit/Kernel/arm/SagitContent.h b/iokit/Kernel/arm/SagitContent.h
+index 8f3e75b..edf4222 100644
+--- a/iokit/Kernel/arm/SagitContent.h
++++ b/iokit/Kernel/arm/SagitContent.h
+@@ -7,9 +7,23 @@ static uint32_t pixels[334][188];
+ static bool changed, sampled;
+ static uint64_t fresh, repeats, last, swaps;
+ static bool count;
++static unsigned directFence;
++static uint64_t direct;
++static bool afterDirect;
++static void panel(unsigned seq)
++{
++	if (!count || !seq || seq==directFence) { return; }
++	/* Completion identity is available without reading scanout. Equal
++	 * pixels across two different GPU submissions cannot be detected. */
++	directFence=seq;
++	afterDirect=true;
++	sampled=changed=true;
++	__atomic_add_fetch(&direct,1ull,__ATOMIC_RELAXED);
++}
+ static void row(unsigned y,unsigned x,unsigned width,const uint8_t *src)
+ {
+ 	if (!count || y>=1334 || (y&3) || x>=750 || width>750-x) { return; }
++	if (afterDirect) { changed=true; afterDirect=false; }
+ 	for (unsigned j=(x+3)&~3u;j<x+width;j+=4) {
+ 		uint32_t p;
+ 		memcpy(&p,src+(j-x)*4,4);
+@@ -37,5 +51,5 @@ extern "C" uint64_t
+ sagit_content(unsigned key)
+ {
+ 	using namespace SagitContent;
+-	return __atomic_load_n(key==0?&fresh:key==1?&repeats:key==2?&last:&swaps,__ATOMIC_ACQUIRE);
++	return __atomic_load_n(key==0?&fresh:key==1?&repeats:key==2?&last:key==4?&direct:&swaps,__ATOMIC_ACQUIRE);
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b3d0d0e..8f4a951 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -761,6 +761,18 @@ sagit_gpu_diag_result(const char *status, uint32_t vbif, uint32_t khz, bool answ
+ #include "SagitPanel.h"
+ static bool panel_target, fast_cached, cached_source;
+ static bool fast_cpu, fast_strip_valid;
++/* Establish the fixed mapping once even if the full diagnostics are
++ * visible during GPU startup. The live draw gate still owns each frame. */
++extern "C" bool
++sagit_panel_configured(void)
++{
++	return panel_target && sagit_fb && !scan.mask && !scan.plan.active;
++}
++static const char *
++panel_reason(void)
++{
++	return sagit_overlay_rows?"full overlay":sagit_dim!=256?"dimmed":"panel inactive";
++}
+ extern "C" bool
+ sagit_panel_allowed(void)
+ {
+@@ -929,7 +941,7 @@ AppleCLCD::startScaled(void)
+ 	    fPanelBpp == 4 && fPanelW == 1080 && fPanelH == 1920 && fPanelStride == 4320 &&
+ 	    PE_parse_boot_argn("sagit_gpuscale", &scale, sizeof(scale)) && scale == 1;
+ 	uint32_t fast = 0;
+-	fast_cpu = sweet_fbcon_inherited() && !hw && !panel_target && fPanelBpp == 4 &&
++	fast_cpu = sweet_fbcon_inherited() && !hw && fPanelBpp == 4 &&
+ 	    fPanelW == 1080 && fPanelH == 1920 && fPanelStride == 4320 &&
+ 	    PE_parse_boot_argn("sagit_fast", &fast, sizeof(fast)) && (fast == 1 || fast == 2);
+ 	fast_cached = fast_cpu && fast == 2;
+@@ -1401,7 +1413,7 @@ AppleCLCD::presentPending(void)
+ 	IOLockUnlock(fLock);
+ 	uint64_t t0 = mach_absolute_time();
+ 	SagitContent::sampled = SagitContent::changed = false;
+-	SagitContent::count = sagit_watch && !panel_target && !fGpu && fScaled;
++	SagitContent::count = sagit_watch && !fGpu && fScaled;
+ 	bool displayed = present(rec);
+ 	bool measure = SagitContent::count;
+ 	SagitContent::count = false;
+@@ -1555,7 +1567,7 @@ AppleCLCD::stripCompose(void)
+ 	}
+ 	/* Never read the WC scanout in the timing build. Repaint the
+ 	 * opaque strip after damage, and force a repaint when exiting. */
+-	if (fast_cpu && fWidth == 750 && n == 2) {
++	if (fast_cpu && !panel_target && fWidth == 750 && n == 2) {
+ 		if (!fast_strip_valid) {
+ 			scan_strip(fPanel + (fPanelH - 48u) * fPanelStride, true);
+ 			fast_strip_valid = true;
+@@ -1839,7 +1851,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 			uint32_t panel = sagit_panel_ready() ? __atomic_load_n(&sagit_panel_last, __ATOMIC_ACQUIRE) : 0;
+ 			if (!layer || fence) {
+ 				frame.why = !fence ? "no new GPU write" : reject ? reject :
+-			    !sagit_panel_ready() ? "no panel target" : !sagit_panel_allowed() ? "overlay or dim" :
++			    !sagit_panel_ready() ? "no panel target" : !sagit_panel_allowed() ? panel_reason() :
+ 			    !panel ? "no panel submit" : "unmatched blit";
+ 			}
+ 			bool scaled = panel && fence && compatible && sagit_panel_allowed() &&
+@@ -1878,6 +1890,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 				rendered = true;
+ 				frame.blit = true;
+ 				frame.why = "direct blit";
++				SagitContent::panel(panel);
+ 				s->release();
+ 				continue;
+ 			}
+-- 
+2.53.0
+

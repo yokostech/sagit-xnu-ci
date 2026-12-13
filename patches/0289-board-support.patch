@@ -1,0 +1,491 @@
+From 6cafe6006004dd62eea78b9dc73aa6ac50b0d72c Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 08:15:52 +0100
+Subject: [PATCH] Track service queues and actual receive intervals on the
+ diagnostic board
+
+---
+ bsd/dev/sagit_events.h  | 112 ++++++++++++++++++++++++++++++++++++++++
+ bsd/dev/sagit_watch.h   |  80 ++++++++++++++--------------
+ bsd/dev/sweet_perf.c    |   2 +-
+ osfmk/ipc/ipc_kmsg.c    |  10 +++-
+ osfmk/ipc/ipc_mqueue.c  |  39 ++++++++++++++
+ osfmk/kern/sagit_wait.h |  27 ++++++----
+ 6 files changed, 218 insertions(+), 52 deletions(-)
+ create mode 100644 bsd/dev/sagit_events.h
+
+diff --git a/bsd/dev/sagit_events.h b/bsd/dev/sagit_events.h
+new file mode 100644
+index 0000000..43705a3
+--- /dev/null
++++ b/bsd/dev/sagit_events.h
+@@ -0,0 +1,112 @@
++/* Diagnostic producers run under IPC locks. Drop on contention or collision.
++ * Observe only metadata, never hold references or follow a saved address. */
++struct watch_msg {
++	unsigned busy,who,peer,receiver,ms,deadline;
++	uintptr_t token,port;
++	uint64_t stamp;
++	char name[40];
++};
++static struct watch_msg watch_queue[512], watch_done[4];
++static unsigned
++watch_client(unsigned pid)
++{
++	if (!pid) { return 0; }
++	return pid==__atomic_load_n(&watch_sb,__ATOMIC_RELAXED)?1:
++	       pid==__atomic_load_n(&watch_bb,__ATOMIC_RELAXED)?2:0;
++}
++static bool
++watch_enter(struct watch_msg *m)
++{
++	return !__atomic_exchange_n(&m->busy,1u,__ATOMIC_ACQUIRE);
++}
++static void
++watch_leave(struct watch_msg *m)
++{
++	__atomic_store_n(&m->busy,0u,__ATOMIC_RELEASE);
++}
++void sagit_enqueue(uintptr_t,uintptr_t,unsigned,unsigned,const char *);
++void sagit_dequeue(uintptr_t,uintptr_t,unsigned);
++void sagit_slow_reply(unsigned,unsigned,unsigned,unsigned,bool,const char *);
++void
++sagit_enqueue(uintptr_t token,uintptr_t port,unsigned from,unsigned pid,const char *label)
++{
++	unsigned who=watch_client(from);
++	struct watch_msg *m=&watch_queue[((token>>6)^(token>>15))&511];
++	if (!who && __atomic_load_n(&m->token,__ATOMIC_RELAXED)!=token) { return; }
++	if (!watch_enter(m)) { return; }
++	if (who) {
++		m->who=who; m->peer=pid; m->port=port; m->stamp=mach_absolute_time();
++		strlcpy(m->name,label?label:"",sizeof(m->name));
++		__atomic_store_n(&m->token,token,__ATOMIC_RELAXED);
++	} else if (__atomic_load_n(&m->token,__ATOMIC_RELAXED)==token) {
++		__atomic_store_n(&m->token,0,__ATOMIC_RELAXED);
++	}
++	watch_leave(m);
++}
++void
++sagit_dequeue(uintptr_t token,uintptr_t port,unsigned receiver)
++{
++	struct watch_msg *m=&watch_queue[((token>>6)^(token>>15))&511];
++	if (__atomic_load_n(&m->token,__ATOMIC_RELAXED)!=token || !watch_enter(m)) { return; }
++	if (__atomic_load_n(&m->token,__ATOMIC_RELAXED)==token && m->port==port) {
++		uint64_t ms=perf_ns(mach_absolute_time()-m->stamp)/1000000;
++		struct watch_msg *d=&watch_done[1+m->who];
++		if (ms>=500 && ms<120000 && watch_enter(d)) {
++			d->who=m->who; d->receiver=receiver; d->peer=m->peer; d->ms=(unsigned)ms;
++			strlcpy(d->name,m->name,sizeof(d->name));
++			watch_leave(d);
++		}
++		__atomic_store_n(&m->token,0,__ATOMIC_RELAXED);
++	}
++	watch_leave(m);
++}
++void
++sagit_slow_reply(unsigned from,unsigned peer,unsigned elapsed,unsigned deadline,bool expired,const char *name)
++{
++	unsigned who=watch_client(from);
++	if (!who) { return; }
++	struct watch_msg *d=&watch_done[who-1];
++	if (!watch_enter(d)) { return; }
++	d->who=who; d->receiver=expired; d->peer=peer; d->ms=elapsed; d->deadline=deadline;
++	strlcpy(d->name,name,sizeof(d->name));
++	watch_leave(d);
++}
++static void
++watch_peer(unsigned pid,char *name)
++{
++	if (*name) { return; }
++	if (pid) {
++		proc_name((int)pid,name,40);
++		if (!*name) {
++			lck_mtx_lock(&job_lock);
++			if (history[pid%1024].pid==pid) { strlcpy(name,history[pid%1024].name,40); }
++			lck_mtx_unlock(&job_lock);
++		}
++	}
++	if (!*name) { strlcpy(name,"unknown",40); }
++}
++static const char *
++watch_short(char *name)
++{
++	return !strncmp(name,"com.apple.",10)?name+10:name;
++}
++static void
++watch_messages(void)
++{
++	for (unsigned j=0;j<4;j++) {
++		struct watch_msg *m=&watch_done[j],d;
++		if (!watch_enter(m)) { continue; }
++		d=*m; m->who=0;
++		watch_leave(m);
++		if (!d.who) { continue; }
++		const char *client=d.who==1?"SB":"BB";
++		watch_peer(j<2?d.peer:d.receiver,d.name);
++		char *row=watch_rows[j==0?5:9+j];
++		if (j<2) {
++			snprintf(row,68,"IPC %s %.25s[%u] %ums to%u %s",client,watch_short(d.name),d.peer,d.ms,d.deadline,d.receiver?"EXPIRED":"ended");
++		} else {
++			snprintf(row,68,"QUEUE %s %.28s %u->%u %ums",client,watch_short(d.name),d.peer,d.receiver,d.ms);
++		}
++		printf("SAGIT %s service %.39s\n",row,d.name);
++	}
++}
+diff --git a/bsd/dev/sagit_watch.h b/bsd/dev/sagit_watch.h
+index 98a690f..43df84f 100644
+--- a/bsd/dev/sagit_watch.h
++++ b/bsd/dev/sagit_watch.h
+@@ -4,12 +4,12 @@ extern unsigned sagit_watch;
+ extern uint64_t sagit_content(unsigned);
+ extern uint64_t sagit_watch_touch(void);
+ extern void sagit_disk_line(char *,uint64_t);
+-extern unsigned sagit_wait_snapshot(task_t,uint64_t (*)[6],unsigned);
++extern unsigned sagit_wait_snapshot(task_t,uint64_t (*)[11],unsigned);
+ uint32_t sagit_new_fps;
+-static char watch_rows[9][68];
++static char watch_rows[15][68];
+ static bool watch_show;
+ static unsigned watch_sb,watch_bb;
+-static uint64_t watch_threads[2][96][6];
++static uint64_t watch_threads[2][96][11];
+ static unsigned watch_count[2];
+ static LCK_GRP_DECLARE(job_group,"sagit jobs");
+ static LCK_MTX_DECLARE(job_lock,&job_group);
+@@ -18,8 +18,9 @@ struct watch_job {
+ 	int pid, status;
+ 	unsigned starts, exits;
+ };
+-static struct watch_job jobs[384];
++static struct watch_job jobs[768];
+ static unsigned jobs_used;
++static struct { unsigned pid; char name[32]; } history[1024];
+ static char watch_event[68], watch_search[68];
+ static bool
+ watch_is_search(const char *n)
+@@ -38,9 +39,12 @@ sagit_job_event(const char *name,int pid,int parent,int status)
+ 	bool relevant=watch_is_search(name);
+ 	if (parent!=1 && !relevant) { return; }
+ 	lck_mtx_lock(&job_lock);
++	unsigned h=(unsigned)pid%1024;
++	history[h].pid=(unsigned)pid;
++	strlcpy(history[h].name,name,32);
+ 	unsigned j=0;
+ 	while (j<jobs_used && strncmp(name,jobs[j].name,31)) { j++; }
+-	if (j>=384) { lck_mtx_unlock(&job_lock); printf("SAGIT JOB %.31s[%d] raw %d\n",name,pid,status); return; }
++	if (j>=768) { lck_mtx_unlock(&job_lock); printf("SAGIT JOB %.31s[%d] raw %d\n",name,pid,status); return; }
+ 	struct watch_job *job=&jobs[j];
+ 	if (j==jobs_used) { strlcpy(job->name,name,sizeof(job->name)); jobs_used++; }
+ 	unsigned up=job->starts, down=job->exits;
+@@ -59,20 +63,7 @@ sagit_job_event(const char *name,int pid,int parent,int status)
+ 		printf("SAGIT JOB %.31s[%d] %s %d starts%u exits%u\n",name,pid,what,code,up,down);
+ 	}
+ }
+-/* No lookups or printing on a message receive path. */
+-static uint64_t watch_reply;
+-static unsigned reply_timeout;
+-void sagit_slow_reply(unsigned,unsigned,unsigned,unsigned,bool);
+-void
+-sagit_slow_reply(unsigned from,unsigned peer,unsigned elapsed,unsigned deadline,bool expired)
+-{
+-	unsigned who=from==__atomic_load_n(&watch_sb,__ATOMIC_RELAXED)?1:
+-	    from==__atomic_load_n(&watch_bb,__ATOMIC_RELAXED)?2:0;
+-	if (!who || !from) { return; }
+-	__atomic_store_n(&reply_timeout,deadline,__ATOMIC_RELAXED);
+-	__atomic_store_n(&watch_reply,((uint64_t)peer<<32)|((uint64_t)MIN(elapsed,0xfffffffu)<<4)|
+-	    (expired?4u:0u)|who,__ATOMIC_RELEASE);
+-}
++#include "sagit_events.h"
+ static int
+ watch_visit(proc_t p,__unused void *arg)
+ {
+@@ -106,7 +97,7 @@ watch_kind(uint64_t *v)
+ 	}
+ }
+ static void
+-watch_describe(unsigned which,uint64_t now,bool logall)
++watch_describe(unsigned which,uint64_t now,bool logall,unsigned age)
+ {
+ 	unsigned best=0,score=0;
+ 	char *text=watch_rows[3+which];
+@@ -116,18 +107,25 @@ watch_describe(unsigned which,uint64_t now,bool logall)
+ 		uint64_t *v=watch_threads[which][j];
+ 		unsigned ms=v[2] && now>v[2] ? (unsigned)(perf_ns(now-v[2])/1000000) : 0;
+ 		unsigned rank=(v[5]?100:v[3]?90:v[1]==6?40:v[1]==1||v[1]==10?35:0)+(j==0?25:0)+MIN(ms/500,15u);
++		if (ms>age+500) { rank=0; }
+ 		if (j==0 || rank>score) { best=j;score=rank; }
+ 		if (logall && v[1]!=15) {
+-			printf("SAGIT WAIT %s t%llu %s hint%u %ums peer%u deadline%u\n",
+-			    who,v[0],watch_kind(v),(unsigned)v[1],ms,(unsigned)v[3],(unsigned)v[4]);
++			printf("SAGIT WAIT %s t%llu %s hint%u %ums peer%u deadline%u %.39s\n",
++			    who,v[0],watch_kind(v),(unsigned)v[1],ms,(unsigned)v[3],(unsigned)v[4],(char *)&v[6]);
+ 		}
+ 	}
+ 	if (!watch_count[which]) { return; }
+-	uint64_t *v=watch_threads[which][best];
+-	char peer[24]="";
+-	if (v[3]) { proc_name((int)v[3],peer,sizeof(peer)); }
+-	unsigned ms=v[2] && now>v[2] ? (unsigned)(perf_ns(now-v[2])/1000000) : 0;
+-	snprintf(text,68,"%s t%llu %s %ums %.18s[%u] to%u",who,v[0],watch_kind(v),ms,peer,(unsigned)v[3],(unsigned)v[4]);
++	for (unsigned j=0;j<2;j++) {
++		uint64_t *v=watch_threads[which][j?best:0];
++		char name[40]="";
++		if (v[3] || v[6]) {
++			strlcpy(name,(char *)&v[6],sizeof(name));
++			watch_peer((unsigned)v[3],name);
++		}
++		unsigned ms=v[2] && now>v[2] ? (unsigned)(perf_ns(now-v[2])/1000000) : 0;
++		snprintf(j?text:watch_rows[13+which],68,"%s%s t%llu %s %ums%s %.25s[%u]",who,j?"":" first",v[0],
++		    v[6]?"reply":watch_kind(v),ms,ms>age+500?" old":"",watch_short(name),(unsigned)v[3]);
++	}
+ }
+ /* One report per second. Keep an interaction stall visible after recovery. */
+ static void
+@@ -143,32 +141,34 @@ watch_update(void)
+ 	snprintf(watch_rows[0],68,"NEW %u.%ufps repeat %u/s total %llu/%llu",rate/10,rate%10,(unsigned)((r-repeat)*1000/ms),n,r);
+ 	stamp=now;fresh=n;repeat=r;
+ 	sagit_disk_line(watch_rows[1],ms);
+-	uint64_t reply=__atomic_exchange_n(&watch_reply,0ull,__ATOMIC_ACQUIRE);
+-	if (reply) {
+-		unsigned pid=(unsigned)(reply>>32);
+-		char peer[24]="";
+-		if (pid) { proc_name((int)pid,peer,sizeof(peer)); }
+-		snprintf(watch_rows[5],68,"IPC %s %.18s[%u] %ums to%u %s",(reply&1)?"SB":"BB",peer,pid,
+-		    (unsigned)reply>>4,__atomic_load_n(&reply_timeout,__ATOMIC_RELAXED),(reply&4)?"EXPIRED":"ended");
+-		printf("SAGIT %s\n",watch_rows[5]);
+-	}
++	watch_messages();
+ 	lck_mtx_lock(&job_lock);
++	static unsigned rotate;
++	unsigned count=0;
++	for (unsigned j=0;j<jobs_used;j++) { if (jobs[j].exits>=2) { count++; } }
++	unsigned target=count?rotate++%count:0;
++	for (unsigned j=0,seen=0;j<jobs_used;j++) {
++		struct watch_job *job=&jobs[j];
++		if (job->exits<2 || seen++!=target) { continue; }
++		snprintf(watch_rows[9],68,"JOBS %u/%u %.24s up%u down%u raw%d",target+1,count,job->name,job->starts,job->exits,job->status);
++		break;
++	}
+ 	strlcpy(watch_rows[6],watch_event,68);
+ 	strlcpy(watch_rows[7],watch_search,68);
+ 	lck_mtx_unlock(&job_lock);
+ 	unsigned age=last && now>last ? (unsigned)(perf_ns(now-last)/1000000):0;
+ 	bool recent=touch && now>=touch && perf_ns(now-touch)<12000000000ull;
+ 	watch_show=false;
+-	if (age>=1000 && (recent || saved!=last)) {
++	if (age>=500 && (recent || saved!=last)) {
+ 		bool first=previousLast!=last;
+ 		previousLast=last;
+ 		saved=last;
+ 		watch_count[0]=watch_count[1]=0;
+ 		proc_iterate(PROC_ALLPROCLIST,watch_visit,NULL,NULL,NULL);
+ 		if (recent || !held) {
+-			watch_describe(0,now,first);
+-			watch_describe(1,now,first);
+-			snprintf(watch_rows[2],68,"%s %ums %.21s | %.21s",recent?"STALL":"IDLE",age,watch_rows[3],watch_rows[4]);
++			watch_describe(0,now,first,age);
++			watch_describe(1,now,first,age);
++			snprintf(watch_rows[2],68,"%s %ums %.49s",recent?"STALL":"IDLE",age,watch_rows[3]);
+ 			watch_show=recent;
+ 			if (recent) { held=20; snprintf(watch_rows[8],68,"AT %.63s",watch_rows[1]); }
+ 			for (unsigned i=1;i<=4;i++) { printf("SAGIT %s\n",watch_rows[i]); }
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index b05ccec..a26c38b 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -887,7 +887,7 @@ sagit_input_overlay_full(void)
+ 	uint32_t offset = 1;
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
+ 	if (sagit_watch) {
+-		for (unsigned i=0;i<9;i++) {
++		for (unsigned i=0;i<15;i++) {
+ 			if (watch_rows[i][0]) { rows[offset++]=watch_rows[i]; }
+ 		}
+ 	}
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+index 4ee7c77..758d0b9 100644
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -2913,14 +2913,20 @@ ipc_kmsg_send(
+ 	ip_mq_lock(port);
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	extern unsigned sagit_watch;
+-	extern void sagit_sent(uintptr_t, unsigned);
++	extern void sagit_sent(uintptr_t, unsigned, const char *);
+ 	if (sagit_watch && !(option64 & MACH64_SEND_KERNEL) && IP_VALID(hdr->msgh_local_port)) {
+ 		unsigned peer=0;
+ 		if (ip_active(port) && ip_in_a_space(port) && !ip_in_space(port,ipc_space_kernel)) {
+ 			ipc_space_t owner=ip_get_receiver(port);
+ 			if (owner && is_active(owner) && owner->is_task) { peer=(unsigned)task_pid(owner->is_task); }
+ 		}
+-		sagit_sent((uintptr_t)hdr->msgh_local_port,peer);
++		const char *name=NULL;
++#if CONFIG_SERVICE_PORT_INFO
++		if (ip_active(port) && port->ip_service_port && port->ip_splabel) {
++			name=((ipc_service_port_label_t)port->ip_splabel)->ispl_service_name;
++		}
++#endif
++		sagit_sent((uintptr_t)hdr->msgh_local_port,peer,name);
+ 	}
+ #endif
+ 
+diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
+index 503f025..b2aadf7 100644
+--- a/osfmk/ipc/ipc_mqueue.c
++++ b/osfmk/ipc/ipc_mqueue.c
+@@ -108,6 +108,29 @@ int ipc_mqueue_full;            /* address is event for queue space */
+ int ipc_mqueue_rcv;             /* address is event for message arrival */
+ 
+ /* forward declarations */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <ipc/ipc_service_port.h>
++extern unsigned sagit_watch;
++extern void sagit_enqueue(uintptr_t,uintptr_t,unsigned,unsigned,const char *);
++extern void sagit_dequeue(uintptr_t,uintptr_t,unsigned);
++static void
++sagit_record_post(ipc_port_t port,ipc_kmsg_t kmsg)
++{
++	unsigned peer=0;
++	const char *name=NULL;
++	if (ip_active(port) && ip_in_a_space(port) && !ip_in_space(port,ipc_space_kernel)) {
++		ipc_space_t space=ip_get_receiver(port);
++		if (space && is_active(space) && space->is_task) { peer=(unsigned)task_pid(space->is_task); }
++	}
++#if CONFIG_SERVICE_PORT_INFO
++	if (ip_active(port) && port->ip_service_port && port->ip_splabel) {
++		name=((ipc_service_port_label_t)port->ip_splabel)->ispl_service_name;
++	}
++#endif
++	sagit_enqueue((uintptr_t)kmsg,(uintptr_t)port,(unsigned)task_pid(current_task()),peer,name);
++}
++#endif
++
+ static void ipc_mqueue_receive_results(wait_result_t result);
+ static void ipc_mqueue_peek_on_thread_locked(
+ 	ipc_mqueue_t        port_mq,
+@@ -258,6 +281,11 @@ ipc_mqueue_add_locked(
+ 		 * so give it the message.
+ 		 */
+ 		ipc_kmsg_rmqueue(kmsgq, kmsg);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (sagit_watch) {
++			sagit_dequeue((uintptr_t)kmsg,(uintptr_t)ip_from_mq(port_mqueue),(unsigned)task_pid(get_threadtask(th)));
++		}
++#endif
+ 
+ #if MACH_FLIPC
+ 		mach_node_t  node = kmsg->ikm_node;
+@@ -632,6 +660,12 @@ ipc_mqueue_post(
+ 		    IPC_MQUEUE_RECEIVE, THREAD_AWAKENED, WAITQ_KEEP_LOCKED);
+ 		/* waitq still locked, thread not runnable */
+ 
++		#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (sagit_watch && mqueue->imq_msgcount &&
++		    (receiver==THREAD_NULL || receiver->ith_state==MACH_PEEK_IN_PROGRESS)) {
++			sagit_record_post(port,kmsg);
++		}
++#endif
+ 		if (receiver == THREAD_NULL) {
+ 			/*
+ 			 * no receivers; queue kmsg if space still reserved
+@@ -1174,6 +1208,11 @@ ipc_mqueue_select_on_thread_locked(
+ 	}
+ 
+ 	ipc_kmsg_rmqueue(&port_mq->imq_messages, kmsg);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (sagit_watch) {
++			sagit_dequeue((uintptr_t)kmsg,(uintptr_t)ip_from_mq(port_mq),(unsigned)task_pid(get_threadtask(thread)));
++		}
++#endif
+ #if MACH_FLIPC
+ 	if (MACH_NODE_VALID(kmsg->ikm_node) && FPORT_VALID(port_mq->imq_fport)) {
+ 		flipc_msg_ack(kmsg->ikm_node, port_mq, TRUE);
+diff --git a/osfmk/kern/sagit_wait.h b/osfmk/kern/sagit_wait.h
+index 2d7d9c9..6171772 100644
+--- a/osfmk/kern/sagit_wait.h
++++ b/osfmk/kern/sagit_wait.h
+@@ -3,6 +3,7 @@
+ extern unsigned sagit_watch;
+ struct sw_note {
+ 	uint64_t tid, stamp;
++	char service[40];
+ 	uintptr_t reply;
+ 	unsigned pid, timeout, io;
+ };
+@@ -13,10 +14,10 @@ sw_slot(uint64_t tid)
+ 	return &sw_notes[tid % 1024];
+ }
+ void sagit_wait_mark(unsigned);
+-void sagit_sent(uintptr_t, unsigned);
++void sagit_sent(uintptr_t, unsigned,const char *);
+ void sagit_receiving(uintptr_t, unsigned);
+ void sagit_received(uintptr_t, bool);
+-unsigned sagit_wait_snapshot(task_t, uint64_t (*)[6], unsigned);
++unsigned sagit_wait_snapshot(task_t, uint64_t (*)[11], unsigned);
+ void
+ sagit_wait_mark(unsigned kind)
+ {
+@@ -31,12 +32,13 @@ sagit_wait_mark(unsigned kind)
+ 	__atomic_store_n(&n->tid,id,__ATOMIC_RELEASE);
+ }
+ void
+-sagit_sent(uintptr_t reply, unsigned pid)
++sagit_sent(uintptr_t reply, unsigned pid,const char *label)
+ {
+ 	uint64_t id=thread_tid(current_thread());
+ 	struct sw_note *n=sw_slot(id);
+ 	n->reply=reply;
+-	n->stamp=mach_absolute_time();
++	n->stamp=0;
++	strlcpy(n->service,label?label:"",sizeof(n->service));
+ 	n->pid=pid;
+ 	n->timeout=n->io=0;
+ 	__atomic_store_n(&n->tid,id,__ATOMIC_RELEASE);
+@@ -48,25 +50,26 @@ sagit_receiving(uintptr_t port, unsigned timeout)
+ 	struct sw_note *n=sw_slot(id);
+ 	if (__atomic_load_n(&n->tid,__ATOMIC_ACQUIRE)!=id) { return; }
+ 	if (n->reply!=port) { n->reply=0; n->pid=0; }
++	n->stamp=n->reply?mach_absolute_time():0;
+ 	n->timeout=timeout;
+ }
+-extern void sagit_slow_reply(unsigned,unsigned,unsigned,unsigned,bool);
++extern void sagit_slow_reply(unsigned,unsigned,unsigned,unsigned,bool,const char *);
+ void
+ sagit_received(uintptr_t port, bool expired)
+ {
+ 	uint64_t id=thread_tid(current_thread());
+ 	struct sw_note *n=sw_slot(id);
+-	if (__atomic_load_n(&n->tid,__ATOMIC_ACQUIRE)!=id || n->reply!=port || !port) { return; }
++	if (__atomic_load_n(&n->tid,__ATOMIC_ACQUIRE)!=id || n->reply!=port || !port || !n->stamp) { return; }
+ 	n->reply=0;
+ 	uint64_t elapsed;
+ 	absolutetime_to_nanoseconds(mach_absolute_time()-n->stamp,&elapsed);
+-	if (elapsed>=1000000000ull) {
+-		sagit_slow_reply((unsigned)task_pid(current_task()),n->pid,(unsigned)(elapsed/1000000),n->timeout,expired);
++	if (elapsed>=500000000ull) {
++		sagit_slow_reply((unsigned)task_pid(current_task()),n->pid,(unsigned)(elapsed/1000000),n->timeout,expired,n->service);
+ 	}
+ }
+ /* Snapshot scalars under scheduler lock. Resolve names in BSD afterwards. */
+ unsigned
+-sagit_wait_snapshot(task_t task, uint64_t (*out)[6], unsigned limit)
++sagit_wait_snapshot(task_t task, uint64_t (*out)[11], unsigned limit)
+ {
+ 	if (!task || !task_lock_try(task)) { return 0; }
+ 	unsigned i=0;
+@@ -86,6 +89,12 @@ sagit_wait_snapshot(task_t task, uint64_t (*out)[6], unsigned limit)
+ 		out[i][1]=hint;
+ 		out[i][2]=asleep ? th->last_run_time : 0;
+ 		out[i][3]=reply ? n->pid : 0;
++		out[i][6]=0;
++		if (reply) {
++			memcpy(&out[i][6],n->service,40);
++			((char *)&out[i][6])[39]=0;
++			if (n->stamp) { out[i][2]=n->stamp; }
++		}
+ 		out[i][4]=port && !n->io ? n->timeout : 0;
+ 		out[i][5]=hit ? n->io : 0;
+ 		thread_unlock(th);
+-- 
+2.53.0
+

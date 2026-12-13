@@ -1,0 +1,159 @@
+From 1f26afa67ef5baf07492f100e6b8820484d6ec33 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 08:19:22 +0100
+Subject: [PATCH] Avoid redundant staging of cacheable row data and measure
+ live interaction
+
+---
+ bsd/dev/sweet_perf.c                  |  2 +-
+ iokit/Kernel/arm/SagitPace.h          | 22 ++++++++++++++++++++--
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 24 +++++++++++++++++-------
+ 3 files changed, 38 insertions(+), 10 deletions(-)
+
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index a26c38b..2d914e1 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -892,7 +892,7 @@ sagit_input_overlay_full(void)
+ 		}
+ 	}
+ 	if (pace_valid) {
+-		for (unsigned i=0; i<12; i++) { if (!sagit_watch || (i!=8 && i!=9)) { rows[offset++]=pace_rows[i]; } }
++		for (unsigned i=0; i<12; i++) { rows[offset++]=pace_rows[i]; }
+ 	}
+ 	if (sagit_hwdiag) {
+ 		uint32_t state = sagit_center_snapshot(), wires = sagit_center_wiring_snapshot();
+diff --git a/iokit/Kernel/arm/SagitPace.h b/iokit/Kernel/arm/SagitPace.h
+index ed026e2..92300bb 100644
+--- a/iokit/Kernel/arm/SagitPace.h
++++ b/iokit/Kernel/arm/SagitPace.h
+@@ -30,7 +30,10 @@ struct Summary {
+ 	unsigned n, bins[4], peak, low, fps10;
+ 	uint64_t total, copy;
+ };
+-static Summary test[2];
++static Summary test[2],live;
++static uint64_t sessionStart;
++static unsigned firstUs,firstPeak,firstCount;
++static bool waitingFirst;
+ static uint64_t read64(const uint64_t *v) { return __atomic_load_n(v, __ATOMIC_RELAXED); }
+ static void store64(uint64_t *v, uint64_t t) { __atomic_store_n(v, t, __ATOMIC_RELAXED); }
+ static unsigned us(uint64_t dt) { return (unsigned)MIN(tl_us(dt), 60000000ull); }
+@@ -92,6 +95,14 @@ static void record(uint64_t swap, uint64_t enter, uint64_t end)
+ 	unsigned id = __atomic_load_n(&touchSession, __ATOMIC_RELAXED);
+ 	bool continuous = id == lastSession;
+ 	lastSession = id;
++	if (!continuous) { waitingFirst=true; }
++	uint64_t start=read64(&sessionStart);
++	if (waitingFirst && start && swap>=start) {
++		firstUs=us(end-start);
++		firstPeak=MAX(firstPeak,firstUs);
++		firstCount++;
++		waitingFirst=false;
++	}
+ 	if (!prev || end <= prev) { return; }
+ 	uint64_t lit = read64(&lastLight);
+ 	unsigned gap = us(end-prev);
+@@ -100,6 +111,7 @@ static void record(uint64_t swap, uint64_t enter, uint64_t end)
+ 	    us(stripes), swap > prev ? us(swap-prev) : 0,
+ 	    scanned ? (unsigned)(100 * kept / scanned) : 0, us(read64(&late))};
+ 	if (!continuous || !active(end)) { return; }
++	if (live.n<300) { add(live,gap,s.load+s.scale+s.write); }
+ 	all.put(s);
+ 	if (lit && end >= lit && end-lit < second/6) { light.put(s); }
+ 	else { move.put(s); }
+@@ -177,6 +189,12 @@ static void lines(char (*out)[68])
+ 	unsigned high = us(__atomic_exchange_n(&worst,0ull,__ATOMIC_RELAXED));
+ 	snprintf(out[7],68,"CLOCK %s ticks%u miss%u late%u peak%uus",mode & 2 ? "abs60" : "timer",
+ 	    (unsigned)read64(&delivered),(unsigned)read64(&missed),us(read64(&late)),high);
++	if (mode==3) {
++		snprintf(out[8],68,"LIVE %u/300 %u.%ufps >50 %u max%ums copy%uus",live.n,
++		    live.fps10/10,live.fps10%10,live.bins[3],live.peak/1000,(unsigned)(live.copy/MAX(live.n,1u)));
++		snprintf(out[9],68,"FIRST n%u last%ums peak%ums",firstCount,firstUs/1000,firstPeak/1000);
++		return;
++	}
+ 	for (unsigned i=0;i<2;i++) {
+ 		Summary &s = test[i];
+ 		snprintf(out[8+i],68,"TEST %s %u/300 %u.%ufps max%ums copy%uus",i?"new":"prev",s.n,
+@@ -190,7 +208,7 @@ sagit_pace_touch(bool down)
+ 	using namespace SagitPace;
+ 	if (!mode) { return; }
+ 	uint64_t now = mach_absolute_time();
+-	if (down && !active(now)) { __atomic_add_fetch(&touchSession,1u,__ATOMIC_RELAXED); }
++	if (down && !active(now)) { store64(&sessionStart,now); __atomic_add_fetch(&touchSession,1u,__ATOMIC_RELAXED); }
+ 	store64(&lastTouch,now);
+ 	__atomic_store_n(&contact,down ? 1u : 0u,__ATOMIC_RELAXED);
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0fb1c1a..eee4292 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -759,7 +759,7 @@ sagit_gpu_diag_result(const char *status, uint32_t vbif, uint32_t khz, bool answ
+ }
+ 
+ #include "SagitPanel.h"
+-static bool panel_target;
++static bool panel_target, fast_cached, cached_source;
+ static bool fast_cpu, fast_strip_valid;
+ extern "C" bool
+ sagit_panel_allowed(void)
+@@ -931,7 +931,8 @@ AppleCLCD::startScaled(void)
+ 	uint32_t fast = 0;
+ 	fast_cpu = sweet_fbcon_inherited() && !hw && !panel_target && fPanelBpp == 4 &&
+ 	    fPanelW == 1080 && fPanelH == 1920 && fPanelStride == 4320 &&
+-	    PE_parse_boot_argn("sagit_fast", &fast, sizeof(fast)) && fast == 1;
++	    PE_parse_boot_argn("sagit_fast", &fast, sizeof(fast)) && (fast == 1 || fast == 2);
++	fast_cached = fast_cpu && fast == 2;
+ 	fPanel = ml_io_map_wcomb((vm_offset_t)fPhys, (vm_size_t)fRowBytes * fHeight);
+ 	fShadow = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+@@ -1013,16 +1014,22 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 		int32_t ly = (int32_t)(y * lh / fPanelH) - dy;
+ 		if (ly != last) {
+ 			uint64_t loadAt = (tl_on || SagitPace::mode) ? mach_absolute_time() : 0;
+-			memcpy(fRow, (const void *)(src + (uint64_t)(sy + ly) * bpr + (uint64_t)sx * 4), (size_t)w * 4);
+-			if (SagitContent::count) { SagitContent::row((unsigned)(ly+dy),(unsigned)dx,(unsigned)w,fRow); }
+-			same = compare && SagitPace::unchanged((unsigned)(ly+dy),(unsigned)dx,(unsigned)w,fRow);
++			/* Only aligned, cacheable, kernel-owned BGRA can bypass staging.
++			 * Keep a single streaming load for WC, dimming and client maps. */
++			const uint8_t *row=(const uint8_t *)(src+(uint64_t)(sy+ly)*bpr+(uint64_t)sx*4);
++			uint32_t dim=sagit_dim;
++			if (!fast || !cached_source || ((uintptr_t)row & 3) || dim!=256 || compare) {
++				memcpy(fRow,row,(size_t)w*4);
++				row=fRow;
++			}
++			if (SagitContent::count) { SagitContent::row((unsigned)(ly+dy),(unsigned)dx,(unsigned)w,row); }
++			same = compare && SagitPace::unchanged((unsigned)(ly+dy),(unsigned)dx,(unsigned)w,row);
+ 			if (loadAt) {
+ 				uint64_t cost = mach_absolute_time() - loadAt;
+ 				tl_copy += cost;
+ 				SagitPace::loads += cost;
+ 			}
+ 			if (same) { last = ly; continue; }
+-			uint32_t dim = sagit_dim;
+ 			for (int32_t k = 0; dim < 256 && k < w; k++) {
+ 				uint32_t p = ((const uint32_t *)fRow)[k];
+ 				((uint32_t *)fRow)[k] = (((p & 0xff00ffu) * dim >> 8) & 0xff00ffu) | (((p & 0xff00u) * dim >> 8) & 0xff00u) | (p & 0xff000000u);
+@@ -1030,7 +1037,7 @@ AppleCLCD::blitScaled(uintptr_t src, uint32_t bpr, int32_t sx, int32_t sy,
+ 			uint32_t i = 0;
+ 			uint32_t *o = (uint32_t *)fOut;
+ 			if (fast) {
+-				sagit_expand(o, (const uint32_t *)fRow, x0, x1, (unsigned)dx);
++				sagit_expand(o, (const uint32_t *)row, x0, x1, (unsigned)dx);
+ 				i = n;
+ 			}
+ 			for (; fPanelBpp == 4 && i < n; i++) {
+@@ -1899,7 +1906,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 					h = (int32_t)fHeight;
+ 					strip_full_next = false;
+ 				}
++				cached_source=fast_cached && !s->clientMemory && !sagit_renderer &&
++				    (s->mapCache==kIOMapDefaultCache || s->mapCache==kIOMapCopybackCache);
+ 				blitScaled(src + s->offset, s->bytesPerRow, sx, sy, dx, dy, w, h);
++				cached_source=false;
+ 			}
+ 			frame.scale += mach_absolute_time() - phase;
+ 		} else if (src != 0 && bpe == 4) {
+-- 
+2.53.0
+
