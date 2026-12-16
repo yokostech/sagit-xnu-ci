@@ -1,0 +1,203 @@
+From d148200af482ad2befb08339f91da08a2d8853dd Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:02:36 +0100
+Subject: [PATCH] Load the installed sensor app and follow the stock open order
+
+---
+ bsd/dev/sagit_fpc.c    | 74 ++++++++++++++++++++++++++++++++++--------
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/dev/sweet_gpu.c    |  4 ++-
+ bsd/dev/sweet_perf.c   |  2 +-
+ 4 files changed, 66 insertions(+), 16 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 879ea4c..a3f613a 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -286,6 +286,8 @@ static bool vacant[2];
+ static struct app candidates[2];
+ static struct fat volume;
+ static int nav_mode, nav_vendor;
++static int nav_outcome;         /* 1: app loaded, sensor init failed; 2: navigation ran */
++static bool nav_own;            /* the app came from the phone's own modem partition */
+ static char radio_state[68];
+ static bool radio_done;
+ const char *sagit_radio_state(void);
+@@ -377,16 +379,35 @@ nav_image(unsigned which)
+ 		memcpy(p, nav_ram[which], nav_sizes[which]);
+ 		return nav_digest(which, p);
+ 	}
+-	if (a->bytes != nav_sizes[which] || a->mdt != 7004 || a->segs != 8 || !nav_file(a->mdt_clus, a->mdt, p) ||
+-	    le32(p + 28) != 52 || le16(p + 42) != 32 || le16(p + 44) != 8) { return false; }
++	/* Owner, 2026-12-17 night: stock (fpc_tac_open, QSEECom_start_app from /vendor/firmware_mnt/image)
++	 * loads this phone's own signed app. The public build pinned below answered every command with
++	 * FPC_ERROR_NOT_INITIALIZED (-11) on dn0310. Accept the phone's own .mdt + segments when the layout
++	 * is sane; TrustZone checks the signature. The SHA256 goes on the strip (Fown) and the console. */
++	uint32_t ph = a->segs;
++	if (!ph || ph > 8 || a->mdt < 52 + 32 * ph || a->mdt > 0x4000 || a->bytes <= a->mdt ||
++	    a->bytes > 0x200000u - IMAGE || !nav_file(a->mdt_clus, a->mdt, p) || memcmp(p, "\x7f" "ELF", 4) != 0 ||
++	    p[4] != 1 || le32(p + 28) != 52 || le16(p + 42) != 32 || le16(p + 44) != ph) { return false; }
+ 	uint32_t used = a->mdt;
+-	for (unsigned i = 0; i < 8; i++) {
++	for (unsigned i = 0; i < ph; i++) {
+ 		uint32_t n = le32(p + 52 + i * 32 + 16);
+ 		if (!n || n > a->bytes - used || n != a->len[i] || !nav_file(a->clus[i], n, p + used)) { return false; }
+ 		used += n;
+ 	}
+ 	if (used != a->bytes) { return false; }
+-	return nav_digest(which, p);
++	if (a->mdt == 7004 && a->bytes == nav_sizes[which] && nav_digest(which, p)) {
++		fpc_mark("Fpub%c", which ? 'g' : 'f');
++		return true;
++	}
++	SHA256_CTX ctx;
++	uint8_t hash[32];
++	SHA256_Init(&ctx);
++	SHA256_Update(&ctx, p, a->bytes);
++	SHA256_Final(hash, &ctx);
++	printf("FPC: own %s app mdt %u B, %u segments, %u B, SHA256 %02x%02x%02x%02x%02x%02x%02x%02x...\n",
++	    which ? "goodixfp" : "fpcsgt", a->mdt, ph, a->bytes, hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]);
++	fpc_mark("Fown%c%02x%02x", which ? 'g' : 'f', hash[0], hash[1]);
++	nav_own = true;
++	return true;
+ }
+ 
+ static bool
+@@ -418,13 +439,13 @@ static char nav_detail[24];
+ static int
+ nav_error(unsigned cmd, char field, uint32_t code)
+ {
+-	if (cmd == 62) {
+-		snprintf(nav_detail, sizeof(nav_detail), "6.2%c%d", field, (int32_t)code);
++	if (cmd == 62 || cmd == 92) {
++		snprintf(nav_detail, sizeof(nav_detail), "%c.2%c%d", cmd == 62 ? '6' : '9', field, (int32_t)code);
+ 	} else {
+ 		snprintf(nav_detail, sizeof(nav_detail), "%u%c%d", cmd, field, (int32_t)code);
+ 	}
+ 	printf("FPC: sensor %s\n", nav_detail);
+-	fpc_mark("F%s", nav_detail);
++	fpc_mark("F%s%s", nav_detail, nav_own ? "o" : "");
+ 	return -1;
+ }
+ 
+@@ -446,9 +467,10 @@ nav_command(bool goodix, uint32_t cmd, uint32_t size)
+ 	if (!goodix) {
+ 		req[0] = size;
+ 		req[1] = NAV_PA + PAY;
+-		p[0] = cmd == 62 ? 6 : 10;
+-		p[1] = cmd == 62 ? 2 : cmd;
++		p[0] = cmd == 62 ? 6 : cmd == 92 ? 9 : 10;
++		p[1] = cmd == 62 || cmd == 92 ? 2 : cmd;
+ 		p[2] = ~0u;
++		if (cmd == 92) { p[3] = 0x400; }     /* fpc_tee_print_build_info: 1040-byte buffer, text at +16 */
+ 	} else {
+ 		clock_sec_t sec;
+ 		clock_nsec_t ns;
+@@ -504,10 +526,22 @@ nav_init(bool g)
+ 	if (!g) {
+ 		/* Stock fpc_hal_open (fingerprint.fpc.msm8998.so): fpc_tee_sensor_init,
+ 		 * command 10/4, is the first sensor command. Sensor info 6/2 before it
+-		 * answers FPC_ERROR_NOT_INITIALIZED (-11, the HAL's fpc_error_str). */
++		 * answers FPC_ERROR_NOT_INITIALIZED (-11, the HAL's fpc_error_str).
++		 * Stock sends 9/2 (build info) just before it and ignores the result. */
++		int b = nav_command(false, 92, PAY);
++		if (b == 0) {
++			char build[40];
++			const char *t = (const char *)nav + PAY + 16;
++			size_t k = 0;
++			for (; k < sizeof(build) - 1 && t[k]; k++) { build[k] = t[k] >= 0x20 && t[k] < 0x7f ? t[k] : '?'; }
++			build[k] = 0;
++			printf("FPC: TA build %s\n", build);
++			fpc_mark("F9ok");
++		}
++		nav_detail[0] = 0;
+ 		int r = nav_fpc(4);
+ 		if (r) { if (!nav_detail[0]) { fpc_mark("F4x%d", r); } return false; }
+-		fpc_mark("F4ok");
++		fpc_mark("F4ok%s", nav_own ? "o" : "");
+ 		if (nav_mode == 4) { fpc_sleep_ms(20); }
+ 		return !nav_fpc(2);
+ 	}
+@@ -585,6 +619,7 @@ nav_run(void)
+ 		bool loaded = nav_rpc(1, candidates[g].mdt, candidates[g].bytes);
+ 		if (!loaded) { fpc_mark("Fload!%.9s", fpc_state + (strncmp(fpc_state, "ret ", 4) ? 0 : 4)); }
+ 		bool ready = loaded && nav_init(g != 0);
++		nav_outcome = ready ? 2 : loaded ? 1 : 0;
+ 		if (!ready) {
+ 			size_t at = strlen(result);
+ 			if (nav_detail[0]) {
+@@ -767,7 +802,20 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (!fpc_on) { return; }
+ 	fpc_lookup_step();
+ 	fpc_mark("%slk%c%c", volume.bps ? "F" : "Fmodem!", vacant[0] ? 'v' : 'x', vacant[1] ? 'v' : 'x');
+-	if (nav_mode == 2 && volume.bps) { nav_run(); }
++	if (nav_mode == 2 && volume.bps) {
++		/* sagit_fp_id=3: the LineageOS wrapper's order (BiometricsFingerprint.cpp openHal): FPC first,
++		 * Goodix only when the FPC open fails. Never after a secure-world transport failure. */
++		bool fallback = nav_vendor == 3;
++		if (fallback) { nav_vendor = 1; }
++		nav_outcome = 0;
++		nav_run();
++		if (fallback && nav_outcome == 1 && !quarantine) {
++			printf("FPC: FPC sensor init failed (%s), trying Goodix like the stock wrapper\n", fpc_code);
++			nav_vendor = 2;
++			nav_own = false;
++			nav_run();
++		}
++	}
+ }
+ 
+ void
+@@ -778,7 +826,7 @@ sagit_fpc_start(void)
+ 	nav_mode = on;
+ 	nav_vendor = 0;
+ 	(void)PE_parse_boot_argn("sagit_fp_id", &nav_vendor, sizeof(nav_vendor));
+-	if (on >= 2 && on <= 4 && nav_vendor != 1 && nav_vendor != 2) {
++	if (on >= 2 && on <= 4 && nav_vendor != 1 && nav_vendor != 2 && !(on == 2 && nav_vendor == 3)) {
+ 		fpc_on = true;
+ 		fpc_mark("Fid?");
+ 		fpc_status("vendor unknown, side keys");
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 7f467db..0d1297f 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "ex0314"
++#define SAGIT_BUILD_TAG "dn0311"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 38730c3..9acc760 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1489,7 +1489,9 @@ sagit_nav_call(unsigned op, uint32_t id, uint32_t len, uint64_t r[3])
+ 	switch (op) {
+ 	case 0: return scm_call_fn(0x42000603, 1, 15, 0, 0, r);
+ 	case 1:
+-		if (id == 7004 && (len == 679240 || len == 1740069)) {
++		/* .mdt length, total length: the app the kernel read from the phone's own modem partition
++		 * (or a pinned public packet), laid out at pa + 0x40000 within the 2 MiB window. */
++		if (id >= 52 + 32 && id <= 0x4000 && len > id && len <= 0x200000u - 0x40000u) {
+ 			return scm_call_fn(0x72000101, 3, id, len, pa + 0x40000, r);
+ 		}
+ 		break;
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 6ac3770..51b1871 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -1229,7 +1229,7 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
+-	printf("SAGIT BUILD %s (experimental, 2026-12-16 local)\n", SAGIT_BUILD_TAG);
++	printf("SAGIT BUILD %s (daily-next5, 2026-12-17)\n", SAGIT_BUILD_TAG);
+ 	int enabled = 0;        /* sweetperf=1 only; never on the phone (default off since 2026-12-16 evening) */
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;
+-- 
+2.53.0
+
