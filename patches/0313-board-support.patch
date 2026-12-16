@@ -1,0 +1,151 @@
+From 376af6b769d8909435b559f4786b336141cf12e1 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Wed, 16 Dec 2026 23:06:45 +0100
+Subject: [PATCH] Correlate slow receives with frame gaps on request
+
+---
+ bsd/dev/sagit_events.h | 17 +++++++++++++++++
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/dev/sagit_watch.h  | 20 ++++++++++++++++++++
+ bsd/dev/sweet_perf.c   |  4 +++-
+ 4 files changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/dev/sagit_events.h b/bsd/dev/sagit_events.h
+index 111b0f9..60bb755 100644
+--- a/bsd/dev/sagit_events.h
++++ b/bsd/dev/sagit_events.h
+@@ -7,6 +7,15 @@ struct watch_msg {
+ 	char name[40];
+ };
+ static struct watch_msg watch_queue[512], watch_done[4];
++/* Only slow SB reply completions. Copy metadata under watch_done[0]'s
++ * existing guard, then keep a diagnostic-thread snapshot for the gap row. */
++struct watch_completion {
++	uint64_t tid, end;
++	unsigned client, ms;
++	char peer[40];
++};
++static struct watch_completion watch_latest, watch_gap;
++static bool watch_detail;
+ static unsigned
+ watch_client(unsigned pid)
+ {
+@@ -69,6 +78,12 @@ sagit_slow_reply(unsigned from,unsigned peer,unsigned elapsed,unsigned deadline,
+ 	if (!watch_enter(d)) { return; }
+ 	d->who=who; d->receiver=expired; d->peer=peer; d->ms=elapsed; d->deadline=deadline;
+ 	strlcpy(d->name,name,sizeof(d->name));
++	if (watch_detail && who == 1) {
++		watch_latest.tid = thread_tid(current_thread());
++		watch_latest.end = mach_absolute_time();
++		watch_latest.client = from;
++		watch_latest.ms = elapsed;
++	}
+ 	watch_leave(d);
+ }
+ static void
+@@ -130,10 +145,12 @@ watch_messages(void)
+ 		struct watch_msg *m=&watch_done[j],d;
+ 		if (!watch_enter(m)) { continue; }
+ 		d=*m; m->who=0;
++		if (watch_detail && !j && d.who) { watch_gap = watch_latest; }
+ 		watch_leave(m);
+ 		if (!d.who) { continue; }
+ 		const char *client=d.who==1?"SB":"BB";
+ 		watch_peer(j<2?d.peer:d.receiver,d.name);
++		if (watch_detail && !j) { strlcpy(watch_gap.peer,d.name,sizeof(watch_gap.peer)); }
+ 		char *row=watch_rows[j==0?5:9+j];
+ 		if (j<2) {
+ 			snprintf(row,68,"IPC %s %.25s[%u] %ums to%u %s",client,watch_short(d.name),d.peer,d.ms,d.deadline,d.receiver?"EXPIRED":"ended");
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 5b75f7c..d27b8d6 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0310"
++#define SAGIT_BUILD_TAG "ex0313"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sagit_watch.h b/bsd/dev/sagit_watch.h
+index 0062ade..7ed7ce3 100644
+--- a/bsd/dev/sagit_watch.h
++++ b/bsd/dev/sagit_watch.h
+@@ -7,6 +7,7 @@ extern void sagit_disk_line(char *,uint64_t);
+ extern unsigned sagit_wait_snapshot(task_t,uint64_t (*)[11],unsigned);
+ uint32_t sagit_new_fps;
+ static char watch_rows[16][68];
++static char watch_overlap[68];
+ static bool watch_show;
+ static unsigned watch_sb,watch_bb;
+ static uint64_t watch_threads[2][96][11];
+@@ -125,6 +126,23 @@ watch_describe(unsigned which,uint64_t now,bool logall,unsigned age)
+ 		}
+ 	}
+ 	if (!watch_count[which]) { return; }
++	/* A frame age and the latest completed IPC can describe different
++	 * threads or entirely disjoint intervals. Compare the selected SB
++	 * thread and only the portion of the slow receive inside this gap.
++	 * Correlation is not proof of dependency. No message contents. */
++	if (!which && watch_detail) {
++		uint64_t tid = watch_threads[0][best][0];
++		if (watch_gap.end && watch_gap.end <= now &&
++		    watch_gap.client == __atomic_load_n(&watch_sb,__ATOMIC_RELAXED)) {
++			uint64_t ago = perf_ns(now - watch_gap.end) / 1000000;
++			unsigned overlap = ago < age ? MIN(watch_gap.ms,age - (unsigned)ago) : 0;
++			snprintf(watch_overlap,68,"GAP SB %s t%llu %u/%ums %.23s",
++			    tid == watch_gap.tid ? "same" : "other",watch_gap.tid,
++			    overlap,watch_gap.ms,watch_short(watch_gap.peer));
++		} else {
++			strlcpy(watch_overlap,"GAP SB no prior slow receive",68);
++		}
++	}
+ 	for (unsigned j=0;j<2;j++) {
+ 		uint64_t *v=watch_threads[which][j?best:0];
+ 		char name[40]="";
+@@ -189,12 +207,14 @@ watch_update(void)
+ 		watch_count[0]=watch_count[1]=0;
+ 		proc_iterate(PROC_ALLPROCLIST,watch_visit,NULL,NULL,NULL);
+ 		if (recent || !held) {
++			watch_overlap[0]=0;
+ 			watch_describe(0,now,first,age);
+ 			watch_describe(1,now,first,age);
+ 			snprintf(watch_rows[2],68,"%s %ums %.49s",recent?"STALL":"IDLE",age,watch_rows[3]);
+ 			watch_show=recent;
+ 			if (recent) { held=20; snprintf(watch_rows[8],68,"AT %.63s",watch_rows[1]); }
+ 			for (unsigned i=1;i<=4;i++) { printf("SAGIT %s\n",watch_rows[i]); }
++			if (watch_overlap[0]) { printf("SAGIT %s\n",watch_overlap); }
+ 		}
+ 	}
+ 	if (held) { held--; }
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 519554a..6ac3770 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -1002,6 +1002,7 @@ sagit_input_overlay_full(void)
+ 		for (unsigned i=0;i<16;i++) {
+ 			if (watch_rows[i][0]) { rows[offset++]=watch_rows[i]; }
+ 		}
++		if (watch_overlap[0]) { rows[offset++]=watch_overlap; }
+ 	}
+ 	if (pace_valid) {
+ 		for (unsigned i=0; i<12; i++) { rows[offset++]=pace_rows[i]; }
+@@ -1228,7 +1229,7 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
+-	printf("SAGIT BUILD %s (daily-next4, 2026-12-16 local)\n", SAGIT_BUILD_TAG);
++	printf("SAGIT BUILD %s (experimental, 2026-12-16 local)\n", SAGIT_BUILD_TAG);
+ 	int enabled = 0;        /* sweetperf=1 only; never on the phone (default off since 2026-12-16 evening) */
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;
+@@ -1242,6 +1243,7 @@ sweet_perf_init(void)
+ 	uint32_t diag = 0;
+ 	sagit_hwdiag = PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1;
+ 	(void)PE_parse_boot_argn("sagit_flow", &flow_mode, sizeof(flow_mode));
++	watch_detail = (flow_mode & 128u) != 0;
+ 	sagit_input_trace_on = overlay != 0 || sagit_hwdiag;     /* the compact strip shows the last key */
+ 	if (PE_parse_boot_argn("sagit_top", &top, sizeof(top)) && top > 0 &&
+ 	    kernel_thread_start(sagit_top_thread, (void *)(uintptr_t)top, &thread) == KERN_SUCCESS) {

@@ -1,0 +1,36 @@
+From 5c3350068971b1ca6356c2546cb059fb3ae3d7e3 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Wed, 16 Dec 2026 22:59:28 +0100
+Subject: [PATCH] Identify local daily profile
+
+---
+ bsd/dev/sagit_status.h | 2 +-
+ bsd/dev/sweet_perf.c   | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 0b06890..5b75f7c 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0309"
++#define SAGIT_BUILD_TAG "dn0310"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index d3112d3..b14337f 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -1227,7 +1227,7 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
+-	printf("SAGIT BUILD %s (daily-next3, 2026-12-16 night)\n", SAGIT_BUILD_TAG);
++	printf("SAGIT BUILD %s (daily-next4, 2026-12-16 local)\n", SAGIT_BUILD_TAG);
+ 	int enabled = 0;        /* sweetperf=1 only; never on the phone (default off since 2026-12-16 evening) */
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;

@@ -1,0 +1,276 @@
+From a6cd0abcb7a83107f83eb27172f06d26dfb530fa Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Wed, 16 Dec 2026 23:03:46 +0100
+Subject: [PATCH] Add bounded offline service framing self-test
+
+---
+ bsd/dev/sagit_wlfw.h | 234 +++++++++++++++++++++++++++++++++++++++++++
+ bsd/dev/sweet_perf.c |   7 ++
+ 2 files changed, 241 insertions(+)
+ create mode 100644 bsd/dev/sagit_wlfw.h
+
+diff --git a/bsd/dev/sagit_wlfw.h b/bsd/dev/sagit_wlfw.h
+new file mode 100644
+index 0000000..882d904
+--- /dev/null
++++ b/bsd/dev/sagit_wlfw.h
+@@ -0,0 +1,234 @@
++/* SPDX-License-Identifier: MIT
++ * WCN3990 WLFW discovery and indication registration for SAGIT.
++ * Adapted from polaris-ios26 drivers/polaris-wland/{link,wland,qmi,wlfw}.c
++ * (2bf906eed375c998c27553f9f069cbb85d72c049). Transport omitted.
++ *
++ * MIT License
++ *
++ * Copyright (c) 2026 lxsc-zk (Polaris iOS 26.5 Contributors)
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ *
++ */
++#ifndef SAGIT_WLFW_H
++#define SAGIT_WLFW_H
++
++/* The includer supplies uint{8,16,32,64}_t and size_t. No aligned loads,
++ * allocations or I/O. Input is exactly one four-byte-padded QRTR v1 frame. */
++#define SAGIT_QRTR_CTRL 0xfffffffeu
++#define SAGIT_QRTR_BCAST 0xffffffffu
++#define SAGIT_QRTR_APPS 1u
++#define SAGIT_QRTR_MODEM 0u
++#define SAGIT_WLFW_PORT 0x20u
++#define SAGIT_WLFW_REGISTER_SIZE 60u
++
++struct sagit_wlfw_peer {
++	uint32_t node;
++	uint32_t port;
++};
++
++enum sagit_wlfw_event {
++	SAGIT_WLFW_SKIP,
++	SAGIT_WLFW_FOUND,
++	SAGIT_WLFW_GONE,
++	SAGIT_WLFW_REGISTERED,
++	SAGIT_WLFW_REJECTED,
++	SAGIT_WLFW_FW_READY,
++	SAGIT_WLFW_MSA_READY
++};
++
++struct sagit_wlfw_response {
++	uint16_t result;
++	uint16_t error;
++	uint64_t fw_status;
++	uint8_t has_status;
++	uint8_t confirm_rx;
++};
++
++static inline uint16_t
++sagit_qmi_u16(const uint8_t *p)
++{
++	return (uint16_t)(p[0] | p[1] << 8);
++}
++
++static inline uint32_t
++sagit_qmi_u32(const uint8_t *p)
++{
++	return sagit_qmi_u16(p) | (uint32_t)sagit_qmi_u16(p + 2) << 16;
++}
++
++static inline void
++sagit_qmi_put32(uint8_t *p, uint32_t v)
++{
++	for (unsigned i = 0; i < 4; i++) {
++		p[i] = (uint8_t)(v >> (8 * i));
++	}
++}
++
++static inline int
++sagit_wlfw_peer_valid(struct sagit_wlfw_peer peer)
++{
++	return peer.node == SAGIT_QRTR_MODEM && peer.port != 0 && peer.port < SAGIT_QRTR_CTRL;
++}
++
++/* instance is the upper 24 bits of the packed QRTR service version.
++ * Match the complete peer before acting on a DEL_SERVER event. */
++static inline enum sagit_wlfw_event
++sagit_wlfw_server(const uint8_t *p, size_t n, uint32_t instance, struct sagit_wlfw_peer *out)
++{
++	if (!p || !out || n != 52 || sagit_qmi_u32(p) != 1 ||
++	    sagit_qmi_u32(p + 8) != SAGIT_QRTR_MODEM || sagit_qmi_u32(p + 12) != SAGIT_QRTR_CTRL ||
++	    sagit_qmi_u32(p + 20) != 20 || sagit_qmi_u32(p + 28) != SAGIT_QRTR_CTRL) {
++		return SAGIT_WLFW_SKIP;
++	}
++	uint32_t type = sagit_qmi_u32(p + 4), dst = sagit_qmi_u32(p + 24);
++	uint32_t version = sagit_qmi_u32(p + 40);
++	struct sagit_wlfw_peer peer = {sagit_qmi_u32(p + 44), sagit_qmi_u32(p + 48)};
++	if ((type != 4 && type != 5) || (dst != SAGIT_QRTR_APPS && dst != SAGIT_QRTR_BCAST) ||
++	    sagit_qmi_u32(p + 32) != type || sagit_qmi_u32(p + 36) != 0x45 ||
++	    (version & 255) != 1 || (version >> 8) != instance || !sagit_wlfw_peer_valid(peer)) {
++		return SAGIT_WLFW_SKIP;
++	}
++	*out = peer;
++	return type == 4 ? SAGIT_WLFW_FOUND : SAGIT_WLFW_GONE;
++}
++
++/* QRTR DATA + IND_REGISTER (FW ready, MSA ready, pin result, client ID).
++ * Return the complete packet size, or zero without changing the output. */
++static inline size_t
++sagit_wlfw_register(struct sagit_wlfw_peer peer, uint16_t txn, uint8_t *p, size_t capacity)
++{
++	const uint8_t tlvs[] = {
++		0x10, 1, 0, 1, 0x13, 1, 0, 1, 0x14, 1, 0, 1,
++		0x15, 4, 0, 0x4c, 0x45, 0x4e, 0x4b
++	};
++	if (!p || capacity < SAGIT_WLFW_REGISTER_SIZE || !txn || !sagit_wlfw_peer_valid(peer)) {
++		return 0;
++	}
++	sagit_qmi_put32(p, 1);
++	sagit_qmi_put32(p + 4, 1);
++	sagit_qmi_put32(p + 8, SAGIT_QRTR_APPS);
++	sagit_qmi_put32(p + 12, SAGIT_WLFW_PORT);
++	sagit_qmi_put32(p + 16, 0);
++	sagit_qmi_put32(p + 20, 7 + sizeof(tlvs));
++	sagit_qmi_put32(p + 24, peer.node);
++	sagit_qmi_put32(p + 28, peer.port);
++	p[32] = 0;
++	p[33] = (uint8_t)txn;
++	p[34] = (uint8_t)(txn >> 8);
++	p[35] = 0x20;
++	p[36] = 0;
++	p[37] = sizeof(tlvs);
++	p[38] = 0;
++	for (size_t i = 0; i < sizeof(tlvs); i++) {
++		p[39 + i] = tlvs[i];
++	}
++	p[58] = p[59] = 0;
++	return SAGIT_WLFW_REGISTER_SIZE;
++}
++
++/* pending_txn=0 accepts only indications. The caller owns transaction
++ * lifetime, timers and QRTR flow control. Do not treat an early FW_READY
++ * indication as registration success. SKIP always leaves *out untouched. */
++static inline enum sagit_wlfw_event
++sagit_wlfw_rx(struct sagit_wlfw_peer peer, uint16_t pending_txn,
++    const uint8_t *p, size_t n, struct sagit_wlfw_response *out)
++{
++	if (!p || !out || n < 40 || !sagit_wlfw_peer_valid(peer) ||
++	    sagit_qmi_u32(p) != 1 || sagit_qmi_u32(p + 4) != 1 ||
++	    sagit_qmi_u32(p + 8) != peer.node || sagit_qmi_u32(p + 12) != peer.port ||
++	    sagit_qmi_u32(p + 24) != SAGIT_QRTR_APPS || sagit_qmi_u32(p + 28) != SAGIT_WLFW_PORT) {
++		return SAGIT_WLFW_SKIP;
++	}
++	/* Bound the QRTR size by the inner 16-bit length before rounding it. */
++	uint32_t len = sagit_qmi_u32(p + 20);
++	if (len != 7u + sagit_qmi_u16(p + 37) || n != 32u + ((len + 3u) & ~3u)) {
++		return SAGIT_WLFW_SKIP;
++	}
++	struct sagit_wlfw_response r = {0};
++	r.confirm_rx = sagit_qmi_u32(p + 16) != 0;
++	uint16_t id = sagit_qmi_u16(p + 35);
++	if (p[32] == 4 && len == 7 && (id == 0x21 || id == 0x2b)) {
++		*out = r;
++		return id == 0x21 ? SAGIT_WLFW_FW_READY : SAGIT_WLFW_MSA_READY;
++	}
++	if (p[32] != 2 || id != 0x20 || !pending_txn || sagit_qmi_u16(p + 33) != pending_txn) {
++		return SAGIT_WLFW_SKIP;
++	}
++	int got_result = 0;
++	for (uint32_t at = 39; at < 32 + len;) {
++		if (32 + len - at < 3) {
++			return SAGIT_WLFW_SKIP;
++		}
++		uint8_t tag = p[at];
++		uint16_t size = sagit_qmi_u16(p + at + 1);
++		at += 3;
++		if (size > 32 + len - at) {
++			return SAGIT_WLFW_SKIP;
++		}
++		if (tag == 2) {
++			if (got_result || size != 4) {
++				return SAGIT_WLFW_SKIP;
++			}
++			r.result = sagit_qmi_u16(p + at);
++			r.error = sagit_qmi_u16(p + at + 2);
++			got_result = 1;
++		} else if (tag == 0x10) {
++			if (r.has_status || size != 8) {
++				return SAGIT_WLFW_SKIP;
++			}
++			r.fw_status = sagit_qmi_u32(p + at) | (uint64_t)sagit_qmi_u32(p + at + 4) << 32;
++			r.has_status = 1;
++		}
++		at += size;
++	}
++	if (!got_result || (!r.result && r.error)) {
++		return SAGIT_WLFW_SKIP;
++	}
++	*out = r;
++	return r.result ? SAGIT_WLFW_REJECTED : SAGIT_WLFW_REGISTERED;
++}
++
++/* In-memory fixture only. No link, modem, memory assignment or file access. */
++static inline int
++sagit_wlfw_selftest(void)
++{
++	const uint8_t server[52] = {
++		1,0,0,0, 4,0,0,0, 0,0,0,0, 254,255,255,255,
++		0,0,0,0, 20,0,0,0, 1,0,0,0, 254,255,255,255,
++		4,0,0,0, 0x45,0,0,0, 1,0,0,0, 0,0,0,0, 0x34,0x12,0,0
++	};
++	const uint8_t ack[60] = {
++		1,0,0,0, 1,0,0,0, 0,0,0,0, 0x34,0x12,0,0,
++		0,0,0,0, 25,0,0,0, 1,0,0,0, 0x20,0,0,0,
++		2,0xcd,0xab,0x20,0,18,0, 2,4,0,0,0,0,0, 0x10,8,0,2
++	};
++	uint8_t req[SAGIT_WLFW_REGISTER_SIZE];
++	struct sagit_wlfw_peer peer;
++	struct sagit_wlfw_response r;
++	return sagit_wlfw_server(server, sizeof(server), 0, &peer) == SAGIT_WLFW_FOUND &&
++	       sagit_wlfw_register(peer, 0xabcd, req, sizeof(req)) == sizeof(req) &&
++	       sagit_qmi_u32(req + 28) == 0x1234 && sagit_qmi_u16(req + 33) == 0xabcd &&
++	       sagit_qmi_u32(req + 54) == 0x4b4e454c &&
++	       sagit_wlfw_rx(peer, 0xabcd, ack, sizeof(ack) - 1, &r) == SAGIT_WLFW_SKIP &&
++	       sagit_wlfw_rx(peer, 0xabcd, ack, sizeof(ack), &r) == SAGIT_WLFW_REGISTERED &&
++	       r.has_status && r.fw_status == 2;
++}
++
++#endif /* SAGIT_WLFW_H */
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index b14337f..519554a 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -46,6 +46,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include "sweet_gpu.h"
++#include "sagit_wlfw.h"
+ 
+ extern struct processor *cpu_to_processor(int cpu);
+ extern struct processor *thread_bind(struct processor *processor);
+@@ -1232,6 +1233,12 @@ sweet_perf_init(void)
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;
+ 	(void)PE_parse_boot_argn("sagit_overlay", &overlay, sizeof(overlay));
++	/* SPDX-License-Identifier: APSL-2.0 */
++	uint32_t qmitest = 0;
++	if (PE_parse_boot_argn("sagit_qmitest", &qmitest, sizeof(qmitest)) && qmitest == 1) {
++		printf("SAGIT QMI synthetic WLFW registration %s (offline)\n",
++		    sagit_wlfw_selftest() ? "PASS" : "FAIL");
++	}
+ 	uint32_t diag = 0;
+ 	sagit_hwdiag = PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1;
+ 	(void)PE_parse_boot_argn("sagit_flow", &flow_mode, sizeof(flow_mode));

@@ -1,0 +1,447 @@
+From db43c3aa1f96bba5523beff39464e13b63823aaf Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Wed, 16 Dec 2026 23:03:46 +0100
+Subject: [PATCH] Fence scanout with line and frame progress and retain frame
+ counters
+
+---
+ iokit/Kernel/arm/LICENSE.polaris      | 27 ++++++++
+ iokit/Kernel/arm/SagitPace.h          | 12 ++--
+ iokit/Kernel/arm/SagitPanel.h         | 93 ++++++++++++++++++++++++---
+ iokit/Kernel/arm/SagitScan.h          | 35 ++++++++++
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 38 +++++++++--
+ 5 files changed, 187 insertions(+), 18 deletions(-)
+ create mode 100644 iokit/Kernel/arm/LICENSE.polaris
+
+diff --git a/iokit/Kernel/arm/LICENSE.polaris b/iokit/Kernel/arm/LICENSE.polaris
+new file mode 100644
+index 0000000..6353b58
+--- /dev/null
++++ b/iokit/Kernel/arm/LICENSE.polaris
+@@ -0,0 +1,27 @@
++MIT License
++
++Copyright (c) 2026 lxsc-zk (Polaris iOS 26.5 Contributors)
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++
++---
++Note: Modifications to Apple's XNU kernel (under xnu/) remain subject to the
++Apple Public Source License (APSL) 2.0. This repository contains only source
++code, patches, and build/flashing scripts; it does NOT distribute any
++proprietary Apple OS binaries, IPSWs, dyld_shared_cache, or Qualcomm firmware.
+diff --git a/iokit/Kernel/arm/SagitPace.h b/iokit/Kernel/arm/SagitPace.h
+index 76091fd..a1b3448 100644
+--- a/iokit/Kernel/arm/SagitPace.h
++++ b/iokit/Kernel/arm/SagitPace.h
+@@ -61,7 +61,7 @@ static void add(Summary &s, unsigned gap, unsigned copy)
+ static void report(const Window &w, const char *tag, char *line, char *hist, char *stage)
+ {
+ 	Summary s = {};
+-	uint64_t be=0, q=0, l=0, x=0, wr=0, f=0, z=0, idle=0, skip=0, bb=0, sb=0, busy=0, span=0;
++	uint64_t be=0, q=0, l=0, x=0, wr=0, f=0, idle=0, skip=0, bb=0, sb=0, busy=0, span=0;
+ 	unsigned runner=0, wake=0, pairs=0;
+ 	for (unsigned i = 0; i < w.n; i++) {
+ 		const Sample &a = w.samples[i];
+@@ -69,7 +69,7 @@ static void report(const Window &w, const char *tag, char *line, char *hist, cha
+ 		add(s, a.gap, a.load+a.scale+a.write);
+ 		if (a.beginEnd) { be += a.beginEnd; pairs++; }
+ 		q += a.queue; l += a.load; x += a.scale; wr += a.write;
+-		f += a.fence; z += a.strip; idle += a.next; skip += a.skip; wake = MAX(wake,a.wake);
++		f += a.fence; idle += a.next; skip += a.skip; wake = MAX(wake,a.wake);
+ 		if (a.busy != ~0u) { bb += a.bb; sb += a.sb; busy += a.busy; span += a.gap; }
+ 	}
+ 	/* Mean of the slowest ceil(1%) gaps, not the instantaneous minimum. */
+@@ -78,6 +78,10 @@ static void report(const Window &w, const char *tag, char *line, char *hist, cha
+ 	unsigned n = MAX(1u, s.n);
+ 	snprintf(line,68,"%s n%u %u.%ufps low%u max%ums copy%uus late%u",tag,s.n,
+ 	    s.fps10/10,s.fps10%10,s.low,s.peak/1000,(unsigned)(s.copy/n),wake);
++	if (mode == 9) {
++		snprintf(line,68,"%s n%u %u.%ufps low%u max%ums copy%uus sync%uus",tag,s.n,
++		    s.fps10/10,s.fps10%10,s.low,s.peak/1000,(unsigned)(s.copy/n),(unsigned)(f/n));
++	}
+ 	if (hist) {
+ 		snprintf(hist,68,"GAPS <=20/34/50/>50 %u/%u/%u/%u skip%u%%",
+ 		    s.bins[0],s.bins[1],s.bins[2],s.bins[3],(unsigned)(skip/n));
+@@ -227,9 +231,9 @@ static void lines(char (*out)[68])
+ 	report(move,"OTHER",out[3],NULL,out[4]);
+ 	report(light,"LIGHT",out[5],NULL,out[6]);
+ 	unsigned high = us(__atomic_exchange_n(&worst,0ull,__ATOMIC_RELAXED));
+-	snprintf(out[7],68,"CLOCK %s ticks%u miss%u late%u peak%uus",mode & 2 ? "abs60" : "timer",
++	snprintf(out[7],68,"CLOCK %s ticks%u miss%u late%u peak%uus",mode == 9 ? "scan" : mode & 2 ? "abs60" : "timer",
+ 	    (unsigned)read64(&delivered),(unsigned)read64(&missed),us(read64(&late)),high);
+-	if (mode==3) {
++	if (mode==3 || mode==9) {
+ 		snprintf(out[8],68,"LIVE %u/300 %u.%ufps >50 %u max%ums copy%uus",live.n,
+ 		    live.fps10/10,live.fps10%10,live.bins[3],live.peak/1000,(unsigned)(live.copy/MAX(live.n,1u)));
+ 		snprintf(out[9],68,"FIRST n%u last%ums peak%ums",firstCount,firstUs/1000,firstPeak/1000);
+diff --git a/iokit/Kernel/arm/SagitPanel.h b/iokit/Kernel/arm/SagitPanel.h
+index facc7b1..aec552c 100644
+--- a/iokit/Kernel/arm/SagitPanel.h
++++ b/iokit/Kernel/arm/SagitPanel.h
+@@ -59,8 +59,11 @@ static struct {
+ 	IOInterruptEventSource *source;
+ 	SweetSurface *front[2];
+ 	uint64_t stamp, lastSent, submitted, started, minIRQ;
++	uint64_t waited;
++	SagitScan::Position queued;
++	uint32_t latched, irqAtFlip;
+ 	uint32_t mask, saved, count, spurious, reason;
+-	bool sync, masked, inFlight, allowSlots;
++	bool sync, masked, inFlight, allowSlots, fenced, inSwap, disarmed;
+ } scan;
+ 
+ static uint64_t
+@@ -157,8 +160,16 @@ AppleCLCD::scanStart(void)
+ 		ScanIO smmu = {ml_io_map(0x0cd00000, 0x40000)};
+ 		unrestricted = smmu.base && bypass(smmu);
+ 	}
+-	if (bits & 2) {
+-		scan.plan.build(io, unrestricted);
++	if (bits == 7) {
++		/* Direct or inherited CPU in the comparison run. A copy to
++		 * QSEED3 staging buffers is still available separately (3). */
++		scan.reason = 10;
++		if (!unrestricted || !scan.plan.build(io, true) || !scan.plan.plane) {
++			scan.plan.stopped = true;
++			return;
++		}
++	} else if (bits & 2) {
++		scan.plan.build(io, false);
+ 	}
+ 	scan.reason = 5;
+ 	io.write(Clear, scan.plan.edge);
+@@ -167,6 +178,7 @@ AppleCLCD::scanStart(void)
+ 		return;
+ 	}
+ 	scan.mask = bits;
++	scan.fenced = bits == 7;
+ 	scan.started = mach_absolute_time();
+ 	io.write(Enable, scan.saved | scan.plan.edge);
+ 	io.barrier();
+@@ -187,6 +199,16 @@ AppleCLCD::scanRestore(unsigned error)
+ 		if (!scan.plan.restore(scan.io)) {
+ 			error = 8;
+ 		}
++		if (scan.fenced) {
++			for (unsigned i = 0; i < 36 && scan_powered() &&
++			    (scan.io.read(SagitScan::Flush) & scan.plan.flush); i++) {
++				IOSleep(1);
++			}
++			if (scan.io.read(SagitScan::Flush) & scan.plan.flush) { error = 8; }
++			SagitPace::invalidate();
++			fast_strip_valid = false;
++			strip_visibility(false);
++		}
+ 		strip_full_next = true;
+ 		strip_drawn = 0;
+ 		scan.inFlight = false;
+@@ -194,6 +216,7 @@ AppleCLCD::scanRestore(unsigned error)
+ 	if (error) {
+ 		scan.plan.stopped = true;
+ 		scan.reason = error;
++		__atomic_store_n(&scan.disarmed, true, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&scan.allowSlots, false, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&sagit_scanout_enabled, false, __ATOMIC_RELEASE);
+ 		if (error != 9) {
+@@ -209,15 +232,21 @@ AppleCLCD::scanFired(OSObject *owner, IOInterruptEventSource *, int)
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t t = __atomic_load_n(&scan.stamp, __ATOMIC_ACQUIRE);
+ 	if (__atomic_load_n(&scan.masked, __ATOMIC_ACQUIRE) ||
+-	    !scan.cadence.tick(scan_ns(t)) || t <= scan.lastSent ||
+-	    scan_ns(t - scan.lastSent) < 11000000) {
++	    !scan.cadence.tick(scan_ns(t))) {
+ 		return;
+ 	}
+ 	if (__atomic_exchange_n(&scan.allowSlots, false, __ATOMIC_ACQ_REL)) {
+ 		__atomic_store_n(&sagit_scanout_enabled, true, __ATOMIC_RELEASE);
++		if (__atomic_load_n(&scan.disarmed, __ATOMIC_ACQUIRE)) {
++			__atomic_store_n(&sagit_scanout_enabled, false, __ATOMIC_RELEASE);
++		}
+ 	}
+ 	__atomic_store_n(&scan.sync, true, __ATOMIC_RELEASE);
+-	fb->vsyncDeliver(t);
++	/* A free-running timer can stay just ahead of TE indefinitely.
++	 * With stable IRQs suppress only the duplicate notification. */
++	if (t > scan.lastSent && scan_ns(t - scan.lastSent) >= 11000000) {
++		fb->vsyncDeliver(t);
++	}
+ 	fb->fVsync->setTimeoutUS(21500);
+ }
+ 
+@@ -259,10 +288,14 @@ AppleCLCD::scanCheck(void)
+ 		return;
+ 	}
+ 	ScanIO &io = scan.io;
++	Position pos = {};
+ 	if (!(io.read(Flush) & scan.plan.flush) &&
+ 	    io.read(Vig + 0x14) == scan.plan.address &&
+-	    (scan.plan.edge != Te || (io.read(Status) & Done))) {
++	    (scan.plan.edge != Te || (io.read(Status) & Done)) &&
++	    (!scan.fenced || (__atomic_load_n(&scan.count, __ATOMIC_RELAXED) != scan.irqAtFlip &&
++	    pos.read(io, scan.plan.edge) && pos.frame != scan.queued.frame))) {
+ 		scan.inFlight = false;
++		if (scan.fenced) { scan.latched++; }
+ 		return;
+ 	}
+ 	if (scan_ns(mach_absolute_time() - scan.submitted) > 55000000u) {
+@@ -335,7 +368,20 @@ AppleCLCD::scanShow(SweetSurface *s, uintptr_t src)
+ 		return false;
+ 	}
+ 	bool direct = slot(s->scanoutPA) && (p.plane || !strip_n);
++	if (scan.fenced && (!scan.inSwap || !direct ||
++	    !__atomic_load_n(&sagit_scanout_enabled, __ATOMIC_ACQUIRE))) {
++		return false;
++	}
+ 	uint32_t pa = direct ? s->scanoutPA : (p.address == Base + Span ? Base : Base + Span);
++	/* The normal scaled path samples every fourth logical row for WATCH.
++	 * Sample the same visible pixels from the cacheable source. No reads
++	 * of the WC panel. Never include the diagnostic strip in the sample. */
++	if (scan.fenced && SagitContent::count) {
++		unsigned end = strip_n == 2 ? ((1920u - 48u - 1u) * Height / 1920u) + 1u : Height;
++		for (unsigned y = 0; y < end; y += 4) {
++			SagitContent::row(y, 0, Width, (const uint8_t *)(src + y * Pitch));
++		}
++	}
+ 	if (!direct) {
+ 		uintptr_t dst = fPanel + pa - Base;
+ 		memcpy((void *)dst, (const void *)src, Pitch * Height);
+@@ -348,6 +394,18 @@ AppleCLCD::scanShow(SweetSurface *s, uintptr_t src)
+ 	if (!p.active && p.plane) {
+ 		scan_strip(fPanel + Strip, true);
+ 	}
++	if (scan.fenced) {
++		uint64_t start = mach_absolute_time();
++		for (unsigned i = 0; i < 6 && !scan.queued.read(scan.io, p.edge); i++) {
++			if (!scan_powered()) { break; }
++			IOSleep(1);
++		}
++		scan.waited += mach_absolute_time() - start;
++		if (!scan.queued.read(scan.io, p.edge)) {
++			scanRestore(11);
++			return false;
++		}
++	}
+ 	if (p.edge == Te) {
+ 		scan.io.write(Clear, Done);
+ 	}
+@@ -358,6 +416,7 @@ AppleCLCD::scanShow(SweetSurface *s, uintptr_t src)
+ 		return false;
+ 	}
+ 	scan.submitted = mach_absolute_time();
++	scan.irqAtFlip = __atomic_load_n(&scan.count, __ATOMIC_RELAXED);
+ 	scan.inFlight = true;
+ 	if (direct) {
+ 		s->retain();
+@@ -365,6 +424,21 @@ AppleCLCD::scanShow(SweetSurface *s, uintptr_t src)
+ 	OSSafeReleaseNULL(scan.front[1]);
+ 	scan.front[1] = scan.front[0];
+ 	scan.front[0] = direct ? s : NULL;
++	if (scan.fenced) {
++		/* Hold SwapEnd until the previous front buffer has retired.
++		 * A retain alone doesn't stop backboardd drawing into it. The
++		 * interrupt updates count without acquiring fPresentLock. */
++		for (unsigned i = 0; i < 40 && scan.inFlight && scan_powered(); i++) {
++			IOSleep(1);
++			scanCheck();
++		}
++		scan.waited += mach_absolute_time() - scan.submitted;
++		if (scan.inFlight || !p.active) {
++			scanRestore(12);
++			return false;
++		}
++		strip_visibility(strip_key && strip_n == 2);
++	}
+ 	return true;
+ }
+ 
+@@ -396,7 +470,10 @@ sagit_scan_line(char *out, size_t size, bool full)
+ 	const char *edge = !__atomic_load_n(&scan.sync, __ATOMIC_ACQUIRE) ? "tm" :
+ 	    p.edge == Video ? "VB" : p.external ? "TE" : "PP";
+ 	const char *mode = !p.active ? "cpu" : slot(p.address) ? "flip" : "q3";
+-	if (full) {
++	if (full && scan.fenced) {
++		snprintf(out, size, "SCAN %s %s line%u ok%u direct%u err%u",
++		    edge, mode, scan.queued.line, scan.latched, p.direct, scan.reason);
++	} else if (full) {
+ 		snprintf(out, size, "SCAN %s %s irq%u flip%u direct%u err%u",
+ 		    edge, mode, __atomic_load_n(&scan.count, __ATOMIC_RELAXED), p.flips, p.direct, scan.reason);
+ 	} else if (scan.reason) {
+diff --git a/iokit/Kernel/arm/SagitScan.h b/iokit/Kernel/arm/SagitScan.h
+index 4ebddb1..86f3f0e 100644
+--- a/iokit/Kernel/arm/SagitScan.h
++++ b/iokit/Kernel/arm/SagitScan.h
+@@ -24,6 +24,41 @@ enum : uint32_t {
+ };
+ static_assert(2 * Span <= Strip && Span < Slot, "scanout overlap");
+ static_assert(Pool + Slot * Slots <= Base + 0x2400000u, "outside display RAM");
++static_assert(Pool + Slot * Slots <= 0x9f000000u, "FPC workspace");
++
++/* SPDX-License-Identifier: APSL-2.0
++ * Synchronous swap and line-window design adapted from polaris-ios26
++ * (MIT, copyright (c) 2026 lxsc-zk, see LICENSE.polaris).
++ * MSM8998 register map: dpu_hw_pingpong.c / dpu_hw_intf.c.
++ * The sagit command panel can leave INTF1 counting disabled. Its read
++ * pointer and frame are in the same word. Never enable either counter. */
++struct Position {
++	uint32_t frame, line;
++	template <class Reg> bool read(Reg &r, uint32_t edge) {
++		if (edge == Te) {
++			uint32_t init = r.read(Pp + 0x10) & 0xffff;
++			uint32_t height = r.read(Pp + 8) & 0xffff;
++			uint32_t sample = r.read(Pp + 0x14);
++			uint32_t raw = sample & 0xffff;
++			if (sample == ~0u || height <= init || raw < init || raw >= height) {
++				return false;
++			}
++			frame = sample >> 16;
++			line = raw - init;
++		} else if (edge == Video) {
++			const unsigned intf = 0x6a800;
++			if (r.read(intf + 0xa8) != 3u) { return false; }
++			frame = r.read(intf + 0xac);
++			line = r.read(intf + 0xb0);
++			if (frame != r.read(intf + 0xac)) { return false; }
++		} else {
++			return false;
++		}
++		/* Keep programming away from either end of the 1920-line
++		 * raster. The SDM845 portrait panel has a different height. */
++		return line >= 40 && line < 1728;
++	}
++};
+ 
+ static inline bool
+ slot(uint32_t pa)
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9026108..aa37779 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -771,9 +771,9 @@ sagit_gpu_diag_result(const char *status, uint32_t vbif, uint32_t khz, bool answ
+ 	    status, vbif, khz, !attempted ? "no resources owned" : off ? "off" : "off unverified");
+ }
+ 
++static bool fast_cpu, fast_strip_valid;
+ #include "SagitPanel.h"
+ static bool panel_target, fast_cached, cached_source;
+-static bool fast_cpu, fast_strip_valid;
+ /* Establish the fixed mapping once even if the full diagnostics are
+  * visible during GPU startup. The live draw gate still owns each frame. */
+ extern "C" bool
+@@ -867,7 +867,13 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_vsync_hz", &vhz, sizeof(vhz));
+ 	sweet_fb_vsync_us = 1000000 / MAX(vhz, 10u);
+ 	scanStart();
+-	if (sweet_fbcon_inherited() && fScaled && !scan.mask && vhz == 60 &&
++	if (scan.fenced && vhz == 60 && pacing == 3) {
++		/* Keep TOUCH and LIVE. Hardware IRQs with the timer as
++		 * watchdog must not race a second absolute 60 Hz thread. */
++		nanoseconds_to_absolutetime(NSEC_PER_SEC, &SagitPace::second);
++		strip_key = fast_cpu && !sagit_renderer && (flow & 64u);
++		SagitPace::mode = 9;
++	} else if (sweet_fbcon_inherited() && fScaled && !scan.mask && vhz == 60 &&
+ 	    (pacing == 1 || pacing == 3 || pacing == 7)) {
+ 		nanoseconds_to_absolutetime(NSEC_PER_SEC, &SagitPace::second);
+ 		if (fast_cached && !sagit_renderer && pacing == 3 && (flow & 32u)) {
+@@ -961,7 +967,7 @@ AppleCLCD::startScaled(void)
+ 	    fPanelBpp == 4 && fPanelW == 1080 && fPanelH == 1920 && fPanelStride == 4320 &&
+ 	    PE_parse_boot_argn("sagit_gpuscale", &scale, sizeof(scale)) && scale == 1;
+ 	uint32_t fast = 0;
+-	fast_cpu = sweet_fbcon_inherited() && !hw && fPanelBpp == 4 &&
++	fast_cpu = sweet_fbcon_inherited() && (!hw || hw == 7) && fPanelBpp == 4 &&
+ 	    fPanelW == 1080 && fPanelH == 1920 && fPanelStride == 4320 &&
+ 	    PE_parse_boot_argn("sagit_fast", &fast, sizeof(fast)) && (fast == 1 || fast == 2);
+ 	fast_cached = fast_cpu && fast == 2;
+@@ -1311,6 +1317,10 @@ void
+ AppleCLCD::vsyncDeliver(uint64_t now)
+ {
+ 	AppleCLCD *fb = this;
++	if (SagitPace::mode == 9) {
++		uint64_t prev = SagitPace::read64(&SagitPace::tick);
++		SagitPace::clockNote(now, prev ? prev + SagitPace::second / 60 : now, 0);
++	}
+ 	scan.lastSent = now;
+ 	uint64_t count = ++fb->fVsyncCount;
+ 	uint64_t values[6] = {
+@@ -1381,6 +1391,10 @@ extern "C" void sweet_user_backtrace(const char *tag);
+ void
+ AppleCLCD::swap(const uint8_t *rec, uint64_t started)
+ {
++	/* In the direct profile, take locks in presenter order and drain
++	 * this record in the caller. Never sleep while holding fLock. */
++	bool sync = scan.fenced && !__atomic_load_n(&scan.disarmed, __ATOMIC_ACQUIRE);
++	if (sync) { IOLockLock(fPresentLock); }
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+@@ -1393,8 +1407,16 @@ AppleCLCD::swap(const uint8_t *rec, uint64_t started)
+ 	if (ns < 200 * NSEC_PER_MSEC) {         /* longer: idle, not a frame gap */
+ 		sweet_fb_stat_gap[ns < 20 * NSEC_PER_MSEC ? 0 : ns < 37 * NSEC_PER_MSEC ? 1 : ns < 54 * NSEC_PER_MSEC ? 2 : 3]++;
+ 	}
+-	IOLockWakeup(fLock, &fDirty, true);
++	if (!sync) { IOLockWakeup(fLock, &fDirty, true); }
+ 	IOLockUnlock(fLock);
++	if (sync) {
++		if (!fBlanked) {
++			scan.inSwap = true;
++			presentPending();
++			scan.inSwap = false;
++		}
++		IOLockUnlock(fPresentLock);
++	}
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
+@@ -1656,6 +1678,7 @@ AppleCLCD::overlayCompact(const char *const *lines, uint32_t count)
+ 		using namespace SagitScan;
+ 		if (scan.plan.plane) {
+ 			scan_strip(fPanel + Strip, true);
++			strip_visibility(strip_key && strip_n == 2);
+ 		} else if (!slot(scan.plan.address)) {
+ 			scan_strip(fPanel + scan.plan.address - Base + (Height - 32u) * Pitch, false);
+ 		}
+@@ -1742,6 +1765,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 	frame.enter = entered;
+ 	frame.swap = fSwapTime;
+ 	tl_write = tl_copy = 0;
++	scan.waited = 0;
+ 	SagitPace::loads = SagitPace::writes = SagitPace::blit = SagitPace::stripes = 0;
+ 	SagitPace::waitFence = SagitPace::kept = SagitPace::scanned = SagitPace::compared = 0;
+ 
+@@ -1984,6 +2008,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 			renderer_account(now, draw_ns, frame.gpu, frame.repeat);
+ 		}
+ 	}
++	if (SagitPace::mode) {
++		SagitPace::blit = frame.scale > scan.waited ? frame.scale - scan.waited : 0;
++		SagitPace::waitFence = frame.wait + scan.waited;
++	}
+ 	if (flipped || scan.plan.active) {
+ 		return flipped;
+ 	}
+@@ -2005,9 +2033,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		sweet_fbcon_kick(false); /* Publish CPU writes to firmware scanout. */
+ 	}
+ 	if (SagitPace::mode) {
+-		SagitPace::blit = frame.scale;
+ 		SagitPace::stripes = frame.strip;
+-		SagitPace::waitFence = frame.wait;
+ 	}
+ 	if (tl_on && copied && sagit_renderer) {
+ 		frame.end = mach_absolute_time();
