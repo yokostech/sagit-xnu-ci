@@ -1,0 +1,66 @@
+From ed10913ce25b1596e37932a8d96975f37b1726fd Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 03:19:57 +0100
+Subject: [PATCH] Limit sandbox extension issue to tccd and log callers
+
+---
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/kern/sweet_amfi.c  | 22 ++++++++++++++++++----
+ 2 files changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 35161d8..03b055b 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0302"
++#define SAGIT_BUILD_TAG "dn0306"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 2f2340e..215e7c3 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -335,6 +335,8 @@ sweet_sandbox_container_path(user_addr_t arg)
+  * ("Failed to issue Sandbox Extension", kTCCErrorDomain 6), assetsd aborts with "assetsd requires
+  * TCCPhotosService access" and Photos asserts on its empty library (VM, home-test.img, 2026-12-16).
+  * On stock iOS the issue succeeds. Nothing is enforced here, so a token only has to be a string.
++ * Only tccd gets tokens: with tokens for everyone, CollectionsPoster (the wallpaper) never checked in
++ * within launchd's timeout in the VM and the home screen stayed white; other issuers keep the old ENOENT.
+  *
+  * Op 5, libsystem_sandbox __sandbox_extension_issue (iOS 20H392, disassembled):
+  *   arg -> {char *class; u64; char *path; u64 flags; char *token (malloc 2048); i64; u64}
+@@ -395,10 +397,22 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 	switch (call) {
+ 	case 4:         /* container path (pid) */
+ 		return sweet_sandbox_container_path(arg);
+-	case 5:         /* extension issue */
+-		return sweet_sandbox_extension_issue(arg);
+-	case 6:         /* extension consume */
+-		return sweet_sandbox_extension_consume(arg);
++	case 5:         /* extension issue: tccd only, ENOENT for everyone else as before */
++	case 6: {       /* extension consume */
++		static int logged;
++		char who[32];
++		proc_name(proc_pid(p), who, sizeof(who));
++		bool tccd = strncmp(who, "tccd", sizeof(who)) == 0;
++		if (logged < 48) {
++			logged++;
++			printf("SWEET Sandbox: %s by %s%s\n", call == 5 ? "issue" : "consume", who,
++			    call == 5 && !tccd ? " refused" : "");
++		}
++		if (call == 6) {
++			return sweet_sandbox_extension_consume(arg);
++		}
++		return tccd ? sweet_sandbox_extension_issue(arg) : ENOENT;
++	}
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
+-- 
+2.53.0
+
