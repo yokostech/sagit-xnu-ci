@@ -1,0 +1,144 @@
+From 65c98b387e75f4949236f76e653f5e6d33603701 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Wed, 16 Dec 2026 23:09:27 +0100
+Subject: [PATCH] Honor the source pitch in reserved scanout slots
+
+---
+ bsd/dev/sagit_status.h            |  2 +-
+ iokit/Kernel/arm/SagitPanel.h     | 11 ++++++-----
+ iokit/Kernel/arm/SagitScan.h      | 21 +++++++++++++++++++--
+ iokit/Kernel/arm/SweetSurface.cpp |  4 ++--
+ 4 files changed, 28 insertions(+), 10 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index d27b8d6..7f467db 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "ex0313"
++#define SAGIT_BUILD_TAG "ex0314"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/SagitPanel.h b/iokit/Kernel/arm/SagitPanel.h
+index aec552c..287306a 100644
+--- a/iokit/Kernel/arm/SagitPanel.h
++++ b/iokit/Kernel/arm/SagitPanel.h
+@@ -350,9 +350,10 @@ AppleCLCD::scanShow(SweetSurface *s, uintptr_t src)
+ 	Plan &p = scan.plan;
+ 	if (!p.count || p.stopped || !scan_powered() || !__atomic_load_n(&scan.sync, __ATOMIC_ACQUIRE) ||
+ 	    sagit_overlay_rows || sagit_dim != 256 || fBlanked || s->clientMemory ||
+-	    s->width != Width || s->height != Height || s->bytesPerRow != Pitch ||
++	    s->width != Width || s->height != Height || !p.accepts(s->bytesPerRow) ||
++	    (!scan.fenced && s->bytesPerRow != Pitch) ||
+ 	    s->pixelFormat != 0x42475241u || s->offset || s->planeCount ||
+-	    s->memory->getLength() < Pitch * Height) {
++	    s->memory->getLength() < s->bytesPerRow * Height) {
+ 		return false;
+ 	}
+ 	/* Wait for the previous address latch and, in command mode, a
+@@ -379,7 +380,7 @@ AppleCLCD::scanShow(SweetSurface *s, uintptr_t src)
+ 	if (scan.fenced && SagitContent::count) {
+ 		unsigned end = strip_n == 2 ? ((1920u - 48u - 1u) * Height / 1920u) + 1u : Height;
+ 		for (unsigned y = 0; y < end; y += 4) {
+-			SagitContent::row(y, 0, Width, (const uint8_t *)(src + y * Pitch));
++			SagitContent::row(y, 0, Width, (const uint8_t *)(src + y * s->bytesPerRow));
+ 		}
+ 	}
+ 	if (!direct) {
+@@ -389,7 +390,7 @@ AppleCLCD::scanShow(SweetSurface *s, uintptr_t src)
+ 			scan_strip(dst + (Height - 32u) * Pitch, false);
+ 		}
+ 	} else {
+-		clean_dcache64((addr64_t)src, Pitch * Height, FALSE);
++		clean_dcache64((addr64_t)src, s->bytesPerRow * Height, FALSE);
+ 	}
+ 	if (!p.active && p.plane) {
+ 		scan_strip(fPanel + Strip, true);
+@@ -410,7 +411,7 @@ AppleCLCD::scanShow(SweetSurface *s, uintptr_t src)
+ 		scan.io.write(Clear, Done);
+ 	}
+ 	scan.io.barrier();
+-	if (!p.flip(scan.io, pa, direct)) {
++	if (!p.flip(scan.io, pa, direct, s->bytesPerRow)) {
+ 		strip_full_next = true;
+ 		scanRestore(8);
+ 		return false;
+diff --git a/iokit/Kernel/arm/SagitScan.h b/iokit/Kernel/arm/SagitScan.h
+index 86f3f0e..c4cbb8b 100644
+--- a/iokit/Kernel/arm/SagitScan.h
++++ b/iokit/Kernel/arm/SagitScan.h
+@@ -25,6 +25,14 @@ enum : uint32_t {
+ static_assert(2 * Span <= Strip && Span < Slot, "scanout overlap");
+ static_assert(Pool + Slot * Slots <= Base + 0x2400000u, "outside display RAM");
+ static_assert(Pool + Slot * Slots <= 0x9f000000u, "FPC workspace");
++/* With sagit_rows=0 CA can request 3072. It fits an individual direct
++ * slot but two such rasters would overwrite the strip in staging RAM. */
++static_assert(3072u * Height <= Slot, "direct pitch exceeds slot");
++static inline bool
++direct_pitch(uint32_t pitch)
++{
++	return pitch == Pitch || pitch == 3072u;
++}
+ 
+ /* SPDX-License-Identifier: APSL-2.0
+  * Synchronous swap and line-window design adapted from polaris-ios26
+@@ -135,7 +143,7 @@ struct Cadence {
+ struct Plan {
+ 	struct Word { uint32_t offset, original, value; };
+ 	Word words[56];
+-	unsigned count;
++	unsigned count, strideWord;
+ 	uint32_t edge, flush, address, flips, direct, failures;
+ 	bool plane, active, stopped, external;
+ 
+@@ -191,6 +199,7 @@ struct Plan {
+ 		 * Bilinear (3), 8-bit, blend, no detail enhancer or LUT. */
+ 		uint32_t h = (Width << 21) / 1080, v = (Height << 21) / 1920;
+ 		save(r, Vig, Size);
++		strideWord = count;
+ 		save(r, Vig + 0x24, (r.read(Vig + 0x24) & 0xffff0000u) | Pitch);
+ 		extent(r, Vig, Size);
+ 		save(r, Vig + 0x38, r.read(Vig + 0x38) | (1u << 31));
+@@ -251,13 +260,21 @@ struct Plan {
+ 		}
+ 		return r.read(Vig + 0x14) == Base;
+ 	}
+-	template <class Reg> bool flip(Reg &r, uint32_t pa, bool allowDirect) {
++	bool accepts(uint32_t pitch) const {
++		return direct_pitch(pitch) && strideWord < count &&
++		    words[strideWord].offset == Vig + 0x24 &&
++		    (!active || (words[strideWord].value & 65535u) == pitch);
++	}
++	template <class Reg> bool flip(Reg &r, uint32_t pa, bool allowDirect, uint32_t pitch = Pitch) {
+ 		if (!count || stopped || (r.read(Flush) & flush) ||
++		    !accepts(pitch) || (pitch != Pitch && !slot(pa)) ||
+ 		    (pa != Base && pa != Base + Span && !(allowDirect && slot(pa)))) {
+ 			return false;
+ 		}
+ 		bool start = !active;
+ 		if (start) {
++			Word &stride = words[strideWord];
++			stride.value = (stride.original & 0xffff0000u) | pitch;
+ 			for (unsigned i = 0; i < count; i++) {
+ 				if (r.read(words[i].offset) != words[i].original) {
+ 					stopped = true;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 0028c47..9d9b697 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -107,9 +107,9 @@ scanout_allocate(SweetSurface *s)
+ {
+ 	using namespace SagitScan;
+ 	if (!__atomic_load_n(&sagit_scanout_enabled, __ATOMIC_ACQUIRE) ||
+-	    s->width != Width || s->height != Height || s->bytesPerRow != Pitch ||
++	    s->width != Width || s->height != Height || !direct_pitch(s->bytesPerRow) ||
+ 	    s->bytesPerElement != 4 || s->elementWidth != 1 || s->elementHeight != 1 ||
+-	    s->allocSize < Pitch * Height || s->allocSize > Slot ||
++	    s->allocSize < s->bytesPerRow * Height || s->allocSize > Slot ||
+ 	    s->pixelFormat != 0x42475241u || s->planeCount || s->offset || s->parentID) {
+ 		return false;
+ 	}
