@@ -1,0 +1,199 @@
+From 4e21a5b73cdf58e432af515165b6c39c0dd24483 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:08:40 +0100
+Subject: [PATCH] Add a home key click and built-in board defaults
+
+---
+ bsd/conf/files                    |  1 +
+ bsd/dev/sagit_status.h            |  2 +-
+ bsd/dev/sweet_keys.c              | 46 +++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/hid/SweetHID.cpp |  6 ++++
+ iokit/bsddev/IOKitBSDInit.cpp     |  2 ++
+ pexpert/gen/bootargs.c            | 46 +++++++++++++++++++++++++++++--
+ 6 files changed, 100 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index f0e3b08..3d09f26 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -119,6 +119,7 @@ bsd/dev/sagit_fpc.c			standard
+ bsd/dev/sagit_crash.c			standard
+ bsd/dev/sagit_status.c			standard
+ bsd/dev/sagit_power.c			standard
++bsd/dev/sagit_haptic.c			standard
+ bsd/dev/sweet_perf.c			standard
+ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 0d1297f..525b871 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0311"
++#define SAGIT_BUILD_TAG "dn0312"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 5d2c928..0de8777 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -590,6 +590,52 @@ sagit_wled_sync(void)
+ 	return ok;
+ }
+ 
++/*
++ * SAGIT haptics (owner, 2026-12-17 overnight item 3a), PMI8998 haptics block, SID 3 0xc000 (msm-pmi8998.dtsi
++ * pmi8998_haptics, qpnp-haptic.c in the LineageOS msm8998 kernel). Two registers and two values each, nothing else:
++ * EN_CTL 0x46 (0x80 module on, 0 off) and PLAY 0x70 (0x80 play, 0 stop). Strength, waveform, actuator type and
++ * current limit stay as the bootloader configured them; sagit_haptic.c reads and checks them first.
++ */
++bool sagit_haptic_write(uint8_t addr, uint8_t val);
++bool
++sagit_haptic_write(uint8_t addr, uint8_t val)
++{
++	const uint16_t ppid = 0x3c0;
++	static vm_offset_t ch;
++	bool ok = false;
++	if (!sagit_keys || keys_core == 0 || keys_cnfg == 0 || (addr != 0x46u && addr != 0x70u) || (val != 0 && val != 0x80u)) {
++		return false;
++	}
++	lck_mtx_lock(&sweet_pmic_lock);
++	if (ch == 0) {
++		uint16_t apid = keys_find_apid(ppid);
++		if (apid != KEYS_NO_APID && (keys_rd(keys_cnfg, 0x700u + 4u * apid) & 7u) == 0) {
++			ch = ml_io_map(sagit_spmi_chnl_pa + 0x8000u * apid, 0x1000);
++		}
++	}
++	if (ch != 0) {
++		*(volatile uint32_t *)(ch + 0x10) = val;
++		__asm__ volatile("dmb oshst" ::: "memory");
++		*(volatile uint32_t *)ch = (uint32_t)addr << 4;         /* EXT_WRITEL, one byte */
++		__asm__ volatile("dsb osh" ::: "memory");
++		for (unsigned t = 0; t < 1000; ++t) {
++			uint32_t st = keys_rd(ch, 0x08u);
++			if (st & 1u) {
++				ok = (st & 0x0eu) == 0;
++				break;
++			}
++			delay(1);
++		}
++	}
++	if (ok && sagit_pmic_fake_pa) {                 /* VM: the table takes the new value */
++		static vm_offset_t t;
++		t = t ? t : ml_io_map(sagit_pmic_fake_pa + ((uint32_t)(ppid >> 4) << 12), 0x1000);
++		*(volatile uint8_t *)(t + ((vm_offset_t)(ppid & 0xfu) << 8) + addr) = val;
++	}
++	lck_mtx_unlock(&sweet_pmic_lock);
++	return ok;
++}
++
+ static vm_offset_t
+ keys_gpio_map(uint32_t gpio)
+ {
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index b8c9f4c..ef9ccd9 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -553,6 +553,12 @@ sweet_hid_key(int key, int down)
+ 	};
+ 
+ 	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (key == 3 && down) {
++			extern void sagit_haptic_click(void);   /* sagit_haptic=1: stock-like click on Home */
++			sagit_haptic_click();
++		}
++#endif
+ 		gSweetButtons->key(usages[key], down != 0);
+ 	}
+ }
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 6ae4eb8..db7bfe4 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -794,6 +794,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 		extern void sagit_power_init(void);     // off without its boot-arg (bsd/dev/sagit_power.c)
+ 		sagit_power_init();
++		extern void sagit_haptic_init(void);    // off without sagit_haptic=1 (bsd/dev/sagit_haptic.c)
++		sagit_haptic_init();
+ 	}
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index c94c0eb..3145660 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -187,13 +187,46 @@ gotit:
+ 	return arg_found;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SAGIT (owner, 2026-12-17): the boot line holds at most 607 characters and the
++ * daily image had used all of them. sagit_profile=1 adds these kernel-only
++ * defaults: any name below that is absent from the boot line is read from here.
++ * A value on the boot line always wins (sagit_top=0 turns one off again).
++ * Userland reads kern.bootargs, so launchd's own arguments stay on the boot line.
++ */
++static char sagit_profile_daily[] =
++    "sagit_throttle=80 sweetfb_noconsole=1 sagit_input=1 sagit_battery=3 sagit_bl=2 sagit_state=1 "
++    "sagit_top=5 sagit_wledsync=1 sagit_overlay=2 sagit_fast=2 sagit_pace=3 sagit_watch=3 "
++    "sagit_flow=127 sagit_dim=1 sagit_voldn=1";
++
++static char *
++sagit_profile_args(void)
++{
++	int profile = 0;
++	if (PE_parse_boot_argn_internal(PE_boot_args(), "sagit_profile", &profile, sizeof(profile), FALSE) && profile == 1) {
++		return sagit_profile_daily;
++	}
++	return NULL;
++}
++#endif
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE)) {
++		return TRUE;
++	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	char *profile = sagit_profile_args();
++	if (profile != NULL) {
++		return PE_parse_boot_argn_internal(profile, arg_string, arg_ptr, max_len, FALSE);
++	}
++#endif
++	return FALSE;
+ }
+ 
+ boolean_t
+@@ -202,7 +235,16 @@ PE_parse_boot_arg_str(
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE)) {
++		return TRUE;
++	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	char *profile = sagit_profile_args();
++	if (profile != NULL) {
++		return PE_parse_boot_argn_internal(profile, arg_string, arg_ptr, strlen, TRUE);
++	}
++#endif
++	return FALSE;
+ }
+ 
+ #if defined(CONFIG_XNUPOST)
+-- 
+2.53.0
+
