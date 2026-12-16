@@ -1,0 +1,242 @@
+From adeca216b51168b1b46a8f1184def5cdfd1cb3ff Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:31:25 +0100
+Subject: [PATCH] Report sensor bring-up progress and retry busy replies
+
+---
+ bsd/dev/sagit_fpc.c    | 64 ++++++++++++++++++++++++++++++++++++------
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/dev/sweet_perf.c   |  8 ++++--
+ 3 files changed, 63 insertions(+), 11 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 622344f..879ea4c 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -25,6 +25,20 @@ bool sagit_fpc_line(char *line, size_t size);
+ 
+ static int fpc_on = -1;
+ static char fpc_files[40] = "", fpc_tz[40] = "", fpc_state[64] = "waiting";
++/* Owner, 2026-12-16 night: the path's last step and return code, always on strip row 1 (sweet_perf.c). */
++static char fpc_code[16] = "";
++static void fpc_mark(const char *fmt, ...) __printflike(1, 2);
++static void
++fpc_mark(const char *fmt, ...)
++{
++	char c[sizeof(fpc_code)];
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(c, sizeof(c), fmt, ap);
++	va_end(ap);
++	strlcpy(fpc_code, c, sizeof(fpc_code));
++	printf("FPC: step %s\n", c);
++}
+ static uint8_t fpc_lun = 0xff;
+ static uint64_t fpc_nblocks;
+ static uint8_t *fpc_buf;                /* one device block */
+@@ -410,6 +424,7 @@ nav_error(unsigned cmd, char field, uint32_t code)
+ 		snprintf(nav_detail, sizeof(nav_detail), "%u%c%d", cmd, field, (int32_t)code);
+ 	}
+ 	printf("FPC: sensor %s\n", nav_detail);
++	fpc_mark("F%s", nav_detail);
+ 	return -1;
+ }
+ 
+@@ -476,8 +491,10 @@ nav_fpc(unsigned cmd)
+ {
+ 	for (unsigned i = 0;; i++) {
+ 		int r = nav_command(false, cmd, PAY);
+-		if (nav_mode != 4 || r != -12 || i == 2 || quarantine) { return r; }
+-		fpc_sleep_ms(20);
++		/* Stock helper (fingerprint.fpc.msm8998.so 0x1a768): the same command again after
++		 * 10 ms, then 20 ms, on FPC_ERROR_BUSY (-12) only. Every sagit_fpc mode since dn0309. */
++		if (r != -12 || i == 2 || quarantine) { return r; }
++		fpc_sleep_ms(i ? 20 : 10);
+ 	}
+ }
+ 
+@@ -488,7 +505,9 @@ nav_init(bool g)
+ 		/* Stock fpc_hal_open (fingerprint.fpc.msm8998.so): fpc_tee_sensor_init,
+ 		 * command 10/4, is the first sensor command. Sensor info 6/2 before it
+ 		 * answers FPC_ERROR_NOT_INITIALIZED (-11, the HAL's fpc_error_str). */
+-		if (nav_fpc(4)) { return false; }
++		int r = nav_fpc(4);
++		if (r) { if (!nav_detail[0]) { fpc_mark("F4x%d", r); } return false; }
++		fpc_mark("F4ok");
+ 		if (nav_mode == 4) { fpc_sleep_ms(20); }
+ 		return !nav_fpc(2);
+ 	}
+@@ -521,18 +540,19 @@ nav_poll(volatile uint32_t *r, uint32_t mask, uint32_t value)
+ static void
+ nav_run(void)
+ {
+-	if (!vacant[0] || !vacant[1]) { fpc_status("lookup busy"); return; }
++	if (!vacant[0] || !vacant[1]) { fpc_status("lookup busy"); fpc_mark("Flkbusy"); return; }
+ 	nav = (uint8_t *)ml_io_map_wcomb(NAV_PA, 0x200000);
+-	if (!nav || !nav_rpc(0, 0, 0)) { fpc_status("no QSEE version"); return; }
++	if (!nav || !nav_rpc(0, 0, 0)) { fpc_status("no QSEE version"); fpc_mark("Fver!"); return; }
+ 	volatile uint32_t *vote = (void *)ml_io_map(0x152000, 4096), *bus = (void *)ml_io_map(0x125000, 4096);
+ 	volatile uint32_t *spi = (void *)ml_io_map(0x130000, 4096), *en = (void *)ml_io_map(0x3923000, 4096);
+ 	volatile uint32_t *rst = (void *)ml_io_map(0x3925000, 4096), *irq = (void *)ml_io_map(0x3d79000, 4096);
+ 	if (!vote || !bus || !spi || !en || !rst || !irq || (spi[1] & 1) || (spi[3] & 1) ||
+-	    (en[1] & 2) || (rst[1] & 2)) { fpc_status("pins/clock busy"); return; }
++	    (en[1] & 2) || (rst[1] & 2)) { fpc_status("pins/clock busy"); fpc_mark("Fpins!"); return; }
+ 	uint32_t saved[4], ahb = vote[1] & 0x8000;
+ 	for (unsigned i = 0; i < 4; i++) { saved[i] = spi[4+i]; }
+ 	vote[1] |= 0x8000;
+ 	const char *why = "BLSP2 AHB";
++	bool app_reached = false;
+ 	char result[52] = "";
+ 	if (!nav_poll(bus + 1, 1u << 31, 0)) { goto out; }
+ 	/* QUP6 SPI XO / 10 x 1/2, MND width 8. No normal-world SPI transfers. */
+@@ -560,7 +580,11 @@ nav_run(void)
+ 			}
+ 		}
+ 		why = "app/sensor";
+-		bool ready = nav_rpc(1, candidates[g].mdt, candidates[g].bytes) && nav_init(g != 0);
++		fpc_mark("Fload");
++		app_reached = true;
++		bool loaded = nav_rpc(1, candidates[g].mdt, candidates[g].bytes);
++		if (!loaded) { fpc_mark("Fload!%.9s", fpc_state + (strncmp(fpc_state, "ret ", 4) ? 0 : 4)); }
++		bool ready = loaded && nav_init(g != 0);
+ 		if (!ready) {
+ 			size_t at = strlen(result);
+ 			if (nav_detail[0]) {
+@@ -572,11 +596,12 @@ nav_run(void)
+ 		}
+ 		if (ready) {
+ 			bool down = false, armed = g != 0;
+-			unsigned active = 0, count = 0, idle = 0, storm = 0;
++			unsigned active = 0, count = 0, idle = 0, storm = 0, marked = ~0u;
+ 			irq[2] = (3 << 5) | (1 << 4) | (1 << 2) | 2;
+ 			irq[3] = 0;
+ 			for (;;) {
+ 				fpc_status("%s nav %u", g ? "Goodix" : "FPC", count);
++				if (count != marked) { marked = count; fpc_mark("Fnav%u", count); }
+ 				fpc_sleep_ms(12);
+ 				if (!(irq[3] & 1) && (armed || g) && ++idle < (down ? 5u : 80u)) { storm = 0; continue; }
+ 				if (++storm > 32 || !nav_sample(g != 0, &down)) { break; }
+@@ -591,6 +616,7 @@ nav_run(void)
+ 				if (active > 120) { break; }
+ 			}
+ 			sagit_home_retire();
++			fpc_mark("Fstop%u%s", count, storm > 32 ? "st" : active > 120 ? "hd" : "");
+ 			snprintf(result, sizeof(result), "%c stop %u %.18s", g ? 'G' : 'F', count,
+ 			    storm > 32 ? "storm" : active > 120 ? "held" : nav_detail[0] ? nav_detail : fpc_state);
+ 			why = result;
+@@ -610,6 +636,10 @@ out:
+ 	if (!ahb) { vote[1] &= ~0x8000u; }
+ 	if (!quarantine) { bzero(nav, 0x200000); }
+ 	fpc_status("%s", quarantine ? "QSEE stopped" : why);
++	if (!app_reached) {
++		/* stopped before the app answered: power, clock or layout */
++		fpc_mark("F%.10s!", why);
++	}
+ 	sagit_overlay_alert();
+ }
+ 
+@@ -711,6 +741,7 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 	clock_nsec_t nsec;
+ 	clock_get_system_nanotime(&sec, &nsec);
+ 	fpc_status("waits until %u s", at);
++	fpc_mark("Fw%u", at);
+ 	if (sec < at) {
+ 		fpc_sleep_ms((unsigned)(at - sec) * 1000);
+ 	}
+@@ -726,13 +757,16 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 		return;
+ 	}
+ 	fpc_status("reading modem (read only)");
++	fpc_mark("Fmodem");
+ 	fpc_files_step();
++	fpc_mark(volume.bps ? "Fmodem ok" : "Fmodem!");
+ 	if (mba_probe == 1) {
+ 		snprintf(radio_state, sizeof(radio_state), "MBA %uK MDT %u B%u WLAN %uK | MSS off", mba_size >> 10, modem_size, segments, wlan_size >> 10);
+ 		__atomic_store_n(&radio_done, true, __ATOMIC_RELEASE);
+ 	}
+ 	if (!fpc_on) { return; }
+ 	fpc_lookup_step();
++	fpc_mark("%slk%c%c", volume.bps ? "F" : "Fmodem!", vacant[0] ? 'v' : 'x', vacant[1] ? 'v' : 'x');
+ 	if (nav_mode == 2 && volume.bps) { nav_run(); }
+ }
+ 
+@@ -746,6 +780,7 @@ sagit_fpc_start(void)
+ 	(void)PE_parse_boot_argn("sagit_fp_id", &nav_vendor, sizeof(nav_vendor));
+ 	if (on >= 2 && on <= 4 && nav_vendor != 1 && nav_vendor != 2) {
+ 		fpc_on = true;
++		fpc_mark("Fid?");
+ 		fpc_status("vendor unknown, side keys");
+ 		return;
+ 	}
+@@ -759,9 +794,22 @@ sagit_fpc_start(void)
+ 		thread_deallocate(t);
+ 	} else {
+ 		fpc_status("no thread");
++		fpc_mark("Fthr!");
+ 	}
+ }
+ 
++/* Strip row 1: the last fingerprint step and code; false while sagit_fpc is off. */
++bool sagit_fpc_code(char *out, size_t size);
++bool
++sagit_fpc_code(char *out, size_t size)
++{
++	if (fpc_on != 1 || !fpc_code[0]) {
++		return false;
++	}
++	strlcpy(out, fpc_code, size);
++	return true;
++}
++
+ /* The overlay's FPC row; false while sagit_fpc is off. */
+ bool
+ sagit_fpc_line(char *line, size_t size)
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 668b551..0b06890 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0308"
++#define SAGIT_BUILD_TAG "dn0309"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 30bc318..d3112d3 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -699,6 +699,7 @@ bool sagit_home_center(void);
+ const char *sagit_devices(void);
+ const char *sagit_radio_state(void);
+ bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
++bool sagit_fpc_code(char *out, size_t size);                   /* sagit_fpc.c, strip row 1 */
+ int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);       /* sagit_thermal.c */
+ uint32_t sagit_cpu_mhz(bool *capped);                           /* sagit_cpuclk.c */
+ extern bool sagit_renderer;
+@@ -896,7 +897,10 @@ ov_compact(const char *extra2)
+ 	{
+ 		/* first on row 1: the strip's Home button covers its middle columns */
+ 		char tagged[SAGIT_STATUS_COLS + 1];
+-		snprintf(tagged, sizeof(tagged), "%s %s", SAGIT_BUILD_TAG, rows[0]);
++		/* Owner, 2026-12-16 night: the fingerprint path's last step and code, always (sagit_fpc.c). */
++		char fcode[16];
++		bool fshow = sagit_fpc_code(fcode, sizeof(fcode));
++		snprintf(tagged, sizeof(tagged), "%s %s%s%s", SAGIT_BUILD_TAG, fshow ? fcode : "", fshow ? " " : "", rows[0]);
+ 		strlcpy(rows[0], tagged, sizeof(rows[0]));
+ 	}
+ 	const char *lines[SAGIT_STATUS_ROWS] = {rows[0], rows[1]};
+@@ -1223,7 +1227,7 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
+-	printf("SAGIT BUILD %s (daily-next2, 2026-12-16 evening)\n", SAGIT_BUILD_TAG);
++	printf("SAGIT BUILD %s (daily-next3, 2026-12-16 night)\n", SAGIT_BUILD_TAG);
+ 	int enabled = 0;        /* sweetperf=1 only; never on the phone (default off since 2026-12-16 evening) */
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;
+-- 
+2.53.0
+
