@@ -1,0 +1,173 @@
+From 6b77c87c3002c8c7bcbe2fe894bb00c9a05d8a4b Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:17:50 +0100
+Subject: [PATCH] Add the home key click source
+
+---
+ bsd/dev/sagit_haptic.c | 154 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 154 insertions(+)
+ create mode 100644 bsd/dev/sagit_haptic.c
+
+diff --git a/bsd/dev/sagit_haptic.c b/bsd/dev/sagit_haptic.c
+new file mode 100644
+index 0000000..bb53708
+--- /dev/null
++++ b/bsd/dev/sagit_haptic.c
+@@ -0,0 +1,154 @@
++/*
++ * SAGIT (Xiaomi Mi 6): a short click of the vibration motor when Home goes down (front pad, center sensor),
++ * like the stock button. Boot-arg sagit_haptic=1 (off without it), sagit_haptic_ms=8..40 (default 18).
++ *
++ * Based on: qpnp-haptic.c (LineageOS android_kernel_xiaomi_msm8998, drivers/soc/qcom) and the device tree
++ * msm-pmi8998.dtsi pmi8998_haptics + xiaomi/sagit-msm8998-mtp.dtsi (vmax 2830 mV, sine, LRA, direct mode).
++ * Linux qpnp_hap_set(direct): EN_CTL 0x46 bit 7, PLAY 0x70 bit 7; off: PLAY 0, wait while STATUS 0x0a bit 1
++ * (busy), EN_CTL 0.
++ *
++ * Only those two bits are written (sweet_keys.c sagit_haptic_write). Nothing is configured here: when the
++ * block is not set up the way Xiaomi's tree sets it (direct mode, VMAX at most 2830 mV, LRA) it stays off for
++ * this boot and says why on the console and the strip input row. The PMIC lock is a mutex, so the click
++ * runs on its own thread; the caller only wakes it.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
++bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
++bool sagit_haptic_write(uint8_t addr, uint8_t val);
++void sagit_haptic_init(void);
++void sagit_haptic_click(void);
++
++#define HAP             0x3c0u          /* SID 3, 0xc000 */
++#define VMAX_MV_STEP    116u            /* QPNP_HAP_VMAX_MIN_MV */
++#define VMAX_SAGIT_MV   2830u           /* sagit-msm8998-mtp.dtsi qcom,vmax-mv */
++
++static int hap_state;                   /* 0 off, 1 waiting for the check, 2 usable, 3 refused */
++static uint32_t hap_ms = 18, hap_pending;
++static int hap_chan;
++
++static bool
++hap_check(void)
++{
++	uint8_t type = 0, sub = 0, cfg1 = 0, sel = 0, vmax = 0, ilim = 0, en = 0, play = 0;
++	if (!sweet_pmic_read(HAP, 0x04, &type) || !sweet_pmic_read(HAP, 0x05, &sub) || !sweet_pmic_read(HAP, 0x4c, &cfg1) ||
++	    !sweet_pmic_read(HAP, 0x4e, &sel) || !sweet_pmic_read(HAP, 0x51, &vmax) || !sweet_pmic_read(HAP, 0x52, &ilim) ||
++	    !sweet_pmic_read(HAP, 0x46, &en) || !sweet_pmic_read(HAP, 0x70, &play)) {
++		printf("SAGIT HAPTIC: PMIC read failed, off\n");
++		sagit_input_note("HAP! read");
++		return false;
++	}
++	unsigned mv = ((vmax >> 1) & 0x1fu) * VMAX_MV_STEP;
++	printf("SAGIT HAPTIC: type %#x/%#x cfg1 %#x sel %#x vmax %#x (%u mV) ilim %#x en %#x play %#x\n",
++	    type, sub, cfg1, sel, vmax, mv, ilim, en, play);
++	const char *why = NULL;
++	if (type == 0 || type == 0xff) {
++		why = "no block";
++	} else if (cfg1 & 1u) {
++		why = "not LRA";
++	} else if (((sel >> 4) & 3u) != 0) {
++		why = "not direct";
++	} else if (mv == 0 || mv > VMAX_SAGIT_MV || (vmax & 0x40u)) {
++		why = "vmax";
++	} else if (en & 0x80u || play & 0x80u) {
++		why = "busy";
++	}
++	if (why) {
++		printf("SAGIT HAPTIC: %s, off for this boot (nothing written)\n", why);
++		sagit_input_note("HAP! %s %umV", why, mv);
++		return false;
++	}
++	sagit_input_note("HAP ok %umV", mv);
++	return true;
++}
++
++static void
++hap_sleep_ms(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&hap_ms, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++hap_click_now(void)
++{
++	bool ok = sagit_haptic_write(0x46, 0x80) && sagit_haptic_write(0x70, 0x80);
++	if (ok) {
++		hap_sleep_ms(hap_ms);
++	}
++	/* Always back to stopped and off, also after an error. */
++	bool stop = sagit_haptic_write(0x70, 0);
++	for (unsigned i = 0; i < 4; i++) {
++		uint8_t st = 0;
++		if (!sweet_pmic_read(HAP, 0x0a, &st) || !(st & 0x02u)) {
++			break;
++		}
++		hap_sleep_ms(5);
++	}
++	bool off = sagit_haptic_write(0x46, 0);
++	if (!ok || !stop || !off) {
++		printf("SAGIT HAPTIC: write failed (play %d stop %d off %d), off for this boot\n", ok, stop, off);
++		sagit_input_note("HAP! write");
++		hap_state = 3;
++	}
++}
++
++static void
++hap_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	for (;;) {
++		(void)assert_wait(&hap_chan, THREAD_UNINT);
++		if (__atomic_load_n(&hap_pending, __ATOMIC_ACQUIRE) == 0) {
++			thread_block(THREAD_CONTINUE_NULL);
++		} else {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++		}
++		__atomic_store_n(&hap_pending, 0, __ATOMIC_RELEASE);
++		if (hap_state == 1) {
++			hap_state = hap_check() ? 2 : 3;
++		}
++		if (hap_state == 2) {
++			hap_click_now();
++		}
++	}
++}
++
++void
++sagit_haptic_click(void)
++{
++	if (hap_state == 1 || hap_state == 2) {
++		__atomic_store_n(&hap_pending, 1, __ATOMIC_RELEASE);
++		thread_wakeup(&hap_chan);
++	}
++}
++
++void
++sagit_haptic_init(void)
++{
++	uint32_t on = 0;
++	if (!PE_parse_boot_argn("sagit_haptic", &on, sizeof(on)) || on != 1) {
++		return;
++	}
++	(void)PE_parse_boot_argn("sagit_haptic_ms", &hap_ms, sizeof(hap_ms));
++	hap_ms = hap_ms < 8 ? 8 : hap_ms > 40 ? 40 : hap_ms;
++	thread_t t;
++	if (kernel_thread_start(hap_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++		hap_state = 1;
++		printf("SAGIT HAPTIC: Home click %u ms, checked on the first press\n", hap_ms);
++	}
++}
++#endif
+-- 
+2.53.0
+
