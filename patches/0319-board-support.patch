@@ -1,0 +1,85 @@
+From f10043cb2ad0e2614f6063647f797ecd9ef26084 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:21:39 +0100
+Subject: [PATCH] Show both sensor replies and absent images
+
+---
+ bsd/dev/sagit_fpc.c    | 16 +++++++++++++---
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/dev/sweet_perf.c   |  2 +-
+ 3 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 2f3439f..3dfad22 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -26,7 +26,7 @@ bool sagit_fpc_line(char *line, size_t size);
+ static int fpc_on = -1;
+ static char fpc_files[40] = "", fpc_tz[40] = "", fpc_state[64] = "waiting";
+ /* Owner, 2026-12-16 night: the path's last step and return code, always on strip row 1 (sweet_perf.c). */
+-static char fpc_code[16] = "";
++static char fpc_code[24] = "";
+ static void fpc_mark(const char *fmt, ...) __printflike(1, 2);
+ static void
+ fpc_mark(const char *fmt, ...)
+@@ -755,8 +755,12 @@ fpc_files_step(void)
+ 			printf("FW: %s: %s, mdt %u B (%s), %u segments, %u B in all\n", fw[a].show,
+ 			    fw[a].seen ? "present" : "absent", fw[a].mdt, kind, fw[a].segs, fw[a].bytes);
+ 			size_t at = strlen(row);
+-			snprintf(row + at, sizeof(row) - at, " %s %u%s %uK", fw[a].show, fw[a].segs,
+-			    strncmp(kind, "ELF", 3) ? "?" : "", (fw[a].bytes + 1023) / 1024);
++			if (!fw[a].seen) {
++				snprintf(row + at, sizeof(row) - at, " %s -", fw[a].show);
++			} else {
++				snprintf(row + at, sizeof(row) - at, " %s %u%s %uK", fw[a].show, fw[a].segs,
++				    strncmp(kind, "ELF", 3) ? "?" : "", (fw[a].bytes + 1023) / 1024);
++			}
+ 		}
+ 		if (bad) { printf("FW: scan failed: %s\n", bad); }
+ 		sagit_input_note("%s", bad ? "FW scan failed" : row);
+@@ -835,10 +839,16 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 		nav_outcome = 0;
+ 		nav_run();
+ 		if (fallback && nav_outcome == 1 && !quarantine) {
++			char first[sizeof(fpc_code)];
++			strlcpy(first, fpc_code, sizeof(first));
+ 			printf("FPC: FPC sensor init failed (%s), trying Goodix like the stock wrapper\n", fpc_code);
+ 			nav_vendor = 2;
+ 			nav_own = false;
+ 			nav_run();
++			/* Keep both answers on the strip: FPC's first, then Goodix's (G...). */
++			char both[sizeof(fpc_code)];
++			snprintf(both, sizeof(both), "%.12s G%s", first, fpc_code + 1);
++			fpc_mark("%s", both);
+ 		}
+ 	}
+ }
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index a30c616..6ce382a 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0313"
++#define SAGIT_BUILD_TAG "dn0314"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 51b1871..3b4a5a3 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -899,7 +899,7 @@ ov_compact(const char *extra2)
+ 		/* first on row 1: the strip's Home button covers its middle columns */
+ 		char tagged[SAGIT_STATUS_COLS + 1];
+ 		/* Owner, 2026-12-16 night: the fingerprint path's last step and code, always (sagit_fpc.c). */
+-		char fcode[16];
++		char fcode[24];
+ 		bool fshow = sagit_fpc_code(fcode, sizeof(fcode));
+ 		snprintf(tagged, sizeof(tagged), "%s %s%s%s", SAGIT_BUILD_TAG, fshow ? fcode : "", fshow ? " " : "", rows[0]);
+ 		strlcpy(rows[0], tagged, sizeof(rows[0]));
+-- 
+2.53.0
+
