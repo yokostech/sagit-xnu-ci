@@ -1,0 +1,31 @@
+From b112c25206ee50a54d20413ad6c1296744b5455b Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:32:18 +0100
+Subject: [PATCH] Put the build tag first on the strip
+
+---
+ bsd/dev/sweet_perf.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 5a2412f..219e1aa 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -867,10 +867,10 @@ ov_compact(const char *extra2)
+ 	}
+ 	if (watch_show) { strlcpy(rows[1],watch_rows[2],sizeof(rows[1])); }
+ 	{
+-		size_t used0 = strlen(rows[0]);
+-		if (used0 + sizeof(" " SAGIT_BUILD_TAG) <= sizeof(rows[0])) {
+-			strlcat(rows[0], " " SAGIT_BUILD_TAG, sizeof(rows[0]));
+-		}
++		/* first on row 1: the strip's Home button covers its middle columns */
++		char tagged[SAGIT_STATUS_COLS + 1];
++		snprintf(tagged, sizeof(tagged), "%s %s", SAGIT_BUILD_TAG, rows[0]);
++		strlcpy(rows[0], tagged, sizeof(rows[0]));
+ 	}
+ 	const char *lines[SAGIT_STATUS_ROWS] = {rows[0], rows[1]};
+ 	sagit_overlay_compact(lines, n);
+-- 
+2.53.0
+
