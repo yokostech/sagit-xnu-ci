@@ -1,0 +1,271 @@
+From ecb09a9fedd6bc95ece549ddd4af947e6620a8f5 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 19:12:43 +0100
+Subject: [PATCH] Order sensor init, split frame CPU time and name crashing
+ daemons
+
+---
+ bsd/dev/sagit_crash.c        |  9 +++++----
+ bsd/dev/sagit_fpc.c          |  5 ++++-
+ bsd/dev/sagit_status.h       |  2 +-
+ bsd/dev/sweet_perf.c         | 29 ++++++++++++++++++++++++++++-
+ bsd/dev/sweet_sample.c       | 12 ++++++++----
+ bsd/kern/kern_exit.c         | 11 ++++++++---
+ iokit/Kernel/arm/SagitPace.h | 24 ++++++++++++++++++------
+ 7 files changed, 72 insertions(+), 20 deletions(-)
+
+diff --git a/bsd/dev/sagit_crash.c b/bsd/dev/sagit_crash.c
+index ce8e0b2..9536aef 100644
+--- a/bsd/dev/sagit_crash.c
++++ b/bsd/dev/sagit_crash.c
+@@ -705,6 +705,7 @@ sagit_life_frozen_at(uint32_t *level)
+  * Owner, 2026-12-16: "when any app crashes, show its name and the exception/termination reason on
+  * the compact strip". kern_exit.c calls this for a process whose executable lies in an .app bundle
+  * (not an .appex) and that ended by a signal, a non-zero status or with an exit reason.
++ * Owner, 2026-12-16 evening: also any other non-extension process killed by a signal ("DIE ...").
+  * Row: "APP MobileSlideShow 41s sig9 SPRINGBOARD 0x8badf00d scene-create watchdog ..."
+  */
+ static struct {
+@@ -713,9 +714,9 @@ static struct {
+ 	unsigned count;
+ } app_last;
+ 
+-void sagit_app_exit(const char *name, int status, uint32_t exc, uint32_t ns, uint64_t rcode, const char *desc);
++void sagit_app_exit(const char *name, bool app, int status, uint32_t exc, uint32_t ns, uint64_t rcode, const char *desc);
+ void
+-sagit_app_exit(const char *name, int status, uint32_t exc, uint32_t ns, uint64_t rcode, const char *desc)
++sagit_app_exit(const char *name, bool app, int status, uint32_t exc, uint32_t ns, uint64_t rcode, const char *desc)
+ {
+ 	int sig = status & 0x7f, code = (status >> 8) & 0xff;
+ 	if (sig == 0 && code == 0 && ns == 0) {
+@@ -743,14 +744,14 @@ sagit_app_exit(const char *name, int status, uint32_t exc, uint32_t ns, uint64_t
+ 	}
+ 	uint32_t at = now_s();
+ 	char text[89];
+-	snprintf(text, sizeof(text), "APP %.16s %us %s%s%s%s%s%s", name, at, what,
++	snprintf(text, sizeof(text), "%s %.16s %us %s%s%s%s%s%s", app ? "APP" : "DIE", name, at, what,
+ 	    exc ? " " : "", exc ? exc_word(exc) : "", why, d[0] ? " " : "", d);
+ 	lck_mtx_lock(&sagit_crash_lock);
+ 	strlcpy(app_last.text, text, sizeof(app_last.text));
+ 	app_last.at_s = at;
+ 	app_last.count++;
+ 	lck_mtx_unlock(&sagit_crash_lock);
+-	printf("SAGIT APP %s exit status %#x exc %u reason ns %u code %#llx %s\n", name, status, exc, ns, rcode,
++	printf("SAGIT %s %s exit status %#x exc %u reason ns %u code %#llx %s\n", app ? "APP" : "DIE", name, status, exc, ns, rcode,
+ 	    desc != NULL ? desc : "");
+ }
+ 
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index bc7e5f1..622344f 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -485,7 +485,10 @@ static bool
+ nav_init(bool g)
+ {
+ 	if (!g) {
+-		if (nav_fpc(62) || nav_fpc(4)) { return false; }
++		/* Stock fpc_hal_open (fingerprint.fpc.msm8998.so): fpc_tee_sensor_init,
++		 * command 10/4, is the first sensor command. Sensor info 6/2 before it
++		 * answers FPC_ERROR_NOT_INITIALIZED (-11, the HAL's fpc_error_str). */
++		if (nav_fpc(4)) { return false; }
+ 		if (nav_mode == 4) { fpc_sleep_ms(20); }
+ 		return !nav_fpc(2);
+ 	}
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 03b055b..3f3feca 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0306"
++#define SAGIT_BUILD_TAG "dn0307"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 219e1aa..bf06694 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -778,6 +778,33 @@ sagit_trace_pid(unsigned pid)
+ {
+ 	return !(flow_mode & 4u) || watch_client(pid) != 0;
+ }
++
++/* Cumulative mach time for one frame split (SagitPace): [0] backboardd CPU,
++ * [1] SpringBoard CPU (both the TOP% ledger), [2] busy time summed over the
++ * online cores, [3] the online mask (deltas are only valid for one mask).
++ * Reads only; called from the presenter thread, never under a spinlock. */
++extern unsigned sagit_online_idle(uint64_t idle[4]);
++void sagit_frame_cpu(uint64_t out[4]);
++void
++sagit_frame_cpu(uint64_t out[4])
++{
++	unsigned pids[2] = { __atomic_load_n(&watch_bb, __ATOMIC_RELAXED), __atomic_load_n(&watch_sb, __ATOMIC_RELAXED) };
++	for (unsigned i = 0; i < 2; i++) {
++		out[i] = 0;
++		proc_t p = pids[i] ? proc_find((int)pids[i]) : PROC_NULL;
++		if (p == PROC_NULL) { continue; }
++		task_t task = proc_task(p);
++		if (task != TASK_NULL) { out[i] = get_task_cpu_time(task); }
++		proc_rele(p);
++	}
++	uint64_t idle[4] = {0}, now = mach_absolute_time(), busy = 0;
++	unsigned mask = sagit_online_idle(idle);
++	for (unsigned i = 0; i < 4; i++) {
++		if (mask & (1u << i)) { busy += now - MIN(now, idle[i]); }
++	}
++	out[2] = busy;
++	out[3] = mask;
++}
+ extern uint64_t sagit_gauge;
+ extern unsigned sagit_touch_sleep;
+ static bool
+@@ -1196,7 +1223,7 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
+-	printf("SAGIT BUILD %s (daily-next, 2026-12-16)\n", SAGIT_BUILD_TAG);
++	printf("SAGIT BUILD %s (daily-next2, 2026-12-16 evening)\n", SAGIT_BUILD_TAG);
+ 	int enabled = 1;
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index d680819..e46c492 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -10,7 +10,7 @@
+  * with tools/sweet-crash.py). A thread blocked in a syscall shows the
+  * syscall stub in pc and its caller in lr/bt.
+  *
+- * First sample 90 s after start, then every 120 s, 40 samples at most.
++ * First sample 90 s after start, then every 120 s, 40 samples at most (sweetsample_s=N: every N s).
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -71,11 +71,15 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "sweetsmp", 90 * hz);
+-	for (int i = 0; i < 40; i++) {
++	/* sweetsample_s=N: every N s (default 120, at least 2), for the same 80 min. */
++	int every = 120;
++	(void)PE_parse_boot_argn("sweetsample_s", &every, sizeof(every));
++	every = every < 2 ? 2 : every > 120 ? 120 : every;
++	(void)tsleep(&chan, PZERO, "sweetsmp", (every < 90 ? every : 90) * hz);
++	for (int i = 0; i < 40 * 120 / every; i++) {
+ 		printf("SMP --- sample %d\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+-		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
++		(void)tsleep(&chan, PZERO, "sweetsmp", every * hz);
+ 	}
+ }
+ 
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 3d09fdf..cfb2158 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1859,12 +1859,17 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		    has_reason ? exit_reason_get_string_desc(p->p_exit_reason) : NULL);
+ 		/* Owner, 2026-12-16: an app (not an extension) that died, by name and reason on the strip. */
+ 		if (((rv & 0x7f) != 0 || ((rv >> 8) & 0xff) != 0 || has_reason) && p->p_textvp != NULLVP) {
+-			extern void sagit_app_exit(const char *, int, uint32_t, uint32_t, uint64_t, const char *);
++			extern void sagit_app_exit(const char *, bool, int, uint32_t, uint32_t, uint64_t, const char *);
+ 			char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
+ 			int len = MAXPATHLEN;
++			bool sagit_isapp = false;
++			/* Owner, 2026-12-16 evening: daemons too (DIE), but only a crash signal: not SIGKILL or
++			 * SIGTERM (launchd idle exit, jetsam), never an extension. */
++			int sagit_sig = rv & 0x7f;
+ 			if (path != NULL && vn_getpath(p->p_textvp, path, &len) == 0 &&
+-			    strnstr(path, ".app/", MAXPATHLEN) != NULL && strnstr(path, ".appex/", MAXPATHLEN) == NULL) {
+-				sagit_app_exit(proc_best_name(p), rv, p == current_proc() ? (uint32_t)ut->uu_exception : 0,
++			    strnstr(path, ".appex/", MAXPATHLEN) == NULL &&
++			    ((sagit_isapp = strnstr(path, ".app/", MAXPATHLEN) != NULL) || (sagit_sig != 0 && sagit_sig != SIGKILL && sagit_sig != SIGTERM))) {
++				sagit_app_exit(proc_best_name(p), sagit_isapp, rv, p == current_proc() ? (uint32_t)ut->uu_exception : 0,
+ 				    has_reason ? p->p_exit_reason->osr_namespace : 0,
+ 				    has_reason ? p->p_exit_reason->osr_code : 0,
+ 				    has_reason ? exit_reason_get_string_desc(p->p_exit_reason) : NULL);
+diff --git a/iokit/Kernel/arm/SagitPace.h b/iokit/Kernel/arm/SagitPace.h
+index 677fa8f..76091fd 100644
+--- a/iokit/Kernel/arm/SagitPace.h
++++ b/iokit/Kernel/arm/SagitPace.h
+@@ -1,6 +1,7 @@
+ /* Included by SweetFramebuffer.cpp. Times use absolute ticks until the
+  * reporting boundary. One presenter, with history protected by fPresentLock.
+  * The two input hooks publish only scalar timestamps. */
++extern "C" void sagit_frame_cpu(uint64_t out[4]);	/* bsd/dev/sweet_perf.c */
+ namespace SagitPace {
+ static unsigned mode;
+ static uint64_t second, lastTouch, lastLight, tick, late, worst, missed, delivered;
+@@ -16,6 +17,7 @@ static bool forcing, cachedMirror, stopped;
+ static unsigned costly;
+ struct Sample {
+ 	unsigned gap, beginEnd, queue, load, scale, write, fence, strip, next, skip, wake;
++	unsigned bb, sb, busy;	/* CPU us during the gap: backboardd, SpringBoard, all online cores */
+ };
+ struct Window {
+ 	Sample samples[120];
+@@ -59,7 +61,7 @@ static void add(Summary &s, unsigned gap, unsigned copy)
+ static void report(const Window &w, const char *tag, char *line, char *hist, char *stage)
+ {
+ 	Summary s = {};
+-	uint64_t be=0, q=0, l=0, x=0, wr=0, f=0, z=0, idle=0, skip=0;
++	uint64_t be=0, q=0, l=0, x=0, wr=0, f=0, z=0, idle=0, skip=0, bb=0, sb=0, busy=0, span=0;
+ 	unsigned runner=0, wake=0, pairs=0;
+ 	for (unsigned i = 0; i < w.n; i++) {
+ 		const Sample &a = w.samples[i];
+@@ -68,6 +70,7 @@ static void report(const Window &w, const char *tag, char *line, char *hist, cha
+ 		if (a.beginEnd) { be += a.beginEnd; pairs++; }
+ 		q += a.queue; l += a.load; x += a.scale; wr += a.write;
+ 		f += a.fence; z += a.strip; idle += a.next; skip += a.skip; wake = MAX(wake,a.wake);
++		if (a.busy != ~0u) { bb += a.bb; sb += a.sb; busy += a.busy; span += a.gap; }
+ 	}
+ 	/* Mean of the slowest ceil(1%) gaps, not the instantaneous minimum. */
+ 	unsigned tail = s.n > 100 ? (s.peak + runner) / 2 : s.peak;
+@@ -80,12 +83,15 @@ static void report(const Window &w, const char *tag, char *line, char *hist, cha
+ 		    s.bins[0],s.bins[1],s.bins[2],s.bins[3],(unsigned)(skip/n));
+ 	}
+ 	if (stage) {
+-		snprintf(stage,68,"us BE%u Q%u L%u X%u W%u F%u S%u N%u",
+-		    (unsigned)(be/MAX(pairs,1u)),(unsigned)(q/n),(unsigned)(l/n),(unsigned)(x/n),
+-		    (unsigned)(wr/n),(unsigned)(f/n),(unsigned)(z/n),(unsigned)(idle/n));
++		/* N first, then CPU use over the same frames as % of the gap:
++		 * bb backboardd, sb SpringBoard, cpu all four cores (0-400). */
++		span = MAX(span, 1ull);
++		snprintf(stage,68,"us N%u bb%u sb%u cpu%u BE%u Q%u L%u X%u W%u",
++		    (unsigned)(idle/n),(unsigned)(100*bb/span),(unsigned)(100*sb/span),(unsigned)(100*busy/span),
++		    (unsigned)(be/MAX(pairs,1u)),(unsigned)(q/n),(unsigned)(l/n),(unsigned)(x/n),(unsigned)(wr/n));
+ 	}
+ }
+-static uint64_t lastEnd, lastSwap;
++static uint64_t lastEnd, lastSwap, lastCpu[4];
+ static unsigned lastSession;
+ static void record(uint64_t swap, uint64_t enter, uint64_t end)
+ {
+@@ -104,13 +110,19 @@ static void record(uint64_t swap, uint64_t enter, uint64_t end)
+ 		firstCount++;
+ 		waitingFirst=false;
+ 	}
++	uint64_t cpu[4];
++	sagit_frame_cpu(cpu);
++	bool split = lastCpu[3] && cpu[3] == lastCpu[3] && cpu[0] >= lastCpu[0] && cpu[1] >= lastCpu[1] && cpu[2] >= lastCpu[2];
++	uint64_t before[3] = { lastCpu[0], lastCpu[1], lastCpu[2] };
++	memcpy(lastCpu, cpu, sizeof(cpu));
+ 	if (!prev || end <= prev) { return; }
+ 	uint64_t lit = read64(&lastLight);
+ 	unsigned gap = us(end-prev);
+ 	Sample s = {gap, begin && swap > begin ? us(swap-begin) : 0, us(enter-swap),
+ 	    us(loads), blit > loads + writes ? us(blit-loads-writes) : 0, us(writes), us(waitFence),
+ 	    us(stripes), swap > prev ? us(swap-prev) : 0,
+-	    scanned ? (unsigned)(100 * kept / scanned) : 0, us(read64(&late))};
++	    scanned ? (unsigned)(100 * kept / scanned) : 0, us(read64(&late)),
++	    split ? us(cpu[0]-before[0]) : 0, split ? us(cpu[1]-before[1]) : 0, split ? us(cpu[2]-before[2]) : ~0u};
+ 	if (!continuous || !active(end)) { return; }
+ 	if (live.n<300) { add(live,gap,s.load+s.scale+s.write); }
+ 	all.put(s);
+-- 
+2.53.0
+
