@@ -1,0 +1,69 @@
+From 47baddc5bd33125ff967b055e090534663cdd140 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:16:43 +0100
+Subject: [PATCH] List subsystem images on request
+
+---
+ bsd/dev/sagit_fpc.c    | 25 +++++++++++++++++++++++++
+ bsd/dev/sagit_status.h |  2 +-
+ 2 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index a3f613a..2f3439f 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -285,6 +285,7 @@ static uint32_t appid, sequence;
+ static bool vacant[2];
+ static struct app candidates[2];
+ static struct fat volume;
++extern void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
+ static int nav_mode, nav_vendor;
+ static int nav_outcome;         /* 1: app loaded, sensor init failed; 2: navigation ran */
+ static bool nav_own;            /* the app came from the phone's own modem partition */
+@@ -736,6 +737,30 @@ fpc_files_step(void)
+ 		}
+ 	}
+ 	snprintf(fpc_files, sizeof(fpc_files), "%s %s", part[0], part[1]);
++	uint32_t fwscan = 0;
++	if (PE_parse_boot_argn("sagit_fwscan", &fwscan, sizeof(fwscan)) && fwscan == 1) {
++		/* Owner, 2026-12-17 overnight item 5 (first step for audio/sensors/Wi-Fi): which subsystem images the
++		 * stock PIL loader would use (msm8998.dtsi qcom,pil-tz-generic: adsp pas-id 1, slpi 12, modem 4, venus 9)
++		 * are on this phone's modem partition. Reads the FAT directory and each .mdt header only. */
++		struct app fw[4] = {
++			{ .base = "ADSP    ", .show = "adsp" }, { .base = "SLPI    ", .show = "slpi" },
++			{ .base = "MODEM   ", .show = "modem" }, { .base = "VENUS   ", .show = "venus" },
++		};
++		struct list l = { fw, 4 };
++		const char *bad = fat_dir(&f, img.clus, list_image, &l);
++		char row[68] = "FW";
++		for (int a = 0; a < 4 && bad == NULL; a++) {
++			char kind[16];
++			mdt_kind(&f, &fw[a], kind, sizeof(kind));
++			printf("FW: %s: %s, mdt %u B (%s), %u segments, %u B in all\n", fw[a].show,
++			    fw[a].seen ? "present" : "absent", fw[a].mdt, kind, fw[a].segs, fw[a].bytes);
++			size_t at = strlen(row);
++			snprintf(row + at, sizeof(row) - at, " %s %u%s %uK", fw[a].show, fw[a].segs,
++			    strncmp(kind, "ELF", 3) ? "?" : "", (fw[a].bytes + 1023) / 1024);
++		}
++		if (bad) { printf("FW: scan failed: %s\n", bad); }
++		sagit_input_note("%s", bad ? "FW scan failed" : row);
++	}
+ }
+ 
+ static void
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 525b871..a30c616 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0312"
++#define SAGIT_BUILD_TAG "dn0313"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+-- 
+2.53.0
+
