@@ -1,0 +1,192 @@
+From fca9a3376310bb81318398dd25c762fb96cefc8f Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:14:39 +0100
+Subject: [PATCH] Show the last app exit reason on the compact strip and the
+ build tag
+
+---
+ bsd/dev/sagit_crash.c  | 77 ++++++++++++++++++++++++++++++++++++++++++
+ bsd/dev/sagit_status.h |  2 ++
+ bsd/dev/sweet_perf.c   | 15 ++++++++
+ bsd/kern/kern_exit.c   | 16 +++++++++
+ 4 files changed, 110 insertions(+)
+
+diff --git a/bsd/dev/sagit_crash.c b/bsd/dev/sagit_crash.c
+index cbca993..ce8e0b2 100644
+--- a/bsd/dev/sagit_crash.c
++++ b/bsd/dev/sagit_crash.c
+@@ -583,9 +583,16 @@ ns_word(uint32_t ns)
+ 	case 10: return "SPRINGBOARD";
+ 	case 13: return "CA";
+ 	case 15: return "RUNNINGBOARD";
++	case 9: return "EXEC";
++	case 11: return "TCC";
++	case 12: return "REPORTCRASH";
+ 	case 18: return "LIBSYSTEM";
++	case 19: return "FOUNDATION";
+ 	case 20: return "WATCHDOG";
++	case 21: return "METAL";
+ 	case 23: return "GUARD";
++	case 25: return "SANDBOX";
++	case 26: return "SECURITY";
+ 	case 30: return "PORTSPACE";
+ 	default: return "ns";
+ 	}
+@@ -691,3 +698,73 @@ sagit_life_frozen_at(uint32_t *level)
+ 	lck_mtx_unlock(&sagit_crash_lock);
+ 	return at;
+ }
++
++/* ---------------------------------------------------------------- apps */
++
++/*
++ * Owner, 2026-12-16: "when any app crashes, show its name and the exception/termination reason on
++ * the compact strip". kern_exit.c calls this for a process whose executable lies in an .app bundle
++ * (not an .appex) and that ended by a signal, a non-zero status or with an exit reason.
++ * Row: "APP MobileSlideShow 41s sig9 SPRINGBOARD 0x8badf00d scene-create watchdog ..."
++ */
++static struct {
++	char text[89];          /* the strip's 88 columns */
++	uint32_t at_s;
++	unsigned count;
++} app_last;
++
++void sagit_app_exit(const char *name, int status, uint32_t exc, uint32_t ns, uint64_t rcode, const char *desc);
++void
++sagit_app_exit(const char *name, int status, uint32_t exc, uint32_t ns, uint64_t rcode, const char *desc)
++{
++	int sig = status & 0x7f, code = (status >> 8) & 0xff;
++	if (sig == 0 && code == 0 && ns == 0) {
++		return;
++	}
++	char what[16], why[32] = "", d[64] = "";
++	if (sig) {
++		snprintf(what, sizeof(what), "sig%d", sig);
++	} else {
++		snprintf(what, sizeof(what), "exit%d", code);
++	}
++	if (ns) {
++		if (strcmp(ns_word(ns), "ns") == 0) {
++			snprintf(why, sizeof(why), " ns%u 0x%llx", ns, rcode);
++		} else {
++			snprintf(why, sizeof(why), " %s 0x%llx", ns_word(ns), rcode);
++		}
++	}
++	if (desc != NULL) {
++		size_t i = 0;
++		for (; i < sizeof(d) - 1 && desc[i]; i++) {
++			d[i] = desc[i] >= 0x20 && desc[i] < 0x7f ? desc[i] : '?';
++		}
++		d[i] = 0;
++	}
++	uint32_t at = now_s();
++	char text[89];
++	snprintf(text, sizeof(text), "APP %.16s %us %s%s%s%s%s%s", name, at, what,
++	    exc ? " " : "", exc ? exc_word(exc) : "", why, d[0] ? " " : "", d);
++	lck_mtx_lock(&sagit_crash_lock);
++	strlcpy(app_last.text, text, sizeof(app_last.text));
++	app_last.at_s = at;
++	app_last.count++;
++	lck_mtx_unlock(&sagit_crash_lock);
++	printf("SAGIT APP %s exit status %#x exc %u reason ns %u code %#llx %s\n", name, status, exc, ns, rcode,
++	    desc != NULL ? desc : "");
++}
++
++/* The last app death, its age in seconds; UINT32_MAX: none this boot. */
++uint32_t sagit_app_line(char *line, size_t size);
++uint32_t
++sagit_app_line(char *line, size_t size)
++{
++	uint32_t at = UINT32_MAX;
++	lck_mtx_lock(&sagit_crash_lock);
++	if (app_last.count) {
++		strlcpy(line, app_last.text, size);
++		at = app_last.at_s;
++	}
++	lck_mtx_unlock(&sagit_crash_lock);
++	return at == UINT32_MAX ? UINT32_MAX : now_s() - at;
++}
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 003ac1e..35161d8 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -4,6 +4,8 @@
+ #include <stdint.h>
+ 
+ #define SAGIT_STATUS_ROWS 2
++/* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
++#define SAGIT_BUILD_TAG "dn0302"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index b62b50c..5a2412f 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -662,6 +662,7 @@ extern void sagit_overlay_compact(const char *const *lines, uint32_t count);
+ uint32_t sagit_rlevel(void);
+ int sagit_rlevel_kept(void);
+ unsigned sagit_crash_count(void);
++uint32_t sagit_app_line(char *line, size_t size);         /* sagit_crash.c */
+ const char *sagit_ddr_line(void);       /* sweet_rpm.c */
+ void sagit_ddrvote_start(void);
+ bool sagit_renderer_live(void);
+@@ -857,7 +858,20 @@ ov_compact(const char *extra2)
+ 		char gauge[68];
+ 		if (sagit_gauge_line(gauge)) { strlcpy(rows[1],gauge,sizeof(rows[1])); }
+ 	}
++	/* Owner, 2026-12-16: the last app that died, for 120 s, then 2 s of every 10. */
++	char app[SAGIT_STATUS_COLS + 1];
++	uint32_t app_age = sagit_app_line(app, sizeof(app));
++	if (app_age != UINT32_MAX && (app_age < 120 || sec % 10 >= 8)) {
++		strlcpy(rows[1], app, sizeof(rows[1]));
++		n = 2;
++	}
+ 	if (watch_show) { strlcpy(rows[1],watch_rows[2],sizeof(rows[1])); }
++	{
++		size_t used0 = strlen(rows[0]);
++		if (used0 + sizeof(" " SAGIT_BUILD_TAG) <= sizeof(rows[0])) {
++			strlcat(rows[0], " " SAGIT_BUILD_TAG, sizeof(rows[0]));
++		}
++	}
+ 	const char *lines[SAGIT_STATUS_ROWS] = {rows[0], rows[1]};
+ 	sagit_overlay_compact(lines, n);
+ }
+@@ -1182,6 +1196,7 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
++	printf("SAGIT BUILD %s (daily-next, 2026-12-16)\n", SAGIT_BUILD_TAG);
+ 	int enabled = 1;
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 37ae91f..33e21bc 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1857,6 +1857,22 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		sagit_crash_exit(p->p_comm, proc_getpid(p), rv, has_reason ? p->p_exit_reason->osr_namespace : 0,
+ 		    has_reason ? p->p_exit_reason->osr_code : 0,
+ 		    has_reason ? exit_reason_get_string_desc(p->p_exit_reason) : NULL);
++		/* Owner, 2026-12-16: an app (not an extension) that died, by name and reason on the strip. */
++		if (((rv & 0x7f) != 0 || ((rv >> 8) & 0xff) != 0 || has_reason) && p->p_textvp != NULLVP) {
++			extern void sagit_app_exit(const char *, int, uint32_t, uint32_t, uint64_t, const char *);
++			char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++			int len = MAXPATHLEN;
++			if (path != NULL && vn_getpath(p->p_textvp, path, &len) == 0 &&
++			    strstr(path, ".app/") != NULL && strstr(path, ".appex/") == NULL) {
++				sagit_app_exit(proc_best_name(p), rv, p == current_proc() ? (uint32_t)ut->uu_exception : 0,
++				    has_reason ? p->p_exit_reason->osr_namespace : 0,
++				    has_reason ? p->p_exit_reason->osr_code : 0,
++				    has_reason ? exit_reason_get_string_desc(p->p_exit_reason) : NULL);
++			}
++			if (path != NULL) {
++				kfree_data(path, MAXPATHLEN);
++			}
++		}
+ 	}
+ #endif
+ 
+-- 
+2.53.0
+
