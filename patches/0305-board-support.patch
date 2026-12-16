@@ -1,0 +1,87 @@
+From b72b77d5ad990eef00dcef541e7c9c7f3d110912 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:48:23 +0100
+Subject: [PATCH] Answer sandbox extension issue and consume requests
+
+---
+ bsd/kern/sweet_amfi.c | 56 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 56 insertions(+)
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index db532d2..2f2340e 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -329,6 +329,60 @@ sweet_sandbox_container_path(user_addr_t arg)
+ 	return err;
+ }
+ 
++/*
++ * Owner, 2026-12-16 (apps that crash on launch): tccd grants kTCCServicePhotos and
++ * kTCCServiceMediaLibrary together with a sandbox extension. With ENOENT here the grant fails
++ * ("Failed to issue Sandbox Extension", kTCCErrorDomain 6), assetsd aborts with "assetsd requires
++ * TCCPhotosService access" and Photos asserts on its empty library (VM, home-test.img, 2026-12-16).
++ * On stock iOS the issue succeeds. Nothing is enforced here, so a token only has to be a string.
++ *
++ * Op 5, libsystem_sandbox __sandbox_extension_issue (iOS 20H392, disassembled):
++ *   arg -> {char *class; u64; char *path; u64 flags; char *token (malloc 2048); i64; u64}
++ * Op 6, sandbox_extension_consume: arg -> {char *token; u64 strlen + 1; i64 *handle}; the
++ * caller returns *handle when the call returns 0, else -1.
++ */
++#define SWEET_TOKEN_MAX 2048
++static int64_t sweet_sandbox_handles;
++
++static int
++sweet_sandbox_extension_issue(user_addr_t arg)
++{
++	uint64_t a[7];
++	char class_name[64] = "", path[256] = "", token[400];
++	size_t done = 0;
++
++	if (copyin(arg, a, sizeof(a)) != 0 || a[4] == 0) {
++		return EINVAL;
++	}
++	if (a[0] != 0 && copyinstr((user_addr_t)a[0], class_name, sizeof(class_name), &done) != 0) {
++		class_name[0] = 0;
++	}
++	if (a[2] != 0 && copyinstr((user_addr_t)a[2], path, sizeof(path), &done) != 0) {
++		path[0] = 0;
++	}
++	/* The stock layout: hash;flags;...;class;...;path. Nobody here checks the hash. */
++	int n = snprintf(token, sizeof(token),
++	    "0000000000000000000000000000000000000000000000000000000000000000;00;00000000;00000000;00000000;"
++	    "000000000000001a;%s;01;01000003;0000000000000000;01;%s", class_name, path);
++	if (n < 0 || (size_t)n >= sizeof(token)) {
++		n = (int)sizeof(token) - 1;
++		token[n] = 0;
++	}
++	return copyout(token, (user_addr_t)a[4], (size_t)n + 1);
++}
++
++static int
++sweet_sandbox_extension_consume(user_addr_t arg)
++{
++	uint64_t a[3];
++
++	if (copyin(arg, a, sizeof(a)) != 0 || a[2] == 0) {
++		return EINVAL;
++	}
++	int64_t handle = __atomic_add_fetch(&sweet_sandbox_handles, 1, __ATOMIC_RELAXED);
++	return copyout(&handle, (user_addr_t)a[2], sizeof(handle));
++}
++
+ static int
+ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+@@ -342,7 +396,9 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 	case 4:         /* container path (pid) */
+ 		return sweet_sandbox_container_path(arg);
+ 	case 5:         /* extension issue */
++		return sweet_sandbox_extension_issue(arg);
+ 	case 6:         /* extension consume */
++		return sweet_sandbox_extension_consume(arg);
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
+-- 
+2.53.0
+
