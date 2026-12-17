@@ -1,0 +1,373 @@
+From 740e2fc8ef28faade1cb233686075bc6d9772bfc Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:38:59 +0100
+Subject: [PATCH] Update peripheral reporting and offscreen checks
+
+---
+ bsd/dev/sagit_gpu.c           |  6 ++++
+ bsd/dev/sagit_haptic.c        | 66 ++++++++++++++++++++++++++++-------
+ bsd/dev/sagit_status.h        |  2 +-
+ bsd/dev/sweet_gpu.c           | 15 ++++++--
+ bsd/dev/sweet_gpu.h           |  3 ++
+ bsd/dev/sweet_perf.c          | 14 +++++++-
+ iokit/Kernel/arm/SweetGPU.cpp | 23 ++++++++++++
+ pexpert/gen/bootargs.c        |  2 +-
+ 8 files changed, 114 insertions(+), 17 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index c29f54f..d34b5da 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -805,6 +805,7 @@ gpu_thread(void *arg, wait_result_t result)
+ 		}
+ 		ladder[v].died = status;
+ 		ladder[v].off = off;
++		if (sagit_mtltest) { break; } /* One attempt, including after a fault or heat stop. */
+ 		printf("SAGIT GPU: LADDER %s%s ended: %s%s%s; shutdown %s\n", variant->name, sagit_zap_resume ? "r" : "",
+ 		    status, *rail_note ? "; " : "", rail_note, off ? "verified" : "UNCONFIRMED");
+ 		/* Heat after the zap loaded (owner, 2026-12-09): cool down, then V0 once more, resumed. */
+@@ -1004,6 +1005,9 @@ sagit_ladder_rail_note(void)
+ }
+ 
+ 
++bool sagit_mtltest;
++uint64_t sagit_mtl_result;
++
+ void
+ sagit_gpu_init(void)
+ {
+@@ -1014,6 +1018,8 @@ sagit_gpu_init(void)
+ 	if (PE_parse_boot_argn("sagit_gpu", &on, sizeof(on)) && on >= 1 && on <= 5) {
+ 		level = on;
+ 		sagit_renderer = on == 5;
++		uint32_t test = 0;
++		sagit_mtltest = sagit_renderer && PE_parse_boot_argn("sagit_mtltest", &test, sizeof(test)) && test == 1;
+ 		__atomic_store_n(&sagit_ladder_running, sagit_renderer, __ATOMIC_RELEASE);
+ 		if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
+ 			thread_deallocate(thread);
+diff --git a/bsd/dev/sagit_haptic.c b/bsd/dev/sagit_haptic.c
+index 8ee208f..8b596e2 100644
+--- a/bsd/dev/sagit_haptic.c
++++ b/bsd/dev/sagit_haptic.c
+@@ -35,6 +35,30 @@ void sagit_haptic_click(void);
+ static int hap_state;                   /* 0 off, 1 waiting for the check, 2 usable, 3 refused */
+ static uint32_t hap_ms = 18, hap_pending;
+ static int hap_chan;
++static uint32_t hap_clicks, hap_retries, hap_mv;
++static uint8_t hap_en, hap_play;
++static const char *hap_reason;
++
++/* The worker publishes the inherited settings once, before leaving state 1.
++ * The overlay never reads PMIC registers or takes the PMIC mutex. */
++void sagit_haptic_line(char *out, size_t size);
++void
++sagit_haptic_line(char *out, size_t size)
++{
++	int state = __atomic_load_n(&hap_state, __ATOMIC_ACQUIRE);
++	if (state < 2) {
++		snprintf(out, size, "HAP %s", state ? "waiting for Home" : "off");
++		return;
++	}
++	unsigned clicks = __atomic_load_n(&hap_clicks, __ATOMIC_RELAXED);
++	unsigned retries = __atomic_load_n(&hap_retries, __ATOMIC_RELAXED);
++	if (state == 3) {
++		snprintf(out, size, "HAP! %s %umV init %02x/%02x clicks %u retry %u",
++		    hap_reason ? hap_reason : "worker", hap_mv, hap_en, hap_play, clicks, retries);
++	} else {
++		snprintf(out, size, "HAP ok %umV clicks %u retry %u", hap_mv, clicks, retries);
++	}
++}
+ 
+ static bool
+ hap_check(void)
+@@ -44,10 +68,14 @@ hap_check(void)
+ 	    !sweet_pmic_read(HAP, 0x4e, &sel) || !sweet_pmic_read(HAP, 0x51, &vmax) || !sweet_pmic_read(HAP, 0x52, &ilim) ||
+ 	    !sweet_pmic_read(HAP, 0x46, &en) || !sweet_pmic_read(HAP, 0x70, &play)) {
+ 		printf("SAGIT HAPTIC: PMIC read failed, off\n");
++		hap_reason = "read";
+ 		sagit_input_note("HAP! read");
+ 		return false;
+ 	}
+ 	unsigned mv = ((vmax >> 1) & 0x1fu) * VMAX_MV_STEP;
++	hap_mv = mv;
++	hap_en = en;
++	hap_play = play;
+ 	printf("SAGIT HAPTIC: type %#x/%#x cfg1 %#x sel %#x vmax %#x (%u mV) ilim %#x en %#x play %#x\n",
+ 	    type, sub, cfg1, sel, vmax, mv, ilim, en, play);
+ 	const char *why = NULL;
+@@ -63,6 +91,7 @@ hap_check(void)
+ 		why = "busy";
+ 	}
+ 	if (why) {
++		hap_reason = why;
+ 		printf("SAGIT HAPTIC: %s, off for this boot (nothing written)\n", why);
+ 		sagit_input_note("HAP! %s %umV", why, mv);
+ 		return false;
+@@ -80,15 +109,26 @@ hap_sleep_ms(uint32_t ms)
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/* A failed SPMI transaction may already have reached the device. Retry the
++ * same level once, never replay a pulse or skip stop/off on error. */
++static bool
++hap_write(uint8_t addr, uint8_t value)
++{
++	if (sagit_haptic_write(addr, value)) { return true; }
++	__atomic_add_fetch(&hap_retries, 1, __ATOMIC_RELAXED);
++	return sagit_haptic_write(addr, value);
++}
++
+ static void
+ hap_click_now(void)
+ {
+-	bool ok = sagit_haptic_write(0x46, 0x80) && sagit_haptic_write(0x70, 0x80);
++	bool enabled = hap_write(0x46, 0x80);
++	bool ok = enabled && hap_write(0x70, 0x80);
+ 	if (ok) {
+ 		hap_sleep_ms(hap_ms);
+ 	}
+ 	/* Always back to stopped and off, also after an error. */
+-	bool stop = sagit_haptic_write(0x70, 0);
++	bool stop = hap_write(0x70, 0);
+ 	for (unsigned i = 0; i < 4; i++) {
+ 		uint8_t st = 0;
+ 		if (!sweet_pmic_read(HAP, 0x0a, &st) || !(st & 0x02u)) {
+@@ -96,14 +136,13 @@ hap_click_now(void)
+ 		}
+ 		hap_sleep_ms(5);
+ 	}
+-	bool off = sagit_haptic_write(0x46, 0);
+-	static bool logged;
++	bool off = hap_write(0x46, 0);
+ 	if (!ok || !stop || !off) {
+ 		printf("SAGIT HAPTIC: write failed (play %d stop %d off %d), off for this boot\n", ok, stop, off);
+ 		sagit_input_note("HAP! write");
+-		hap_state = 3;
+-	} else if (!logged) {
+-		logged = true;
++		hap_reason = !off ? "off" : !stop ? "stop" : !enabled ? "enable" : "play";
++		__atomic_store_n(&hap_state, 3, __ATOMIC_RELEASE);
++	} else if (__atomic_add_fetch(&hap_clicks, 1, __ATOMIC_RELAXED) == 1) {
+ 		printf("SAGIT HAPTIC: first click written (enable, play, stop, off)\n");
+ 	}
+ }
+@@ -121,10 +160,10 @@ hap_thread(void *arg, wait_result_t result)
+ 			clear_wait(current_thread(), THREAD_AWAKENED);
+ 		}
+ 		__atomic_store_n(&hap_pending, 0, __ATOMIC_RELEASE);
+-		if (hap_state == 1) {
+-			hap_state = hap_check() ? 2 : 3;
++		if (__atomic_load_n(&hap_state, __ATOMIC_ACQUIRE) == 1) {
++			__atomic_store_n(&hap_state, hap_check() ? 2 : 3, __ATOMIC_RELEASE);
+ 		}
+-		if (hap_state == 2) {
++		if (__atomic_load_n(&hap_state, __ATOMIC_ACQUIRE) == 2) {
+ 			hap_click_now();
+ 		}
+ 	}
+@@ -133,7 +172,8 @@ hap_thread(void *arg, wait_result_t result)
+ void
+ sagit_haptic_click(void)
+ {
+-	if (hap_state == 1 || hap_state == 2) {
++	int state = __atomic_load_n(&hap_state, __ATOMIC_ACQUIRE);
++	if (state == 1 || state == 2) {
+ 		__atomic_store_n(&hap_pending, 1, __ATOMIC_RELEASE);
+ 		thread_wakeup(&hap_chan);
+ 	}
+@@ -151,8 +191,10 @@ sagit_haptic_init(void)
+ 	thread_t t;
+ 	if (kernel_thread_start(hap_thread, NULL, &t) == KERN_SUCCESS) {
+ 		thread_deallocate(t);
+-		hap_state = 1;
++		__atomic_store_n(&hap_state, 1, __ATOMIC_RELEASE);
+ 		printf("SAGIT HAPTIC: Home click %u ms, checked on the first press\n", hap_ms);
++	} else {
++		__atomic_store_n(&hap_state, 3, __ATOMIC_RELEASE);
+ 	}
+ }
+ #endif
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index e331238..b1dd727 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0323"
++#define SAGIT_BUILD_TAG "dn0324"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index cd691af..c06df92 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -318,6 +318,14 @@ sagit_renderer_live(void)
+ 	    !__atomic_load_n(&render_error, __ATOMIC_ACQUIRE);
+ }
+ 
++static const char mtl_complete[] = "offscreen complete";
++
++void
++sagit_mtl_finish(bool passed)
++{
++	sagit_renderer_retire(passed ? mtl_complete : "offscreen failed");
++}
++
+ void
+ sagit_renderer_retire(const char *reason)
+ {
+@@ -329,7 +337,7 @@ sagit_renderer_retire(const char *reason)
+ 			sagit_life_end(reason);
+ 		}
+ 		/* Only runtime faults: a startup refusal before the service was offered shows as its reason. */
+-		if (__atomic_load_n(&render_published, __ATOMIC_ACQUIRE)) {
++		if (reason != mtl_complete && __atomic_load_n(&render_published, __ATOMIC_ACQUIRE)) {
+ 			__atomic_add_fetch(&sagit_renderer_faults, 1, __ATOMIC_RELAXED);
+ 		}
+ 	}
+@@ -4247,7 +4255,7 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 		sagit_renderer_retire("protected queue setup failed");
+ 		return false;
+ 	}
+-	bool mapped_panel = a540_panel_target();
++	bool mapped_panel = !sagit_mtltest && a540_panel_target();
+ 	if (!a540_resume_dma(gpu, smmu)) {
+ 		sagit_renderer_retire("protected queue setup failed");
+ 		return false;
+@@ -4298,6 +4306,9 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 				    gr(gpu, R_CP_INTERRUPT_STATUS));
+ 			} else if (__atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) == first_seq && mach_absolute_time() > claim_by) {
+ 				sagit_renderer_retire("compositor did not submit");
++			} else if (sagit_mtltest) {
++				/* Do not change clocks. Bound even an abandoned test after its first submit. */
++				if (mach_absolute_time() > claim_by) { sagit_renderer_retire("offscreen timeout"); }
+ 			} else if (frame_seen && !clock_tried) {
+ 				/* Async: nothing in flight while the clock changes; busy now: next second. */
+ 				if (renderer_idle_locked(200)) {
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 6f3a24f..237d1b9 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -62,6 +62,9 @@ void sagit_renderer_release(void);
+ bool sagit_renderer_unmap(uint64_t va);
+ extern unsigned sagit_renderer_faults;
+ extern uint32_t sagit_completed_seq;
++extern bool sagit_mtltest;
++extern uint64_t sagit_mtl_result;
++void sagit_mtl_finish(bool passed);
+ 
+ /*
+  * SAGIT A540 startup ladder (sagit_gpu=5): one boot tries up to three
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 5cb3750..ff218a4 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -700,6 +700,7 @@ bool sagit_home_center(void);
+ const char *sagit_devices(void);
+ const char *sagit_radio_state(void);
+ bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
++void sagit_haptic_line(char *out, size_t size);
+ const char *sagit_inventory_line(unsigned i);
+ bool sagit_fpc_code(char *out, size_t size);                   /* sagit_fpc.c, strip row 1 */
+ int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);       /* sagit_thermal.c */
+@@ -1001,6 +1002,17 @@ sagit_input_overlay_full(void)
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
++	char haptic[68], mtl[68];
++	sagit_haptic_line(haptic, sizeof(haptic));
++	rows[offset++] = haptic;
++	if (sagit_mtltest) {
++		uint64_t word = __atomic_load_n(&sagit_mtl_result, __ATOMIC_ACQUIRE);
++		unsigned step = word & 255, error = (word >> 8) & 255;
++		snprintf(mtl, sizeof(mtl), "A540 OFFSCREEN %s %u/7 err%u data%08x fence%u",
++		    error ? "FAIL" : step == 7 ? "PASS" : "STEP", step, error, (unsigned)(word >> 16),
++		    __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE));
++		rows[offset++] = mtl;
++	}
+ 	for (unsigned i = 0; i < 4; i++) {
+ 		const char *line = sagit_inventory_line(i);
+ 		if (line) { rows[offset++] = line; }
+@@ -1239,7 +1251,7 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
+-	printf("SAGIT BUILD %s (daily-next7, 2026-12-17)\n", SAGIT_BUILD_TAG);
++	printf("SAGIT BUILD %s (daily-next8, 2026-12-17)\n", SAGIT_BUILD_TAG);
+ 	int enabled = 0;        /* sweetperf=1 only; never on the phone (default off since 2026-12-16 evening) */
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index e681100..7705b36 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -187,6 +187,7 @@ class SweetGPUUserClient : public IOUserClient {
+ 
+ 	task_t fTask;
+ 	bool fRenderer;
++	uint32_t fTestFence;
+ 	bool fReleased;
+ 	uint32_t fDenied;
+ 	bool fStatusOnly;               /* type 1: backboardd's watcher, selector 19 only, never claims */
+@@ -227,6 +228,7 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ 		return false;
+ 	}
+ 	fTask = owningTask;
++	fTestFence = 0;
+ 	if (sagit_renderer) {
+ 		/*
+ 		 * Any false return here reaches the caller as kIOReturnBadArgument
+@@ -828,6 +830,7 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 		}
+ 	}
+ 	*seqOut = seq;
++	if (sagit_mtltest) { fTestFence = seq; }
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -893,6 +896,26 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		}
+ 		return kIOReturnSuccess;
+ 	}
++	/* Opt-in, one client, private BOs only. Steps 1..7 from the offscreen test.
++	 * Only the last step with a completed submit can report success. */
++	if (selector == 22 && sagit_mtltest && fRenderer && current_task() == fTask) {
++		if (args->scalarInputCount != 3) { return kIOReturnBadArgument; }
++		uint64_t step = args->scalarInput[0], error = args->scalarInput[1], detail = args->scalarInput[2];
++		if (step < 1 || step > 7 || error > 255 || detail > UINT32_MAX) { return kIOReturnBadArgument; }
++		IOLockLock(fLock);
++		uint64_t last = __atomic_load_n(&sagit_mtl_result, __ATOMIC_ACQUIRE);
++		bool done = step == 7 && !error;
++		if (fReleased || !sagit_renderer_live_gen(fGen) || (!error && step != (last & 255) + 1) ||
++		    (done && (!fTestFence || __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) != fTestFence))) {
++			IOLockUnlock(fLock);
++			return kIOReturnNotReady;
++		}
++		__atomic_store_n(&sagit_mtl_result, step | (error << 8) | (detail << 16), __ATOMIC_RELEASE);
++		if (done || error) { sagit_mtl_finish(done); }
++		IOLockUnlock(fLock);
++		return kIOReturnSuccess;
++	}
++	if (sagit_mtltest && (selector == 12 || selector == 17)) { return kIOReturnNotPermitted; }
+ 	if (sagit_renderer && (!fRenderer || current_task() != fTask || selector < 10 || selector > 18)) {
+ 		return kIOReturnNotPermitted;
+ 	}
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 1daa761..040b6d6 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -211,7 +211,7 @@ int sagit_safe_mode;
+ static const char *const sagit_safe_off[] = {
+ 	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest",
+ 	"sagit_haptic", "sagit_haptic_ms", "sagit_wledtest", "sagit_burn",
+-	"sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
++	"sagit_mtltest", "sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
+ 	"sagit_cpuclk", "sagit_cputab", "sagit_cputest", "sagit_scan", "sagit_usb", "sagit_hwdiag", "sagit_dispdiag",
+ 	"sweetboost", "sweetboostpwr", "sweetturbo", "sweetclk", "sweetclk_mhz", "sweetcbf_mhz", "sweetgpu", "sweetgpuclk",
+ 	"sweetddr", "sweetrpm", "sweetscan", "sweetfb_gpu", "sweetusb",
+-- 
+2.53.0
+
