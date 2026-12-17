@@ -1,0 +1,52 @@
+From 1b1c87d4230b99cc9e4b1dadcb96b6ea2e950bd4 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:26:03 +0100
+Subject: [PATCH] Report flash storage as solid state
+
+---
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/dev/sweet_ufs.c    | 15 +++++++++++++++
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index f9c8b53..b42f08d 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0321"
++#define SAGIT_BUILD_TAG "dn0322"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index ca04535..2574281 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -943,6 +943,21 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 	case DKIOCISWRITABLE:
+ 		*f = sagit_ufs_accepts_writes();
+ 		return 0;
++	case DKIOCISSOLIDSTATE:
++		/*
++		 * dn0322: UFS is flash, as on a stock iPhone. Without this answer the root
++		 * mount lacks MNTK_SSD and spec_strategy() uses the rotating-disk
++		 * throttle periods (40/85/200 ms instead of 5/15/25 ms) for every
++		 * DARWIN_BG / utility I/O, which unboosted adaptive daemons get.
++		 */
++		*f = 1;
++		{
++			static bool told;
++			if (!__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
++				printf("SWEET UFS: solid state reported (flash I/O throttle periods)\n");
++			}
++		}
++		return 0;
+ 	case DKIOCSYNCHRONIZE:
+ 	case DKIOCSYNCHRONIZECACHE: {
+ 		if (!su.writable) {
+-- 
+2.53.0
+
