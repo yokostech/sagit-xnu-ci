@@ -1,0 +1,44 @@
+From bb5291e8b29f39b48c96a25e814762e7e000b3ff Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:22:31 +0100
+Subject: [PATCH] Isolate input diagnostics from display status
+
+---
+ bsd/dev/sagit_status.h | 2 +-
+ bsd/dev/sweet_touch.c  | 6 ++++--
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 65acd39..2d92b60 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0325"
++#define SAGIT_BUILD_TAG "dn0326"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 6faa62c..5c4da43 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1033,9 +1033,11 @@ touch_thread(void *arg, wait_result_t result)
+ 	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
+ 	printf("SWEET TOUCH: starting in %u s\n", delay_s);
+ 	touch_wait(delay_s * 1000u);
+-	uint32_t diag = 0;
++	uint32_t diag = 0, ui = 0;
+ 	vm_offset_t center = 0;
+-	if (sagit_touch && PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1) {
++	/* GPU status needs hwdiag without starting the center sensor or its IRQ poller. */
++	bool gpu_ui = PE_parse_boot_argn("sagit_gpuui", &ui, sizeof(ui)) && ui == 1;
++	if (sagit_touch && !gpu_ui && PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1) {
+ 		center = ml_io_map(sagit_center_gpio_pa[0], 0x1000);
+ 		uint32_t supply = sagit_center_wire(1);
+ 		uint32_t reset = sagit_center_wire(2);
+-- 
+2.53.0
+
