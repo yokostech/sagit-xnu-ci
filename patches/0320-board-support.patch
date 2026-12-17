@@ -1,0 +1,1016 @@
+From 01215d9ab44312315f52a0b2cea4a44bbcf554cd Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:53:34 +0100
+Subject: [PATCH] Update board startup and status reporting
+
+---
+ bsd/dev/sagit_fpc.c           | 169 ++++++++++++++++++++++++--------
+ bsd/dev/sagit_haptic.c        |   4 +
+ bsd/dev/sagit_power.c         | 139 ++++++++++++++++++++++----
+ bsd/dev/sagit_status.h        |   2 +-
+ bsd/dev/sagit_wlfw.h          | 179 +++++++++++++++++++++++++++++++++-
+ bsd/dev/sweet_gpu.c           |  35 +++++++
+ bsd/dev/sweet_perf.c          |  11 ++-
+ iokit/bsddev/IOKitBSDInit.cpp |  24 +++--
+ pexpert/gen/bootargs.c        |  43 +++++++-
+ 9 files changed, 533 insertions(+), 73 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 3dfad22..53f8fa3 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -132,7 +132,8 @@ struct app {
+ 	bool seen;
+ };
+ 
+-static int mba_probe;
++static int mba_probe, fwscan;
++/* Set once from the single IMAGE pass in fpc_files_step, never accumulated. */
+ static unsigned mba_size, modem_size, wlan_size, segments;
+ /* One directory entry of IMAGE. */
+ static void
+@@ -141,12 +142,6 @@ fpc_entry(const uint8_t *d, struct app *apps, unsigned napps)
+ 	if (d[11] == 0x0f || (d[11] & 0x18)) {
+ 		return;         /* long name part, volume label or directory */
+ 	}
+-	if (mba_probe == 1) {
+-		if (!memcmp(d, "MBA     MBN", 11)) { mba_size = le32(d + 28); }
+-		if (!memcmp(d, "MODEM   MDT", 11)) { modem_size = le32(d + 28); }
+-		if (!memcmp(d, "WLANMDSPMBN", 11)) { wlan_size = le32(d + 28); }
+-		if (!memcmp(d, "MODEM   B", 9)) { segments++; }
+-	}
+ 	for (unsigned a = 0; a < napps; a++) {
+ 		if (memcmp(d, apps[a].base, 8) != 0) {
+ 			continue;
+@@ -283,6 +278,7 @@ static uint8_t *nav;
+ static bool quarantine, whitelist;
+ static uint32_t appid, sequence;
+ static bool vacant[2];
++static char lookup_mark[3] = "--";    /* per app: v free, x loaded, e lookup call failed */
+ static struct app candidates[2];
+ static struct fat volume;
+ extern void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
+@@ -575,7 +571,7 @@ nav_poll(volatile uint32_t *r, uint32_t mask, uint32_t value)
+ static void
+ nav_run(void)
+ {
+-	if (!vacant[0] || !vacant[1]) { fpc_status("lookup busy"); fpc_mark("Flkbusy"); return; }
++	if (!vacant[0] || !vacant[1]) { fpc_status("lookup busy %s", fpc_tz); fpc_mark("Flkbusy%s", lookup_mark); return; }
+ 	nav = (uint8_t *)ml_io_map_wcomb(NAV_PA, 0x200000);
+ 	if (!nav || !nav_rpc(0, 0, 0)) { fpc_status("no QSEE version"); fpc_mark("Fver!"); return; }
+ 	volatile uint32_t *vote = (void *)ml_io_map(0x152000, 4096), *bus = (void *)ml_io_map(0x125000, 4096);
+@@ -679,6 +675,77 @@ out:
+ 	sagit_overlay_alert();
+ }
+ 
++/* One inventory per boot. Publish the immutable rows together, outside the rolling key log. */
++static char inventory[4][68];
++static bool inventory_ready;
++const char *sagit_inventory_line(unsigned i);
++const char *
++sagit_inventory_line(unsigned i)
++{
++	return i < 4 && __atomic_load_n(&inventory_ready, __ATOMIC_ACQUIRE) && inventory[i][0] ? inventory[i] : NULL;
++}
++
++/* Hash the entire boot partition using the existing read-only UFS path. */
++static void
++boot_digest(void)
++{
++	static const uint8_t luns[] = { 4, 1, 2, 3, 5, 0 };
++	enum { CHUNK = 64 };                    /* 256 KiB per read (the driver's bounce buffer is 1 MiB) */
++	uint8_t *buf = kalloc_data(CHUNK * FPC_BLOCK, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		strlcpy(inventory[2], "BOOT no memory", sizeof(inventory[2]));
++		return;
++	}
++	uint64_t n = 0;
++	int lun = -1, err = 0;
++	for (unsigned i = 0; i < sizeof(luns) && lun < 0; i++) {
++		if (sweet_ufs_part_read(luns[i], "boot", 0, 1, buf, &n) == 0) {
++			lun = luns[i];
++		}
++	}
++	if (lun < 0 || n == 0) {
++		printf("BOOT: no GPT partition \"boot\" on LUN 0-5\n");
++		strlcpy(inventory[2], "BOOT partition not found", sizeof(inventory[2]));
++		kfree_data(buf, CHUNK * FPC_BLOCK);
++		return;
++	}
++	char head[9];
++	for (int i = 0; i < 8; i++) {
++		head[i] = buf[i] >= 0x20 && buf[i] < 0x7f ? (char)buf[i] : '.';
++	}
++	head[8] = 0;
++	SHA256_CTX ctx;
++	SHA256_Init(&ctx);
++	uint64_t done = 0;
++	while (done < n) {
++		uint32_t c = (uint32_t)MIN((uint64_t)CHUNK, n - done);
++		err = sweet_ufs_part_read((uint8_t)lun, "boot", done, c, buf, NULL);
++		if (err) {
++			break;
++		}
++		SHA256_Update(&ctx, buf, (size_t)c * FPC_BLOCK);
++		done += c;
++	}
++	uint8_t hash[32];
++	SHA256_Final(hash, &ctx);
++	char hex[65];
++	for (int i = 0; i < 32; i++) {
++		hex[2 * i] = "0123456789abcdef"[hash[i] >> 4];
++		hex[2 * i + 1] = "0123456789abcdef"[hash[i] & 15];
++	}
++	hex[64] = 0;
++	if (err) {
++		printf("BOOT: partition \"boot\" on LUN %d: read error %d at block %llu of %llu, no digest\n", lun, err, done, n);
++		snprintf(inventory[2], sizeof(inventory[2]), "BOOT read error %d at %lluK", err, done * (FPC_BLOCK / 1024));
++	} else {
++		printf("BOOT: partition \"boot\" on LUN %d: %llu blocks (%llu KiB), starts \"%s\", SHA256 %s\n", lun, n,
++		    n * (FPC_BLOCK / 1024), head, hex);
++		snprintf(inventory[2], sizeof(inventory[2]), "BOOT %lluK %.16s %s", n * (FPC_BLOCK / 1024), hex, head);
++		snprintf(inventory[3], sizeof(inventory[3]), "SHA256 rest %s", hex + 16);
++	}
++	kfree_data(buf, CHUNK * FPC_BLOCK);
++}
++
+ static void
+ fpc_files_step(void)
+ {
+@@ -694,6 +761,7 @@ fpc_files_step(void)
+ 	if (fpc_lun == 0xff) {
+ 		strlcpy(fpc_files, "no modem partition", sizeof(fpc_files));
+ 		printf("FPC: no GPT partition \"modem\" on LUN 0-5 (or UFS not ready)\n");
++		if (fwscan == 1) { strlcpy(inventory[0], "FW scan failed: no modem", sizeof(inventory[0])); }
+ 		return;
+ 	}
+ 	struct fat f;
+@@ -705,21 +773,35 @@ fpc_files_step(void)
+ 	if (why == NULL && !img.found) {
+ 		why = "no IMAGE directory";
+ 	}
+-	struct app apps[2] = {
++	/* One read-only pass over IMAGE for everything: [0..1] the sensor apps (candidates), [2..9] the
++	 * firmware inventory (sagit_fwscan=1) and the radio row (sagit_mba=1). PIL names from msm8998.dtsi:
++	 * qcom,pil-tz-generic adsp/slpi/venus, MSS modem + mba.mbn; the SSC sensor node selects slpi_v1
++	 * (msm8998.dtsi) or slpi_v2 (msm8998-v2.dtsi) instead of the PIL default slpi. */
++	enum { F_ADSP = 2, F_SLPI, F_SLPI1, F_SLPI2, F_MODEM, F_VENUS, F_MBA, F_WLAN, F_N };
++	struct app apps[F_N] = {
+ 		{ .base = "FPCSGT  ", .show = "fpc" },
+ 		{ .base = "GOODIXFP", .show = "gdx" },
++		[F_ADSP] = { .base = "ADSP    ", .show = "adsp" }, [F_SLPI] = { .base = "SLPI    ", .show = "slpi" },
++		[F_SLPI1] = { .base = "SLPI_V1 ", .show = "slpi_v1" }, [F_SLPI2] = { .base = "SLPI_V2 ", .show = "slpi_v2" },
++		[F_MODEM] = { .base = "MODEM   ", .show = "modem" }, [F_VENUS] = { .base = "VENUS   ", .show = "venus" },
++		[F_MBA] = { .base = "MBA     ", .show = "mba" }, [F_WLAN] = { .base = "WLANMDSP", .show = "wlan" },
+ 	};
+ 	if (why == NULL) {
+-		struct list l = { apps, 2 };
++		struct list l = { apps, F_N };
+ 		why = fat_dir(&f, img.clus, list_image, &l);
+ 	}
+ 	if (why != NULL) {
+ 		snprintf(fpc_files, sizeof(fpc_files), "LUN%u %s", fpc_lun, why);
+ 		printf("FPC: modem on LUN %u (%llu MiB): %s\n", fpc_lun, fpc_nblocks * FPC_BLOCK >> 20, why);
++		if (fwscan == 1) { strlcpy(inventory[0], "FW scan failed", sizeof(inventory[0])); }
+ 		return;
+ 	}
+ 	volume = f;
+-	memcpy(candidates, apps, sizeof(apps));
++	memcpy(candidates, apps, sizeof(candidates));
++	mba_size = apps[F_MBA].bytes;
++	modem_size = apps[F_MODEM].mdt;
++	segments = apps[F_MODEM].segs;
++	wlan_size = apps[F_WLAN].bytes;
+ 	char kinds[2][16];
+ 	for (int a = 0; a < 2; a++) {
+ 		mdt_kind(&f, &apps[a], kinds[a], sizeof(kinds[a]));
+@@ -737,33 +819,31 @@ fpc_files_step(void)
+ 		}
+ 	}
+ 	snprintf(fpc_files, sizeof(fpc_files), "%s %s", part[0], part[1]);
+-	uint32_t fwscan = 0;
+-	if (PE_parse_boot_argn("sagit_fwscan", &fwscan, sizeof(fwscan)) && fwscan == 1) {
+-		/* Owner, 2026-12-17 overnight item 5 (first step for audio/sensors/Wi-Fi): which subsystem images the
+-		 * stock PIL loader would use (msm8998.dtsi qcom,pil-tz-generic: adsp pas-id 1, slpi 12, modem 4, venus 9)
+-		 * are on this phone's modem partition. Reads the FAT directory and each .mdt header only. */
+-		struct app fw[4] = {
+-			{ .base = "ADSP    ", .show = "adsp" }, { .base = "SLPI    ", .show = "slpi" },
+-			{ .base = "MODEM   ", .show = "modem" }, { .base = "VENUS   ", .show = "venus" },
+-		};
+-		struct list l = { fw, 4 };
+-		const char *bad = fat_dir(&f, img.clus, list_image, &l);
+-		char row[68] = "FW";
+-		for (int a = 0; a < 4 && bad == NULL; a++) {
+-			char kind[16];
+-			mdt_kind(&f, &fw[a], kind, sizeof(kind));
+-			printf("FW: %s: %s, mdt %u B (%s), %u segments, %u B in all\n", fw[a].show,
+-			    fw[a].seen ? "present" : "absent", fw[a].mdt, kind, fw[a].segs, fw[a].bytes);
+-			size_t at = strlen(row);
+-			if (!fw[a].seen) {
+-				snprintf(row + at, sizeof(row) - at, " %s -", fw[a].show);
+-			} else {
+-				snprintf(row + at, sizeof(row) - at, " %s %u%s %uK", fw[a].show, fw[a].segs,
+-				    strncmp(kind, "ELF", 3) ? "?" : "", (fw[a].bytes + 1023) / 1024);
++	if (fwscan == 1) {
++		/* PIL and MSS image inventory. Only the FAT directory and each .mdt header are read.
++		 * Row 1 keeps its format (PIL default names); row 2 the SSC-selected SLPI names, MBA and WLAN. */
++		static const uint8_t rows[2][4] = { { F_ADSP, F_SLPI, F_MODEM, F_VENUS }, { F_SLPI1, F_SLPI2, F_MBA, F_WLAN } };
++		for (int r = 0; r < 2; r++) {
++			char row[68] = "FW";
++			for (int k = 0; k < 4; k++) {
++				const struct app *a = &apps[rows[r][k]];
++				bool split = rows[r][k] != F_MBA && rows[r][k] != F_WLAN;
++				char kind[16];
++				mdt_kind(&f, a, kind, sizeof(kind));
++				printf("FW: %s: %s, mdt %u B (%s), %u segments, %u B in all\n", a->show,
++				    a->seen ? "present" : "absent", a->mdt, kind, a->segs, a->bytes);
++				size_t at = strlen(row);
++				if (!a->seen) {
++					snprintf(row + at, sizeof(row) - at, " %s -", a->show);
++				} else if (split) {
++					snprintf(row + at, sizeof(row) - at, " %s %u%s %uK", a->show, a->segs,
++					    strncmp(kind, "ELF", 3) ? "?" : "", (a->bytes + 1023) / 1024);
++				} else {
++					snprintf(row + at, sizeof(row) - at, " %s %uK", a->show, (a->bytes + 1023) / 1024);
++				}
+ 			}
++			strlcpy(inventory[r], row, sizeof(inventory[r]));
+ 		}
+-		if (bad) { printf("FW: scan failed: %s\n", bad); }
+-		sagit_input_note("%s", bad ? "FW scan failed" : row);
+ 	}
+ }
+ 
+@@ -782,6 +862,7 @@ fpc_lookup_step(void)
+ 		    x0, r[0], r[1], r[2], pa);
+ 		/* "f 0 ffffffff": x0, then the result (0xffffffff: not loaded; 0 with type ee01: loaded, id) */
+ 		vacant[i] = !x0 && (uint32_t)r[0] == 0xffffffffu;
++		lookup_mark[i] = vacant[i] ? 'v' : x0 ? 'e' : 'x';
+ 		char id[24] = "";
+ 		if (r[1] == 0xee01) {
+ 			snprintf(id, sizeof(id), " id%llu", r[2]);
+@@ -810,6 +891,7 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 		fpc_sleep_ms((unsigned)(at - sec) * 1000);
+ 	}
+ 	if (nav_mode == 3 || nav_mode == 4) {
++		if (fwscan == 1 || mba_probe == 1) { printf("FW: sagit_fwscan/sagit_mba not run in RAM mode %d (no UFS reads)\n", nav_mode); }
+ 		if (!nav_from_ram()) { fpc_status("RAM packet failed"); return; }
+ 		fpc_lookup_step();
+ 		nav_run();
+@@ -823,14 +905,22 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 	fpc_status("reading modem (read only)");
+ 	fpc_mark("Fmodem");
+ 	fpc_files_step();
++	if (fwscan == 1) {
++		boot_digest();
++		__atomic_store_n(&inventory_ready, true, __ATOMIC_RELEASE);
++	}
+ 	fpc_mark(volume.bps ? "Fmodem ok" : "Fmodem!");
+ 	if (mba_probe == 1) {
+-		snprintf(radio_state, sizeof(radio_state), "MBA %uK MDT %u B%u WLAN %uK | MSS off", mba_size >> 10, modem_size, segments, wlan_size >> 10);
++		if (!volume.bps) {      /* no directory read: not the same as absent files */
++			snprintf(radio_state, sizeof(radio_state), "MBA scan failed: %.40s | MSS off", fpc_files);
++		} else {
++			snprintf(radio_state, sizeof(radio_state), "MBA %uK MDT %u B%u WLAN %uK | MSS off", mba_size >> 10, modem_size, segments, wlan_size >> 10);
++		}
+ 		__atomic_store_n(&radio_done, true, __ATOMIC_RELEASE);
+ 	}
+ 	if (!fpc_on) { return; }
+ 	fpc_lookup_step();
+-	fpc_mark("%slk%c%c", volume.bps ? "F" : "Fmodem!", vacant[0] ? 'v' : 'x', vacant[1] ? 'v' : 'x');
++	fpc_mark("%slk%s", volume.bps ? "F" : "Fmodem!", lookup_mark);
+ 	if (nav_mode == 2 && volume.bps) {
+ 		/* sagit_fp_id=3: the LineageOS wrapper's order (BiometricsFingerprint.cpp openHal): FPC first,
+ 		 * Goodix only when the FPC open fails. Never after a secure-world transport failure. */
+@@ -869,7 +959,8 @@ sagit_fpc_start(void)
+ 	}
+ 	fpc_on = on == 1 || on == 2 || on == 3 || on == 4;
+ 	(void)PE_parse_boot_argn("sagit_mba", &mba_probe, sizeof(mba_probe));
+-	if (!fpc_on && mba_probe != 1) {
++	(void)PE_parse_boot_argn("sagit_fwscan", &fwscan, sizeof(fwscan));
++	if (!fpc_on && mba_probe != 1 && fwscan != 1) {
+ 		return;
+ 	}
+ 	thread_t t;
+diff --git a/bsd/dev/sagit_haptic.c b/bsd/dev/sagit_haptic.c
+index bb53708..8ee208f 100644
+--- a/bsd/dev/sagit_haptic.c
++++ b/bsd/dev/sagit_haptic.c
+@@ -97,10 +97,14 @@ hap_click_now(void)
+ 		hap_sleep_ms(5);
+ 	}
+ 	bool off = sagit_haptic_write(0x46, 0);
++	static bool logged;
+ 	if (!ok || !stop || !off) {
+ 		printf("SAGIT HAPTIC: write failed (play %d stop %d off %d), off for this boot\n", ok, stop, off);
+ 		sagit_input_note("HAP! write");
+ 		hap_state = 3;
++	} else if (!logged) {
++		logged = true;
++		printf("SAGIT HAPTIC: first click written (enable, play, stop, off)\n");
+ 	}
+ }
+ 
+diff --git a/bsd/dev/sagit_power.c b/bsd/dev/sagit_power.c
+index 88db4cd..1b76da5 100644
+--- a/bsd/dev/sagit_power.c
++++ b/bsd/dev/sagit_power.c
+@@ -5,7 +5,12 @@
+  *   4  started by plugging in a charger while off: wait here with a battery display, before anything is mounted.
+  *   8  clean shutdown at 3 % or less (or below 3.3 V) without a charger. Refuses to start iOS with that little.
+  *  16  test, no iOS needed: volume up asks for the switch-off, 60 s without a key do nothing.
+- * Off without the boot-arg. Only reads the PMIC (SID 0 power-on block 0x800, qpnp-power-on.c; PMI8998 via sagit_battery.c).
++ *  32  safe mode offer: Volume Up held for half a second during the 2 s after "hold Volume Up now" (the bootloader is long done
++ *      then) starts this boot without the optional parts: pexpert/gen/bootargs.c sagit_safe_mode lists them.
++ * Off without the boot-arg.
++ * Order (2026-12-17, IOKitBSDInit.cpp): sagit_power_gate() runs right after the PMIC is mapped, before the CPU clock, GPU, touch,
++ * backlight and every optional driver; sagit_power_init() starts the 10 s battery watch at the end. A switch-off that has been decided
++ * never comes back: if the firmware returns, the phone stays in power_hold() and nothing is mounted. Only reads the PMIC (SID 0 power-on block 0x800, qpnp-power-on.c; PMI8998 via sagit_battery.c).
+  * Nothing is configured: the charger, the reset keys and what the PMIC does when the SoC drops its power-hold line stay as the bootloader left them.
+  * A panic still stays on the screen. The long press of Power (+ Volume down) is done by the PMIC itself and needs no software.
+  */
+@@ -27,6 +32,7 @@ extern void thread_deallocate(thread_t);
+ extern int (*PE_halt_restart)(unsigned int type);       /* IOPlatformExpert.cpp */
+ bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+ void sagit_ufs_quiesce(void);                           /* sweet_ufs.c */
++extern unsigned panic_active(void);                     /* osfmk/kern/debug.h */
+ void sagit_power_init(void);
+ 
+ #define PON             0x008           /* PM8998, SID 0, block 0x800 */
+@@ -39,7 +45,9 @@ void sagit_power_init(void);
+ 
+ static uint32_t power_bits;
+ static bool power_empty;        /* the battery is empty: a restart request switches off too */
++static bool power_gated;        /* sagit_power_gate() has run */
+ static int power_chan;
++extern int sagit_safe_mode;     /* pexpert/gen/bootargs.c */
+ 
+ static int32_t
+ psci(uint32_t function, uint64_t arg)
+@@ -72,12 +80,37 @@ power_halt_restart(unsigned int type)
+ 	if (type != kPEHaltCPU && type != kPERestartCPU) {
+ 		return -1;
+ 	}
+-	sagit_ufs_quiesce();            /* no request on its way, nothing is sent any more */
++	if (panic_active()) {
++		return -1;              /* halt_all_cpus(TRUE) after a panic (debug.c kdp_machine_reboot_type): the panic stays on the screen */
++	}
++	sagit_ufs_quiesce();            /* no request on its way, nothing is sent any more (keeps the storage lock: no way back) */
+ 	printf("SAGIT POWER: %s now\n", reset ? "restarting" : "switching off");
+ 	delay(300000);
+ 	int32_t r = psci(reset ? PSCI_RESET : PSCI_OFF, 0);
+-	printf("SAGIT POWER: the firmware did not do it (%d). The storage is finished: hold Power and Volume down\n", r);
+-	return -1;
++	/* SYSTEM_OFF and SYSTEM_RESET do not return (PSCI 1.1, 5.10/5.11). If they do, the storage is locked: stay here, never go back. */
++	printf("SAGIT POWER: the firmware did not do it (%d). The storage is finished: hold Power for 10 s (or Power and Volume down)\n", r);
++	for (;;) {
++		delay(10000000);
++		(void)psci(PSCI_OFF, 0);
++	}
++}
++
++/* Decided before anything is mounted: switch off now. Never returns (power_hold if the firmware does not do it). */
++static void __dead2
++power_off_now(const char *why)
++{
++	power_empty = true;
++	printf("SAGIT POWER: %s: switching off now\n", why);
++	delay(300000);
++	int32_t r = psci(PSCI_OFF, 0);
++	for (unsigned n = 0;; n++) {
++		if (n % 12 == 0) {
++			printf("SAGIT POWER: %s, but the firmware did not switch off (%d). iOS is NOT started and nothing is mounted.\n"
++			    "SAGIT POWER: hold Power for 10 s to switch off, or plug in the charger.\n", why, r);
++		}
++		power_wait(5000);
++		r = psci(PSCI_OFF, 0);
++	}
+ }
+ 
+ static bool
+@@ -93,6 +126,9 @@ battery_low(const struct sagit_battery *b)
+ 	return !b->external && (b->percent <= LOW_PERCENT || b->mv < LOW_MV);
+ }
+ 
++static void power_low_gate(void);
++static void power_safe_offer(void);
++
+ static void
+ power_gate(void)
+ {
+@@ -110,6 +146,9 @@ power_gate(void)
+ 	}
+ 	(void)sweet_pmic_read(PON, 0x5a, &hold[0]);
+ 	(void)sweet_pmic_read(PON, 0x5b, &hold[1]);
++	if (!ok) {
++		printf("SAGIT POWER: the PMIC cannot be read (sagit_input=1 and sweetkeys are needed): no charger screen, no battery check, no safe mode\n");
++	}
+ 	printf("SAGIT POWER: type %u on-reason 0x%02x warm 0x%02x off-reason %02x %02x %02x | long press %02x %02x %02x %02x / %02x %02x %02x %02x | hold %02x %02x (only read)\n",
+ 	    sub, on, warm, off[0], off[1], off[2], cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], hold[0], hold[1]);
+ 
+@@ -128,8 +167,7 @@ power_gate(void)
+ 					printf("SAGIT CHARGING: %u %%, %d mV, %d mA%s\n", b.percent, b.mv, b.ma, b.full ? ", full" : "");
+ 				}
+ 				if (unplugged >= 3) {
+-					(void)power_halt_restart(kPEHaltCPU);
+-					unplugged = 0;
++					power_off_now("charger unplugged");
+ 				}
+ 			}
+ 			held = power_key() ? held + 1 : 0;
+@@ -138,17 +176,66 @@ power_gate(void)
+ 		printf("SAGIT CHARGING: starting iOS\n");
+ 	}
+ 	if (power_bits & 8u) {
+-		unsigned low = 0;
+-		while (low < 3 && sagit_battery_sample(&b) == 0 && battery_low(&b)) {
+-			low++;
+-			power_wait(1000);
++		power_low_gate();
++	}
++}
++
++/*
++ * Empty battery before anything starts. Three valid low readings 1 s apart decide it; a gauge that is still starting (4) or
++ * values that moved while being read (5) are asked again for up to 10 s; any other failure starts iOS at once (the 10 s watch
++ * keeps checking). The 10 s countdown looks for a charger every second and reads the battery once more at its end.
++ */
++static void
++power_low_gate(void)
++{
++	struct sagit_battery b;
++	unsigned low = 0, unknown = 0;
++	for (;;) {
++		int bad = sagit_battery_sample(&b);
++		if (bad == 0 && !battery_low(&b)) {
++			return;
++		}
++		if (bad == 0) {
++			if (++low == 3) {
++				break;
++			}
++		} else if ((bad != 4 && bad != 5) || ++unknown == 10) {
++			printf("SAGIT POWER: battery not readable (%d): starting, it is checked again every 10 s\n", bad);
++			return;
+ 		}
+-		if (low == 3) {
+-			printf("\nSAGIT POWER: BATTERY EMPTY (%u %%, %d mV). iOS is not started. Plug in the charger. Switching off in 10 s\n", b.percent, b.mv);
+-			power_wait(10000);
+-			(void)power_halt_restart(kPEHaltCPU);
++		power_wait(1000);
++	}
++	printf("\nSAGIT POWER: BATTERY EMPTY (%u %%, %d mV). iOS is not started. Plug in the charger now: switching off in 10 s\n", b.percent, b.mv);
++	for (unsigned s = 0; s < 10; s++) {
++		power_wait(1000);
++		if (sagit_battery_sample(&b) == 0 && b.external) {
++			printf("SAGIT POWER: charger connected (%u %%): starting iOS\n", b.percent);
++			return;
+ 		}
+ 	}
++	if (sagit_battery_sample(&b) == 0 && !battery_low(&b)) {
++		printf("SAGIT POWER: battery reads %u %%, %d mV now: starting iOS\n", b.percent, b.mv);
++		return;
++	}
++	power_off_now("battery empty");
++}
++
++/* Volume Up (PM8998 GPIO 6, low while pressed) held for 0.5 s within 2 s: safe mode for this boot. A stuck key always means safe mode. */
++static void
++power_safe_offer(void)
++{
++	unsigned held = 0;
++	printf("SAGIT: hold Volume Up now for SAFE MODE (2 s)\n");
++	for (unsigned t = 0; t < 40 && held < 10; t++) {
++		uint8_t v = 1;
++		held = sweet_pmic_read(0x0c5, 0x10, &v) && !(v & 1u) ? held + 1 : 0;
++		power_wait(50);
++	}
++	if (held >= 10) {
++		__atomic_store_n(&sagit_safe_mode, 1, __ATOMIC_RELEASE);
++		printf("SAGIT SAFE MODE: this boot starts without the fingerprint pad, haptics, firmware list, GPU, raised CPU clock, "
++		    "direct scan-out and probes. Restart normally to leave it\n");
++	}
+ }
+ 
+ /* launchd stops everything and unmounts the disk when it gets SIGTERM. If it has not finished after 2 minutes: write everything out and switch off. */
+@@ -196,21 +283,37 @@ power_thread(void *arg, wait_result_t result)
+ 	}
+ }
+ 
++/* Early: right after the PMIC is mapped and before every optional driver (IOKitBSDInit.cpp). */
++void sagit_power_gate(void);
+ void
+-sagit_power_init(void)
++sagit_power_gate(void)
+ {
+-	thread_t thread;
+-
++	if (power_gated) {
++		return;
++	}
++	power_gated = true;
+ 	if (!PE_parse_boot_argn("sagit_power", &power_bits, sizeof(power_bits)) || power_bits == 0) {
+ 		return;
+ 	}
+-	if (power_bits & 1u) {
++	if (power_bits & 9u) {          /* 8 too: its late shutdown (power_down) ends in PE_halt_restart */
+ 		PE_halt_restart = power_halt_restart;
+ 	}
+ 	uint32_t v = (uint32_t)psci(PSCI_VERSION, 0);
+ 	printf("SAGIT POWER: PSCI %u.%u, switch-off %d, restart %d (0: there)\n", v >> 16, v & 0xffff,
+ 	    v >= 0x10000 ? psci(PSCI_FEATURES, PSCI_OFF) : 0, v >= 0x10000 ? psci(PSCI_FEATURES, PSCI_RESET) : 0);
+ 	power_gate();
++	if (power_bits & 32u) {
++		power_safe_offer();
++	}
++}
++
++/* Late: the battery watch (8) and the key test (16). */
++void
++sagit_power_init(void)
++{
++	thread_t thread;
++
++	sagit_power_gate();             /* no-op when it already ran */
+ 	if ((power_bits & 24u) && kernel_thread_start(power_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 6ce382a..d9507ac 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0314"
++#define SAGIT_BUILD_TAG "dn0320"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sagit_wlfw.h b/bsd/dev/sagit_wlfw.h
+index 882d904..3fbd168 100644
+--- a/bsd/dev/sagit_wlfw.h
++++ b/bsd/dev/sagit_wlfw.h
+@@ -37,6 +37,13 @@
+ #define SAGIT_QRTR_MODEM 0u
+ #define SAGIT_WLFW_PORT 0x20u
+ #define SAGIT_WLFW_REGISTER_SIZE 60u
++#define SAGIT_WLFW_IND_REGISTER 0x20u
++#define SAGIT_WLFW_CAP 0x24u
++#define SAGIT_WLFW_MSA_READY_REQ 0x2eu
++#define SAGIT_WLFW_HOST_CAP 0x34u
++#define SAGIT_WLFW_HOST_CAP_SIZE 44u    /* 32 + 7 + 4 */
++#define SAGIT_WLFW_EMPTY_SIZE 40u       /* 32 + 7, padded */
++#define SAGIT_QMI_ERR_NOT_SUPPORTED 0x5eu
+ 
+ struct sagit_wlfw_peer {
+ 	uint32_t node;
+@@ -50,7 +57,8 @@ enum sagit_wlfw_event {
+ 	SAGIT_WLFW_REGISTERED,
+ 	SAGIT_WLFW_REJECTED,
+ 	SAGIT_WLFW_FW_READY,
+-	SAGIT_WLFW_MSA_READY
++	SAGIT_WLFW_MSA_READY,
++	SAGIT_WLFW_ACCEPTED     /* a later step's reply (sagit_wlfw_rx_id), or the caller's own check */
+ };
+ 
+ struct sagit_wlfw_response {
+@@ -143,11 +151,64 @@ sagit_wlfw_register(struct sagit_wlfw_peer peer, uint16_t txn, uint8_t *p, size_
+ 	return SAGIT_WLFW_REGISTER_SIZE;
+ }
+ 
++/* One QRTR DATA + QMI request with body_len TLV bytes. Returns the padded size or zero. */
++static inline size_t
++sagit_wlfw_frame(struct sagit_wlfw_peer peer, uint16_t txn, uint16_t id,
++    const uint8_t *body, uint16_t body_len, uint8_t *p, size_t capacity)
++{
++	size_t len = 7u + body_len, size = 32u + ((len + 3u) & ~(size_t)3u);
++	if (!p || capacity < size || !txn || !sagit_wlfw_peer_valid(peer) || (body_len && !body)) {
++		return 0;
++	}
++	sagit_qmi_put32(p, 1);
++	sagit_qmi_put32(p + 4, 1);
++	sagit_qmi_put32(p + 8, SAGIT_QRTR_APPS);
++	sagit_qmi_put32(p + 12, SAGIT_WLFW_PORT);
++	sagit_qmi_put32(p + 16, 0);
++	sagit_qmi_put32(p + 20, (uint32_t)len);
++	sagit_qmi_put32(p + 24, peer.node);
++	sagit_qmi_put32(p + 28, peer.port);
++	p[32] = 0;
++	p[33] = (uint8_t)txn;
++	p[34] = (uint8_t)(txn >> 8);
++	p[35] = (uint8_t)id;
++	p[36] = (uint8_t)(id >> 8);
++	p[37] = (uint8_t)body_len;
++	p[38] = (uint8_t)(body_len >> 8);
++	for (size_t i = 0; i < body_len; i++) {
++		p[39 + i] = body[i];
++	}
++	for (size_t i = 32 + len; i < size; i++) {
++		p[i] = 0;
++	}
++	return size;
++}
++
++/* MSM8998 host capability: TLV 0x10 daemon_support as ONE byte, value 0 (mainline ath10k
++ * wlfw_host_cap_8bit_req_msg_v01_ei, selected by msm8998.dtsi qcom,snoc-host-cap-8bit-quirk).
++ * Never the four-byte form. Stock icnss sends no 0x34 at all: sagit_wlfw_seq_init(s, 0) skips it. */
++static inline size_t
++sagit_wlfw_host_cap(struct sagit_wlfw_peer peer, uint16_t txn, uint8_t *p, size_t capacity)
++{
++	const uint8_t tlv[] = { 0x10, 1, 0, 0 };
++	return sagit_wlfw_frame(peer, txn, SAGIT_WLFW_HOST_CAP, tlv, sizeof(tlv), p, capacity);
++}
++
++/* The requests without TLVs: 0x2e MSA ready and 0x24 capability (ath10k max_msg_len 0). */
++static inline size_t
++sagit_wlfw_empty(struct sagit_wlfw_peer peer, uint16_t txn, uint16_t id, uint8_t *p, size_t capacity)
++{
++	if (id != SAGIT_WLFW_MSA_READY_REQ && id != SAGIT_WLFW_CAP) {
++		return 0;
++	}
++	return sagit_wlfw_frame(peer, txn, id, (const uint8_t *)0, 0, p, capacity);
++}
++
+ /* pending_txn=0 accepts only indications. The caller owns transaction
+  * lifetime, timers and QRTR flow control. Do not treat an early FW_READY
+  * indication as registration success. SKIP always leaves *out untouched. */
+ static inline enum sagit_wlfw_event
+-sagit_wlfw_rx(struct sagit_wlfw_peer peer, uint16_t pending_txn,
++sagit_wlfw_rx_id(struct sagit_wlfw_peer peer, uint16_t pending_txn, uint16_t want,
+     const uint8_t *p, size_t n, struct sagit_wlfw_response *out)
+ {
+ 	if (!p || !out || n < 40 || !sagit_wlfw_peer_valid(peer) ||
+@@ -168,7 +229,7 @@ sagit_wlfw_rx(struct sagit_wlfw_peer peer, uint16_t pending_txn,
+ 		*out = r;
+ 		return id == 0x21 ? SAGIT_WLFW_FW_READY : SAGIT_WLFW_MSA_READY;
+ 	}
+-	if (p[32] != 2 || id != 0x20 || !pending_txn || sagit_qmi_u16(p + 33) != pending_txn) {
++	if (p[32] != 2 || id != want || !pending_txn || sagit_qmi_u16(p + 33) != pending_txn) {
+ 		return SAGIT_WLFW_SKIP;
+ 	}
+ 	int got_result = 0;
+@@ -189,7 +250,7 @@ sagit_wlfw_rx(struct sagit_wlfw_peer peer, uint16_t pending_txn,
+ 			r.result = sagit_qmi_u16(p + at);
+ 			r.error = sagit_qmi_u16(p + at + 2);
+ 			got_result = 1;
+-		} else if (tag == 0x10) {
++		} else if (tag == 0x10 && want == SAGIT_WLFW_IND_REGISTER) {
+ 			if (r.has_status || size != 8) {
+ 				return SAGIT_WLFW_SKIP;
+ 			}
+@@ -202,7 +263,115 @@ sagit_wlfw_rx(struct sagit_wlfw_peer peer, uint16_t pending_txn,
+ 		return SAGIT_WLFW_SKIP;
+ 	}
+ 	*out = r;
+-	return r.result ? SAGIT_WLFW_REJECTED : SAGIT_WLFW_REGISTERED;
++	if (!r.result) {
++		return want == SAGIT_WLFW_IND_REGISTER ? SAGIT_WLFW_REGISTERED : SAGIT_WLFW_ACCEPTED;
++	}
++	/* Older firmware lacks 0x34: not fatal (ath10k_qmi_host_cap_send_sync). */
++	return want == SAGIT_WLFW_HOST_CAP && r.error == SAGIT_QMI_ERR_NOT_SUPPORTED ?
++	       SAGIT_WLFW_ACCEPTED : SAGIT_WLFW_REJECTED;
++}
++
++static inline enum sagit_wlfw_event
++sagit_wlfw_rx(struct sagit_wlfw_peer peer, uint16_t pending_txn,
++    const uint8_t *p, size_t n, struct sagit_wlfw_response *out)
++{
++	return sagit_wlfw_rx_id(peer, pending_txn, SAGIT_WLFW_IND_REGISTER, p, n, out);
++}
++
++/*
++ * MSM8998 order (mainline ath10k qmi.c event_server_arrive + driver_event_work with msm8998.dtsi
++ * qcom,no-msa-ready-indicator; downstream icnss.c icnss_driver_event_server_arrive): REGISTER,
++ * [HOST_CAP], MSA_INFO, OWN (the caller's own ownership check), MSA_READY, CAP, then board data
++ * exactly once, then FW_READY. Indication 0x2b is counted, never awaited: absent, early, late or
++ * repeated, it moves nothing. No I/O here; any failure or DEL_SERVER ends the generation.
++ */
++enum sagit_wlfw_step {
++	SAGIT_WLFW_S_REGISTER,
++	SAGIT_WLFW_S_HOST_CAP,
++	SAGIT_WLFW_S_MSA_INFO,
++	SAGIT_WLFW_S_OWN,
++	SAGIT_WLFW_S_MSA_READY,
++	SAGIT_WLFW_S_CAP,
++	SAGIT_WLFW_S_BDF,
++	SAGIT_WLFW_S_WAIT_FW,
++	SAGIT_WLFW_S_UP,
++	SAGIT_WLFW_S_FAILED
++};
++
++struct sagit_wlfw_seq {
++	uint8_t step;
++	uint8_t host_cap;       /* 1: the one-byte 0x34 (mainline); 0: none (stock icnss) */
++	uint8_t bdf_started;    /* set once per generation */
++	uint8_t fw_ready;
++	uint16_t msa_ind;       /* 0x2b seen; informational only */
++};
++
++static inline void
++sagit_wlfw_seq_init(struct sagit_wlfw_seq *s, int host_cap)
++{
++	s->step = SAGIT_WLFW_S_REGISTER;
++	s->host_cap = host_cap != 0;
++	s->bdf_started = 0;
++	s->fw_ready = 0;
++	s->msa_ind = 0;
++}
++
++/* ev comes from sagit_wlfw_rx / sagit_wlfw_rx_id for the current step's transaction only, or from
++ * the caller for OWN and BDF (ACCEPTED/REJECTED). r: the REGISTERED reply, else ignored. */
++static inline enum sagit_wlfw_step
++sagit_wlfw_seq_event(struct sagit_wlfw_seq *s, enum sagit_wlfw_event ev, const struct sagit_wlfw_response *r)
++{
++	if (s->step == SAGIT_WLFW_S_FAILED) {
++		return SAGIT_WLFW_S_FAILED;
++	}
++	switch (ev) {
++	case SAGIT_WLFW_MSA_READY:
++		if (s->msa_ind != 0xffffu) {
++			s->msa_ind++;
++		}
++		break;
++	case SAGIT_WLFW_FW_READY:
++		s->fw_ready = 1;
++		if (s->step == SAGIT_WLFW_S_WAIT_FW) {
++			s->step = SAGIT_WLFW_S_UP;
++		}
++		break;
++	case SAGIT_WLFW_GONE:
++	case SAGIT_WLFW_REJECTED:
++		s->step = SAGIT_WLFW_S_FAILED;
++		break;
++	case SAGIT_WLFW_REGISTERED:
++		if (s->step == SAGIT_WLFW_S_REGISTER) {
++			if (r && r->has_status && (r->fw_status & 2u)) {        /* QMI_WLFW_FW_READY_V01 */
++				s->fw_ready = 1;
++				s->step = SAGIT_WLFW_S_UP;
++			} else {
++				s->step = s->host_cap ? SAGIT_WLFW_S_HOST_CAP : SAGIT_WLFW_S_MSA_INFO;
++			}
++		}
++		break;
++	case SAGIT_WLFW_ACCEPTED:
++		switch (s->step) {
++		case SAGIT_WLFW_S_HOST_CAP: s->step = SAGIT_WLFW_S_MSA_INFO; break;
++		case SAGIT_WLFW_S_MSA_INFO: s->step = SAGIT_WLFW_S_OWN; break;
++		case SAGIT_WLFW_S_OWN: s->step = SAGIT_WLFW_S_MSA_READY; break;
++		case SAGIT_WLFW_S_MSA_READY: s->step = SAGIT_WLFW_S_CAP; break;
++		case SAGIT_WLFW_S_CAP:
++			if (!s->bdf_started) {
++				s->bdf_started = 1;
++				s->step = SAGIT_WLFW_S_BDF;
++			}
++			break;
++		case SAGIT_WLFW_S_BDF: s->step = s->fw_ready ? SAGIT_WLFW_S_UP : SAGIT_WLFW_S_WAIT_FW; break;
++		default: break;
++		}
++		break;
++	case SAGIT_WLFW_SKIP:
++	case SAGIT_WLFW_FOUND:
++	default:
++		break;
++	}
++	return (enum sagit_wlfw_step)s->step;
+ }
+ 
+ /* In-memory fixture only. No link, modem, memory assignment or file access. */
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 9acc760..cd691af 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -126,6 +126,18 @@ void sweet_gpu_init(void);
+ #define GFX_S2          0x317u
+ #define ZAP_PA          0x90f00000u     /* msm8996.dtsi gpu_mem, 1 MB */
+ #define ZAP_SIZE        0x00100000u
++/*
++ * ZAP_PA is the Pixel's. On sagit 0x90f00000 lies inside the MPSS carve-out 0x8d000000-0x94000000
++ * (Xiaomi msm8998.dtsi modem_region, mainline msm8998-xiaomi-sagit.dts mpss_mem). This tree builds
++ * sagit kernels: the MSM8996 GPU probe and zap branch stay out unless a build sets -DSWEET_MSM8996_GPU=1.
++ * ZAP_CARVE_LO/HI: sagit's TrustZone, modem and DSP carve-outs, removed_regions 0x85800000 up to the
++ * end of the WCN3990 MSA 0x95815000. No zap memory may touch them, not even through page rounding.
++ */
++#ifndef SWEET_MSM8996_GPU
++#define SWEET_MSM8996_GPU 0
++#endif
++#define ZAP_CARVE_LO    0x85800000ull
++#define ZAP_CARVE_HI    0x95815000ull
+ #define GPU_PAS_ID      13
+ #define SMMU_PA         0x00b40000u
+ #define R_VBIF_XIN_HALT_CTRL0   0x3080
+@@ -1607,6 +1619,13 @@ zap_a540(const uint8_t *mdt, uint32_t mdt_len, uint64_t seg, uint32_t seg_len, u
+ 	uint64_t r1 = 0;
+ 	int64_t r;
+ 
++	for (int i = 0; i < 2; i++) {
++		uint64_t lo = sagit_gpujob_pa[2 + i] & ~0x3fffull, hi = ((uint64_t)sagit_gpujob_pa[2 + i] + room[i] + 0x3fffu) & ~0x3fffull;
++		if (lo < ZAP_CARVE_HI && hi > ZAP_CARVE_LO) {
++			printf("SAGIT GPU: zap memory %#x is inside a firmware carve-out, refused\n", sagit_gpujob_pa[2 + i]);
++			return false;
++		}
++	}
+ 	for (int i = 0; i < 2; i++) {
+ 		at[i] = ml_io_map(sagit_gpujob_pa[2 + i], room[i]);
+ 		if (at[i] == 0 || len[i] > room[i] || (len[i] & 3)) {
+@@ -1654,6 +1673,10 @@ zap_load(void)
+ {
+ 	uint64_t mdt, seg;
+ 	uint32_t mdt_len, seg_len;
++	if (!SWEET_MSM8996_GPU && !a540) {
++		printf("SWEET GPU: the MSM8996 zap path (%#x) is not in this kernel; no TrustZone call\n", ZAP_PA);
++		return false;
++	}
+ 	if (!blob("GPU-ZAP-MDT", &mdt, &mdt_len) || !blob("GPU-ZAP-SEG", &seg, &seg_len)) {
+ 		printf("SWEET GPU: no GPU-ZAP-MDT/GPU-ZAP-SEG in the payload\n");
+ 		return false;
+@@ -4490,6 +4513,13 @@ a540_zap_v0(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, volatile uint32
+ 	    ((ph[2].paddr + ph[2].memsz + 0xfffu) & ~0xfffu) - ph[2].paddr != ZAP_REGION) {
+ 		return zap_refused("firmware layout: no call", "zap firmware layout unexpected; no TrustZone call");
+ 	}
++	for (int i = 2; i < 4; i++) {           /* the 16 KiB pages ml_io_map will map */
++		uint64_t lo = sagit_gpujob_pa[i] & ~0x3fffull;
++		uint64_t hi = ((uint64_t)sagit_gpujob_pa[i] + (i == 2 ? ZAP_REGION : ZAP_META_ROOM) + 0x3fffu) & ~0x3fffull;
++		if (lo < ZAP_CARVE_HI && hi > ZAP_CARVE_LO) {
++			return zap_refused("carve-out: no call", "zap memory inside a firmware carve-out; no TrustZone call");
++		}
++	}
+ 	vm_offset_t meta = ml_io_map(sagit_gpujob_pa[3], ZAP_META_ROOM);
+ 	vm_offset_t region = ml_io_map(sagit_gpujob_pa[2], ZAP_REGION);
+ 	if (!meta || !region) {
+@@ -4978,6 +5008,11 @@ sweet_gpu_init(void)
+ 	if (!PE_parse_boot_argn("sweetgpu", &on, sizeof(on)) || on == 0) {
+ 		return;
+ 	}
++	if (!SWEET_MSM8996_GPU) {
++		/* MSM8996 only: PMI8994 S2, MMCC 0x8c0000, GPU 0xb00000, SMMU 0xb40000 mapping 2-8 GiB. */
++		printf("SWEET GPU: sweetgpu=%d is the MSM8996 probe, not in this kernel\n", on);
++		return;
++	}
+ 	if (kernel_thread_start(gpu_thread, (void *)(uintptr_t)on, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 3b4a5a3..0268704 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -700,6 +700,7 @@ bool sagit_home_center(void);
+ const char *sagit_devices(void);
+ const char *sagit_radio_state(void);
+ bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
++const char *sagit_inventory_line(unsigned i);
+ bool sagit_fpc_code(char *out, size_t size);                   /* sagit_fpc.c, strip row 1 */
+ int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);       /* sagit_thermal.c */
+ uint32_t sagit_cpu_mhz(bool *capped);                           /* sagit_cpuclk.c */
+@@ -901,7 +902,9 @@ ov_compact(const char *extra2)
+ 		/* Owner, 2026-12-16 night: the fingerprint path's last step and code, always (sagit_fpc.c). */
+ 		char fcode[24];
+ 		bool fshow = sagit_fpc_code(fcode, sizeof(fcode));
+-		snprintf(tagged, sizeof(tagged), "%s %s%s%s", SAGIT_BUILD_TAG, fshow ? fcode : "", fshow ? " " : "", rows[0]);
++		extern int sagit_safe_mode;     /* pexpert/gen/bootargs.c: Volume Up at the early prompt */
++		snprintf(tagged, sizeof(tagged), "%s%s %s%s%s", SAGIT_BUILD_TAG, __atomic_load_n(&sagit_safe_mode, __ATOMIC_RELAXED) ? " SAFE" : "",
++		    fshow ? fcode : "", fshow ? " " : "", rows[0]);
+ 		strlcpy(rows[0], tagged, sizeof(rows[0]));
+ 	}
+ 	const char *lines[SAGIT_STATUS_ROWS] = {rows[0], rows[1]};
+@@ -998,6 +1001,10 @@ sagit_input_overlay_full(void)
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	uint32_t offset = 1;
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
++	for (unsigned i = 0; i < 4; i++) {
++		const char *line = sagit_inventory_line(i);
++		if (line) { rows[offset++] = line; }
++	}
+ 	if (sagit_watch) {
+ 		for (unsigned i=0;i<16;i++) {
+ 			if (watch_rows[i][0]) { rows[offset++]=watch_rows[i]; }
+@@ -1229,7 +1236,7 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
+-	printf("SAGIT BUILD %s (daily-next5, 2026-12-17)\n", SAGIT_BUILD_TAG);
++	printf("SAGIT BUILD %s (daily-next6, 2026-12-17)\n", SAGIT_BUILD_TAG);
+ 	int enabled = 0;        /* sweetperf=1 only; never on the phone (default off since 2026-12-16 evening) */
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index db7bfe4..cc165d7 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -767,7 +767,20 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	}
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-	{
++	// bsd_init.c calls setconf() -> IOFindBSDRoot again every 5 s after a failed root mount: these start once.
++	static bool sagit_drivers_started;
++	if (!sagit_drivers_started) {
++		sagit_drivers_started = true;
++		extern void sweet_keys_init(void), sweet_touch_init(void);
++		uint32_t sagit_input = 0;
++		bool sagit_input_on = PE_parse_boot_argn("sagit_input", &sagit_input, sizeof(sagit_input)) && sagit_input;
++		if (sagit_input_on) {
++			sweet_keys_init();              // maps the PMIC: the power gate reads it. Starts only once
++		}
++		/* 2026-12-17: charger start, empty battery and the safe-mode prompt are decided here, before the CPU clock,
++		 * the GPU, touch, the backlight and every optional driver (bsd/dev/sagit_power.c, off without sagit_power). */
++		extern void sagit_power_gate(void);
++		sagit_power_gate();
+ 		extern void sagit_thermal_init(void);   // off without its boot-args (bsd/dev/sagit_thermal.c)
+ 		sagit_thermal_init();
+ 		extern void sagit_gpuinfo_init(void);   // off without its boot-arg, only reads (bsd/dev/sagit_gpuinfo.c)
+@@ -778,11 +791,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		sagit_cpuinfo_init();
+ 		extern void sagit_cpuclk_init(void);    // off without its boot-arg (bsd/dev/sagit_cpuclk.c)
+ 		sagit_cpuclk_init();
+-		extern void sweet_keys_init(void), sweet_touch_init(void);
+-		uint32_t sagit_input = 0;
+-		if (PE_parse_boot_argn("sagit_input", &sagit_input, sizeof(sagit_input)) && sagit_input) {
+-			sweet_keys_init();              // with any root: both start only once
+-			sweet_touch_init();
++		if (sagit_input_on) {
++			sweet_touch_init();             // with any root: starts only once
+ 		}
+ 		extern void sagit_wled_init(void), sagit_info_init(void);       // both off without their boot-args
+ 		sagit_wled_init();
+@@ -792,7 +802,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 			extern void sweet_usb_probe(void);
+ 			sweet_usb_probe();              // with any root: runs only once
+ 		}
+-		extern void sagit_power_init(void);     // off without its boot-arg (bsd/dev/sagit_power.c)
++		extern void sagit_power_init(void);     // the 10 s battery watch, off without its boot-arg (bsd/dev/sagit_power.c)
+ 		sagit_power_init();
+ 		extern void sagit_haptic_init(void);    // off without sagit_haptic=1 (bsd/dev/sagit_haptic.c)
+ 		sagit_haptic_init();
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 3145660..1daa761 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -198,7 +198,38 @@ gotit:
+ static char sagit_profile_daily[] =
+     "sagit_throttle=80 sweetfb_noconsole=1 sagit_input=1 sagit_battery=3 sagit_bl=2 sagit_state=1 "
+     "sagit_top=5 sagit_wledsync=1 sagit_overlay=2 sagit_fast=2 sagit_pace=3 sagit_watch=3 "
+-    "sagit_flow=127 sagit_dim=1 sagit_voldn=1";
++    "sagit_flow=127 sagit_dim=1 sagit_voldn=1 sagit_power=45 sagit_haptic=1";
++
++/*
++ * SAGIT safe mode (2026-12-17): sagit_power.c sets this when Volume Up is held at its early prompt (sagit_power bit 32).
++ * From then on the optional parts below read as absent, from the boot line and from the profile alike: secure-world and
++ * firmware readers, PMIC writers other than the backlight, GPU and bus votes, raised clocks, direct scan-out and probes.
++ * Root, display, touch, keys, battery, backlight, power and the RAM overlay are untouched. Arguments read before the
++ * prompt (pexpert, osfmk, early IOKit) are not affected. Keep early GPU and scanout options out of this profile.
++ */
++int sagit_safe_mode;
++static const char *const sagit_safe_off[] = {
++	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest",
++	"sagit_haptic", "sagit_haptic_ms", "sagit_wledtest", "sagit_burn",
++	"sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
++	"sagit_cpuclk", "sagit_cputab", "sagit_cputest", "sagit_scan", "sagit_usb", "sagit_hwdiag", "sagit_dispdiag",
++	"sweetboost", "sweetboostpwr", "sweetturbo", "sweetclk", "sweetclk_mhz", "sweetcbf_mhz", "sweetgpu", "sweetgpuclk",
++	"sweetddr", "sweetrpm", "sweetscan", "sweetfb_gpu", "sweetusb",
++};
++
++static boolean_t
++sagit_safe_drops(const char *name)
++{
++	if (!__atomic_load_n(&sagit_safe_mode, __ATOMIC_ACQUIRE)) {
++		return FALSE;
++	}
++	for (unsigned i = 0; i < sizeof(sagit_safe_off) / sizeof(sagit_safe_off[0]); i++) {
++		if (strcmp(name, sagit_safe_off[i]) == 0) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
+ 
+ static char *
+ sagit_profile_args(void)
+@@ -217,6 +248,11 @@ PE_parse_boot_argn(
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (sagit_safe_drops(arg_string)) {
++		return FALSE;
++	}
++#endif
+ 	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE)) {
+ 		return TRUE;
+ 	}
+@@ -235,6 +271,11 @@ PE_parse_boot_arg_str(
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (sagit_safe_drops(arg_string)) {
++		return FALSE;
++	}
++#endif
+ 	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE)) {
+ 		return TRUE;
+ 	}
+-- 
+2.53.0
+
