@@ -1,0 +1,170 @@
+From f14c019d20fd20151ef1f461bdbbf2e365cc56e3 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:09:25 +0100
+Subject: [PATCH] Keep both sensor attempts and the longest stall on the
+ overlay
+
+---
+ bsd/dev/sagit_fpc.c    | 48 +++++++++++++++++++++++++++++++++++++++++-
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/dev/sagit_watch.h  | 12 +++++++++++
+ bsd/dev/sweet_perf.c   |  5 ++++-
+ 4 files changed, 64 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 53f8fa3..7bfeb1d 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -27,6 +27,35 @@ static int fpc_on = -1;
+ static char fpc_files[40] = "", fpc_tz[40] = "", fpc_state[64] = "waiting";
+ /* Owner, 2026-12-16 night: the path's last step and return code, always on strip row 1 (sweet_perf.c). */
+ static char fpc_code[24] = "";
++/* dn0321: each sensor attempt keeps its own steps for the full overlay, so
++ * the Goodix answer no longer hides the FPC one. 0 FPC, 1 Goodix, -1 none.
++ * Steps carry the stage and the answer field (r app, s status, e, p, ret). */
++static int fpc_try = -1;
++static char fpc_trail[2][48];
++static void
++fpc_trail_add(const char *c)
++{
++	if (fpc_try < 0 || fpc_try > 1) { return; }
++	char *t = fpc_trail[fpc_try];
++	const size_t cap = sizeof(fpc_trail[0]);
++	if (*c == 'F') { c++; }
++	/* the app file markers (ownf..., pubf...) are not steps */
++	if (!*c || !strncmp(c, "own", 3) || !strncmp(c, "pub", 3)) { return; }
++	char *last = strrchr(t, ' ');
++	last = last ? last + 1 : t;
++	if (*t && !strncmp(c, "nav", 3) && !strncmp(last, "nav", 3)) {
++		*last = 0;              /* the navigation counter replaces its last value */
++	}
++	size_t n = strlen(t), k = strnlen(c, cap - 1);
++	while (n && n + 1 + k >= cap) {
++		/* keep the newest steps: drop the oldest */
++		char *sp = strchr(t, ' ');
++		if (!sp) { *t = 0; } else { memmove(t, sp + 1, strlen(sp + 1) + 1); }
++		n = strlen(t);
++	}
++	if (n && t[n - 1] != ' ') { strlcat(t, " ", cap); }
++	strlcat(t, c, cap);
++}
+ static void fpc_mark(const char *fmt, ...) __printflike(1, 2);
+ static void
+ fpc_mark(const char *fmt, ...)
+@@ -37,6 +66,7 @@ fpc_mark(const char *fmt, ...)
+ 	vsnprintf(c, sizeof(c), fmt, ap);
+ 	va_end(ap);
+ 	strlcpy(fpc_code, c, sizeof(fpc_code));
++	fpc_trail_add(c);
+ 	printf("FPC: step %s\n", c);
+ }
+ static uint8_t fpc_lun = 0xff;
+@@ -927,14 +957,20 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 		bool fallback = nav_vendor == 3;
+ 		if (fallback) { nav_vendor = 1; }
+ 		nav_outcome = 0;
++		fpc_try = nav_vendor == 2 ? 1 : 0;
+ 		nav_run();
++		printf("FPC: attempt %c: %s\n", fpc_try ? 'G' : 'F', fpc_trail[fpc_try]);
++		fpc_try = -1;
+ 		if (fallback && nav_outcome == 1 && !quarantine) {
+ 			char first[sizeof(fpc_code)];
+ 			strlcpy(first, fpc_code, sizeof(first));
+ 			printf("FPC: FPC sensor init failed (%s), trying Goodix like the stock wrapper\n", fpc_code);
+ 			nav_vendor = 2;
+ 			nav_own = false;
++			fpc_try = 1;
+ 			nav_run();
++			printf("FPC: attempt G: %s\n", fpc_trail[1]);
++			fpc_try = -1;
+ 			/* Keep both answers on the strip: FPC's first, then Goodix's (G...). */
+ 			char both[sizeof(fpc_code)];
+ 			snprintf(both, sizeof(both), "%.12s G%s", first, fpc_code + 1);
+@@ -991,7 +1027,17 @@ sagit_fpc_line(char *line, size_t size)
+ 	if (fpc_on != 1) {
+ 		return false;
+ 	}
+-	if (nav_mode >= 2 && strncmp(fpc_state, "FPC: calling", 12)) {
++	if (nav_mode >= 2 && strncmp(fpc_state, "FPC: calling", 12) && (fpc_trail[0][0] || fpc_trail[1][0])) {
++		/* Both attempts, oldest step first: "FPC F load 9ok 4r-11o | G load 1000r-1o".
++		 * 56 characters for both; each keeps its newest whole steps. */
++		const char *t[2];
++		for (unsigned i = 0; i < 2; i++) {
++			size_t max = fpc_trail[1 - i][0] ? 28 : 54;
++			t[i] = fpc_trail[i][0] ? fpc_trail[i] : "-";
++			while (strlen(t[i]) > max && strchr(t[i], ' ')) { t[i] = strchr(t[i], ' ') + 1; }
++		}
++		snprintf(line, size, "FPC F %.54s | G %.54s", t[0], t[1]);
++	} else if (nav_mode >= 2 && strncmp(fpc_state, "FPC: calling", 12)) {
+ 		snprintf(line, size, "FPC %s", fpc_state);
+ 	} else if (strncmp(fpc_state, "FPC: calling", 12) == 0) {
+ 		snprintf(line, size, "%s", fpc_state);
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index d9507ac..f9c8b53 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0320"
++#define SAGIT_BUILD_TAG "dn0321"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sagit_watch.h b/bsd/dev/sagit_watch.h
+index 7ed7ce3..92f0a3c 100644
+--- a/bsd/dev/sagit_watch.h
++++ b/bsd/dev/sagit_watch.h
+@@ -8,6 +8,12 @@ extern unsigned sagit_wait_snapshot(task_t,uint64_t (*)[11],unsigned);
+ uint32_t sagit_new_fps;
+ static char watch_rows[16][68];
+ static char watch_overlap[68];
++/* dn0321: the longest interaction stall since boot, kept after newer, shorter
++ * ones replace the STALL rows. Age is the time without a new frame while a
++ * touch was recent; the rows are the SB and BB threads chosen at that moment
++ * (wait kind, time in it, reply peer). Correlation only, not proof. */
++static char watch_worst[2][68];
++static unsigned watch_worst_ms;
+ static bool watch_show;
+ static unsigned watch_sb,watch_bb;
+ static uint64_t watch_threads[2][96][11];
+@@ -213,6 +219,12 @@ watch_update(void)
+ 			snprintf(watch_rows[2],68,"%s %ums %.49s",recent?"STALL":"IDLE",age,watch_rows[3]);
+ 			watch_show=recent;
+ 			if (recent) { held=20; snprintf(watch_rows[8],68,"AT %.63s",watch_rows[1]); }
++			if (recent && age>watch_worst_ms) {
++				watch_worst_ms=age;
++				snprintf(watch_worst[0],68,"WORST %ums %.54s",age,watch_rows[3]);
++				snprintf(watch_worst[1],68,"WORST %.61s",watch_rows[4]);
++				printf("SAGIT %s\nSAGIT %s\n",watch_worst[0],watch_worst[1]);
++			}
+ 			for (unsigned i=1;i<=4;i++) { printf("SAGIT %s\n",watch_rows[i]); }
+ 			if (watch_overlap[0]) { printf("SAGIT %s\n",watch_overlap); }
+ 		}
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 0268704..5cb3750 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -1010,6 +1010,9 @@ sagit_input_overlay_full(void)
+ 			if (watch_rows[i][0]) { rows[offset++]=watch_rows[i]; }
+ 		}
+ 		if (watch_overlap[0]) { rows[offset++]=watch_overlap; }
++		for (unsigned i=0;i<2;i++) {
++			if (watch_worst[i][0]) { rows[offset++]=watch_worst[i]; }
++		}
+ 	}
+ 	if (pace_valid) {
+ 		for (unsigned i=0; i<12; i++) { rows[offset++]=pace_rows[i]; }
+@@ -1236,7 +1239,7 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
+-	printf("SAGIT BUILD %s (daily-next6, 2026-12-17)\n", SAGIT_BUILD_TAG);
++	printf("SAGIT BUILD %s (daily-next7, 2026-12-17)\n", SAGIT_BUILD_TAG);
+ 	int enabled = 0;        /* sweetperf=1 only; never on the phone (default off since 2026-12-16 evening) */
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;
+-- 
+2.53.0
+
