@@ -1,0 +1,234 @@
+From 6a594f2d9d9e4f2ac6ea9ae4e82f11a7ac6480f9 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:06:39 +0100
+Subject: [PATCH] Gate display service on completed self checks
+
+---
+ bsd/dev/sagit_gpu.c           |  4 ++++
+ bsd/dev/sagit_power.c         | 13 +++++++++++--
+ bsd/dev/sagit_status.h        |  2 +-
+ bsd/dev/sweet_gpu.c           | 14 ++++++++++++--
+ bsd/dev/sweet_gpu.h           |  2 ++
+ bsd/dev/sweet_perf.c          |  7 +++++--
+ iokit/Kernel/arm/SweetGPU.cpp | 14 +++++++++++++-
+ pexpert/gen/bootargs.c        |  8 +++++++-
+ 8 files changed, 55 insertions(+), 9 deletions(-)
+
+diff --git a/bsd/dev/sagit_gpu.c b/bsd/dev/sagit_gpu.c
+index d34b5da..452ebe5 100644
+--- a/bsd/dev/sagit_gpu.c
++++ b/bsd/dev/sagit_gpu.c
+@@ -1006,6 +1006,8 @@ sagit_ladder_rail_note(void)
+ 
+ 
+ bool sagit_mtltest;
++bool sagit_gpuui;
++bool sagit_gpuui_ready;
+ uint64_t sagit_mtl_result;
+ 
+ void
+@@ -1020,6 +1022,8 @@ sagit_gpu_init(void)
+ 		sagit_renderer = on == 5;
+ 		uint32_t test = 0;
+ 		sagit_mtltest = sagit_renderer && PE_parse_boot_argn("sagit_mtltest", &test, sizeof(test)) && test == 1;
++		uint32_t ui = 0;
++		sagit_gpuui = sagit_mtltest && PE_parse_boot_argn("sagit_gpuui", &ui, sizeof(ui)) && ui == 1;
+ 		__atomic_store_n(&sagit_ladder_running, sagit_renderer, __ATOMIC_RELEASE);
+ 		if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
+ 			thread_deallocate(thread);
+diff --git a/bsd/dev/sagit_power.c b/bsd/dev/sagit_power.c
+index 1b76da5..5bb2137 100644
+--- a/bsd/dev/sagit_power.c
++++ b/bsd/dev/sagit_power.c
+@@ -224,17 +224,26 @@ power_low_gate(void)
+ static void
+ power_safe_offer(void)
+ {
+-	unsigned held = 0;
+-	printf("SAGIT: hold Volume Up now for SAFE MODE (2 s)\n");
++	extern int sagit_cpu_only;
++	unsigned held = 0, down = 0;
++	uint32_t ui = 0;
++	bool offer = PE_parse_boot_argn("sagit_gpuui", &ui, sizeof(ui)) && ui == 1;
++	printf("SAGIT: hold Volume Up now for SAFE MODE (2 s)%s\n", offer ? " or Volume Down for CPU daily" : "");
+ 	for (unsigned t = 0; t < 40 && held < 10; t++) {
+ 		uint8_t v = 1;
+ 		held = sweet_pmic_read(0x0c5, 0x10, &v) && !(v & 1u) ? held + 1 : 0;
++		if (offer && down < 10) {
++			down = sweet_pmic_read(PON, 0x10, &v) && (v & 2u) ? down + 1 : 0;
++		}
+ 		power_wait(50);
+ 	}
+ 	if (held >= 10) {
+ 		__atomic_store_n(&sagit_safe_mode, 1, __ATOMIC_RELEASE);
+ 		printf("SAGIT SAFE MODE: this boot starts without the fingerprint pad, haptics, firmware list, GPU, raised CPU clock, "
+ 		    "direct scan-out and probes. Restart normally to leave it\n");
++	} else if (down >= 10) {
++		__atomic_store_n(&sagit_cpu_only, 1, __ATOMIC_RELEASE);
++		printf("SAGIT CPU DAILY: GPU off for this boot\n");
+ 	}
+ }
+ 
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index b1dd727..65acd39 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0324"
++#define SAGIT_BUILD_TAG "dn0325"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index c06df92..3efbaa5 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -323,6 +323,12 @@ static const char mtl_complete[] = "offscreen complete";
+ void
+ sagit_mtl_finish(bool passed)
+ {
++	/* Keep this one service for the shared-surface check and GLES. Never
++	 * enable presentation by just requesting the option at boot. */
++	if (passed && sagit_gpuui) {
++		__atomic_store_n(&sagit_gpuui_ready, true, __ATOMIC_RELEASE);
++		return;
++	}
+ 	sagit_renderer_retire(passed ? mtl_complete : "offscreen failed");
+ }
+ 
+@@ -3037,6 +3043,7 @@ static uint32_t sub_fly_max;
+ static bool
+ renderer_async(void)
+ {
++	if (sagit_mtltest && !__atomic_load_n(&sagit_gpuui_ready, __ATOMIC_ACQUIRE)) { return false; }
+ 	if (g_async < 0) {
+ 		int v = 1;
+ 		(void)PE_parse_boot_argn("sagit_async", &v, sizeof(v));
+@@ -4306,9 +4313,12 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 				    gr(gpu, R_CP_INTERRUPT_STATUS));
+ 			} else if (__atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) == first_seq && mach_absolute_time() > claim_by) {
+ 				sagit_renderer_retire("compositor did not submit");
+-			} else if (sagit_mtltest) {
++			} else if (sagit_mtltest && !__atomic_load_n(&sagit_gpuui_ready, __ATOMIC_ACQUIRE)) {
+ 				/* Do not change clocks. Bound even an abandoned test after its first submit. */
+ 				if (mach_absolute_time() > claim_by) { sagit_renderer_retire("offscreen timeout"); }
++			} else if (sagit_gpuui && !frame_seen && mach_absolute_time() > claim_by &&
++			    !__atomic_load_n(&render_gpu_frames, __ATOMIC_ACQUIRE)) {
++				sagit_renderer_retire("no shared GPU frame");
+ 			} else if (frame_seen && !clock_tried) {
+ 				/* Async: nothing in flight while the clock changes; busy now: next second. */
+ 				if (renderer_idle_locked(200)) {
+@@ -4316,7 +4326,7 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 					a540_raise_clock(gpu);
+ 					ladder_since = mach_absolute_time();
+ 				}
+-			} else if (clock_tried && __atomic_load_n(&sagit_gpu_clock_high, __ATOMIC_ACQUIRE)) {
++			} else if (!sagit_gpuui && clock_tried && __atomic_load_n(&sagit_gpu_clock_high, __ATOMIC_ACQUIRE)) {
+ 				a540_clock_ladder(gpu, &ladder_since);
+ 			} else if (!frame_seen && __atomic_load_n(&render_gpu_frames, __ATOMIC_ACQUIRE) &&
+ 			    __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) != first_seq) {
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 237d1b9..36f06dd 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -63,6 +63,8 @@ bool sagit_renderer_unmap(uint64_t va);
+ extern unsigned sagit_renderer_faults;
+ extern uint32_t sagit_completed_seq;
+ extern bool sagit_mtltest;
++extern bool sagit_gpuui;
++extern bool sagit_gpuui_ready;
+ extern uint64_t sagit_mtl_result;
+ void sagit_mtl_finish(bool passed);
+ 
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index ff218a4..3a3b988 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -904,7 +904,10 @@ ov_compact(const char *extra2)
+ 		char fcode[24];
+ 		bool fshow = sagit_fpc_code(fcode, sizeof(fcode));
+ 		extern int sagit_safe_mode;     /* pexpert/gen/bootargs.c: Volume Up at the early prompt */
+-		snprintf(tagged, sizeof(tagged), "%s%s %s%s%s", SAGIT_BUILD_TAG, __atomic_load_n(&sagit_safe_mode, __ATOMIC_RELAXED) ? " SAFE" : "",
++		extern int sagit_cpu_only;
++		const char *mode = __atomic_load_n(&sagit_safe_mode, __ATOMIC_RELAXED) ? " SAFE" :
++		    __atomic_load_n(&sagit_cpu_only, __ATOMIC_RELAXED) ? " CPU" : "";
++		snprintf(tagged, sizeof(tagged), "%s%s %s%s%s", SAGIT_BUILD_TAG, mode,
+ 		    fshow ? fcode : "", fshow ? " " : "", rows[0]);
+ 		strlcpy(rows[0], tagged, sizeof(rows[0]));
+ 	}
+@@ -1251,7 +1254,7 @@ sweet_perf_init(void)
+ 		}
+ 	}
+ 
+-	printf("SAGIT BUILD %s (daily-next8, 2026-12-17)\n", SAGIT_BUILD_TAG);
++	printf("SAGIT BUILD %s (dailyg, 2026-12-17)\n", SAGIT_BUILD_TAG);
+ 	int enabled = 0;        /* sweetperf=1 only; never on the phone (default off since 2026-12-16 evening) */
+ 	thread_t thread;
+ 	int top = 0, overlay = 0;
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 7705b36..e48191c 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -905,6 +905,15 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		IOLockLock(fLock);
+ 		uint64_t last = __atomic_load_n(&sagit_mtl_result, __ATOMIC_ACQUIRE);
+ 		bool done = step == 7 && !error;
++		/* FNV-1a of 32 padded rows of 64 BGRA pixels. Both the byte
++		 * comparison in the client and these reference digests must pass. */
++		if (sagit_gpuui && !error && step >= 3) {
++			static const uint32_t reference[] = { 0xb5c481c5u, 0xec9211c5u, 0x1db8f2d2u, 0xb0113db6u, 0xb0113db6u };
++			if (detail != reference[step - 3]) {
++				IOLockUnlock(fLock);
++				return kIOReturnBadArgument;
++			}
++		}
+ 		if (fReleased || !sagit_renderer_live_gen(fGen) || (!error && step != (last & 255) + 1) ||
+ 		    (done && (!fTestFence || __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE) != fTestFence))) {
+ 			IOLockUnlock(fLock);
+@@ -915,7 +924,10 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		IOLockUnlock(fLock);
+ 		return kIOReturnSuccess;
+ 	}
+-	if (sagit_mtltest && (selector == 12 || selector == 17)) { return kIOReturnNotPermitted; }
++	if (sagit_mtltest && (selector == 17 ||
++	    (selector == 12 && !__atomic_load_n(&sagit_gpuui_ready, __ATOMIC_ACQUIRE)))) {
++		return kIOReturnNotPermitted;
++	}
+ 	if (sagit_renderer && (!fRenderer || current_task() != fTask || selector < 10 || selector > 18)) {
+ 		return kIOReturnNotPermitted;
+ 	}
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 040b6d6..0d61ef4 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -208,10 +208,11 @@ static char sagit_profile_daily[] =
+  * prompt (pexpert, osfmk, early IOKit) are not affected. Keep early GPU and scanout options out of this profile.
+  */
+ int sagit_safe_mode;
++int sagit_cpu_only;
+ static const char *const sagit_safe_off[] = {
+ 	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest",
+ 	"sagit_haptic", "sagit_haptic_ms", "sagit_wledtest", "sagit_burn",
+-	"sagit_mtltest", "sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
++	"sagit_gpuui", "sagit_mtltest", "sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
+ 	"sagit_cpuclk", "sagit_cputab", "sagit_cputest", "sagit_scan", "sagit_usb", "sagit_hwdiag", "sagit_dispdiag",
+ 	"sweetboost", "sweetboostpwr", "sweetturbo", "sweetclk", "sweetclk_mhz", "sweetcbf_mhz", "sweetgpu", "sweetgpuclk",
+ 	"sweetddr", "sweetrpm", "sweetscan", "sweetfb_gpu", "sweetusb",
+@@ -220,6 +221,11 @@ static const char *const sagit_safe_off[] = {
+ static boolean_t
+ sagit_safe_drops(const char *name)
+ {
++	if (__atomic_load_n(&sagit_cpu_only, __ATOMIC_ACQUIRE) &&
++	    (strncmp(name, "sagit_gpu", 9) == 0 || !strcmp(name, "sagit_mtltest") ||
++	    !strcmp(name, "sagit_hwdiag") || !strcmp(name, "sagit_rladder") || !strcmp(name, "sagit_async"))) {
++		return TRUE;
++	}
+ 	if (!__atomic_load_n(&sagit_safe_mode, __ATOMIC_ACQUIRE)) {
+ 		return FALSE;
+ 	}
+-- 
+2.53.0
+
