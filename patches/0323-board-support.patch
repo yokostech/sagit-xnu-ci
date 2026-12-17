@@ -1,0 +1,83 @@
+From 7a18c0edbb0a7edbe67bab4cd085f59d3b549979 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:54:37 +0100
+Subject: [PATCH] Measure the longest stall from the touch
+
+---
+ bsd/dev/sagit_status.h                |  2 +-
+ bsd/dev/sagit_watch.h                 | 16 ++++++++++------
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  5 +++++
+ 3 files changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index b42f08d..e331238 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0322"
++#define SAGIT_BUILD_TAG "dn0323"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sagit_watch.h b/bsd/dev/sagit_watch.h
+index 92f0a3c..8cddb76 100644
+--- a/bsd/dev/sagit_watch.h
++++ b/bsd/dev/sagit_watch.h
+@@ -3,15 +3,17 @@
+ extern unsigned sagit_watch;
+ extern uint64_t sagit_content(unsigned);
+ extern uint64_t sagit_watch_touch(void);
++extern uint64_t sagit_watch_session(void);
+ extern void sagit_disk_line(char *,uint64_t);
+ extern unsigned sagit_wait_snapshot(task_t,uint64_t (*)[11],unsigned);
+ uint32_t sagit_new_fps;
+ static char watch_rows[16][68];
+ static char watch_overlap[68];
+ /* dn0321: the longest interaction stall since boot, kept after newer, shorter
+- * ones replace the STALL rows. Age is the time without a new frame while a
+- * touch was recent; the rows are the SB and BB threads chosen at that moment
+- * (wait kind, time in it, reply peer). Correlation only, not proof. */
++ * ones replace the STALL rows. dn0323: counted from the later of the last new
++ * frame and the start of the touch session, so idle time before a tap is not
++ * included (the STALL row's age is). The rows are the SB and BB threads chosen
++ * at that moment (wait kind, time in it, reply peer). Correlation, not proof. */
+ static char watch_worst[2][68];
+ static unsigned watch_worst_ms;
+ static bool watch_show;
+@@ -219,9 +221,11 @@ watch_update(void)
+ 			snprintf(watch_rows[2],68,"%s %ums %.49s",recent?"STALL":"IDLE",age,watch_rows[3]);
+ 			watch_show=recent;
+ 			if (recent) { held=20; snprintf(watch_rows[8],68,"AT %.63s",watch_rows[1]); }
+-			if (recent && age>watch_worst_ms) {
+-				watch_worst_ms=age;
+-				snprintf(watch_worst[0],68,"WORST %ums %.54s",age,watch_rows[3]);
++			uint64_t since=MAX(last,sagit_watch_session());
++			unsigned felt=since && now>since ? (unsigned)(perf_ns(now-since)/1000000):0;
++			if (recent && felt>=500 && felt>watch_worst_ms) {
++				watch_worst_ms=felt;
++				snprintf(watch_worst[0],68,"WORST %ums %.54s",felt,watch_rows[3]);
+ 				snprintf(watch_worst[1],68,"WORST %.61s",watch_rows[4]);
+ 				printf("SAGIT %s\nSAGIT %s\n",watch_worst[0],watch_worst[1]);
+ 			}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index aa37779..542f70b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -518,6 +518,11 @@ extern "C" uint64_t sagit_watch_touch(void)
+ {
+ 	return SagitPace::read64(&SagitPace::lastTouch);
+ }
++/* dn0323: when the current touch session began (first contact after 0.5 s idle). */
++extern "C" uint64_t sagit_watch_session(void)
++{
++	return SagitPace::read64(&SagitPace::sessionStart);
++}
+ static void
+ sagit_light_note(void)
+ {
+-- 
+2.53.0
+
