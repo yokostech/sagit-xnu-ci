@@ -1,0 +1,2088 @@
+From 6ed23911fcd8b795e176842ab475bfcd19c2cd4f Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 02:03:23 +0100
+Subject: [PATCH] Update frame pacing and service initialization
+
+---
+ bsd/conf/files                        |   1 +
+ bsd/dev/sagit_haptic.c                | 415 +++++++++++++--
+ bsd/dev/sagit_status.h                |   2 +-
+ bsd/dev/sagit_warm.c                  | 699 ++++++++++++++++++++++++++
+ bsd/dev/sweet_perf.c                  |  26 +-
+ bsd/dev/sweet_rpm.c                   | 318 +++++++++++-
+ iokit/Kernel/arm/SagitPace.h          |  84 ++++
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  63 ++-
+ iokit/Kernel/arm/SweetSurface.cpp     |  13 +-
+ iokit/Kernel/arm/hid/SweetHID.cpp     |   6 +
+ iokit/bsddev/IOKitBSDInit.cpp         |   2 +
+ pexpert/gen/bootargs.c                |   4 +-
+ 12 files changed, 1570 insertions(+), 63 deletions(-)
+ create mode 100644 bsd/dev/sagit_warm.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 3d09f26..be36ad7 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -120,6 +120,7 @@ bsd/dev/sagit_crash.c			standard
+ bsd/dev/sagit_status.c			standard
+ bsd/dev/sagit_power.c			standard
+ bsd/dev/sagit_haptic.c			standard
++bsd/dev/sagit_warm.c			standard
+ bsd/dev/sweet_perf.c			standard
+ bsd/dev/sweet_gpu.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/sagit_haptic.c b/bsd/dev/sagit_haptic.c
+index 8b596e2..fa10f01 100644
+--- a/bsd/dev/sagit_haptic.c
++++ b/bsd/dev/sagit_haptic.c
+@@ -1,23 +1,47 @@
+ /*
+- * SAGIT (Xiaomi Mi 6): a short click of the vibration motor when Home goes down (front pad, center sensor),
+- * like the stock button. Boot-arg sagit_haptic=1 (off without it), sagit_haptic_ms=8..40 (default 18).
++ * SAGIT (Xiaomi Mi 6): vibration motor pulses through the PMI8998 haptics block.
++ *   1. a short click when Home goes down (front pad, center sensor), like the stock button.
++ *      Boot-arg sagit_haptic=1 (off without it), sagit_haptic_ms=8..40 (default 18).
++ *   2. (2026-12-18, off by default) iOS haptics: /dev/sweet-haptic takes the samples that the CoreAudio "Actuator"
++ *      device plays and turns each burst of them into one short bounded pulse. Boot-arg sagit_hapui=1 (needs
++ *      sagit_haptic=1); sagit_hapui=2 is a dry run: the node exists and requests are counted, the motor is never
++ *      driven. Without the userland plug-in that opens the node (and /product/haptics in the device tree) nothing
++ *      ever writes to it and this part does nothing.
+  *
+  * Based on: qpnp-haptic.c (LineageOS android_kernel_xiaomi_msm8998, drivers/soc/qcom) and the device tree
+  * msm-pmi8998.dtsi pmi8998_haptics + xiaomi/sagit-msm8998-mtp.dtsi (vmax 2830 mV, sine, LRA, direct mode).
+  * Linux qpnp_hap_set(direct): EN_CTL 0x46 bit 7, PLAY 0x70 bit 7; off: PLAY 0, wait while STATUS 0x0a bit 1
+  * (busy), EN_CTL 0.
++ * The /dev/sweet-haptic samples contract (16-bit mono, 48 kHz, O_WRONLY|O_NONBLOCK, one write per audio I/O
++ * cycle, the node is world-writable) and the idea of a node named sweet-haptic follow HakiOS's audio_plugin.c
++ * (MIT, Copyright (c) 2026 OOSEX GANG) as used by ios-sweet and ios-sailfish (MIT). None of their PMIC code is
++ * used: they configure registers, this file writes only the two below.
+  *
+  * Only those two bits are written (sweet_keys.c sagit_haptic_write). Nothing is configured here: when the
+  * block is not set up the way Xiaomi's tree sets it (direct mode, VMAX at most 2830 mV, LRA) it stays off for
+- * this boot and says why on the console and the strip input row. The PMIC lock is a mutex, so the click
+- * runs on its own thread; the caller only wakes it.
++ * this boot and says why on the console and the strip input row. Intensity therefore only scales the pulse
++ * LENGTH (15..40 ms), never the voltage. The PMIC lock is a mutex, so every pulse runs on the worker thread; the
++ * callers (Home key, a write to the node) only post one request and wake it, and never wait.
++ *
++ * Safety, all of it checked by the host fixture (haptic-sched-fixture.py):
++ *   - one pending request at most (a bigger one replaces a smaller one), a pulse is at most 100 ms;
++ *   - at least 30 ms between a stop and the next start, at most 300 ms of drive in any 1000 ms;
++ *   - every pulse ends with PLAY 0 and EN_CTL 0, from the worker and, when it overruns, from a watchdog timer
++ *     (thread_call) armed before the first write; a stale watchdog (an older pulse) does nothing;
++ *   - no pulse starts while a stop is running or has failed; a failed stop is retried by the watchdog (5 times)
++ *     and any write failure keeps the motor off for the rest of the boot (the 0324 inhibit, state 3).
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
+ #include <kern/clock.h>
+ #include <kern/sched_prim.h>
+ #include <kern/thread.h>
++#include <kern/thread_call.h>
++#include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
+ 
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+@@ -32,12 +56,47 @@ void sagit_haptic_click(void);
+ #define VMAX_MV_STEP    116u            /* QPNP_HAP_VMAX_MIN_MV */
+ #define VMAX_SAGIT_MV   2830u           /* sagit-msm8998-mtp.dtsi qcom,vmax-mv */
+ 
++#define HAP_CAP_MS      100u            /* no pulse is ever longer */
++#define HAP_MIN_MS      8u
++#define HAP_UI_MIN_MS   15u             /* quietest iOS sample that counts */
++#define HAP_UI_MAX_MS   40u             /* loudest */
++#define HAP_GAP_MS      30u             /* rest between a stop and the next start */
++#define HAP_WIN_MS      1000u
++#define HAP_WIN_ON_MS   300u            /* drive time allowed in one window */
++#define HAP_WD_MARGIN   60u             /* the watchdog fires this long after the planned end */
++#define HAP_DIRTY_TRIES 5u
++#define HAP_SILENT      256u            /* of 32768: below this a sample is silence */
++#define HAP_FULL        24576u          /* taimen's loudest taps peaked near 23000 */
++#define HAP_SCAN_BYTES  16384u          /* one write is looked at up to here, the rest is only drained */
++
++#define REQ_UI          0x100u          /* in hap_req: the request came from the node */
++#define ON_PLAYING      1u              /* hap_on = generation << 2 | one of these; 0 is idle */
++#define ON_STOPPING     2u
++#define ON_DIRTY        3u              /* a stop did not go through: nothing new starts */
++
+ static int hap_state;                   /* 0 off, 1 waiting for the check, 2 usable, 3 refused */
+-static uint32_t hap_ms = 18, hap_pending;
++static uint32_t hap_ms = 18;
++static uint32_t hap_req;                /* 0, or ms | REQ_UI: the one pending request */
++static uint32_t hap_ui, hap_ui_dry;     /* sagit_hapui 1, 2 */
+ static int hap_chan;
+ static uint32_t hap_clicks, hap_retries, hap_mv;
++static uint32_t hap_ui_pulses, hap_skipped, hap_wd_stops;
+ static uint8_t hap_en, hap_play;
+ static const char *hap_reason;
++static uint32_t hap_on, hap_gen, hap_dirty_tries;
++static thread_call_t hap_wd_call;
++static uint64_t hap_not_before_ms;      /* the node ignores samples until then (no wake-up for nothing) */
++
++#define HAP_RING        32u             /* pulses remembered: HAP_WIN_MS / (HAP_MIN_MS + HAP_GAP_MS) is at most 26 */
++
++struct hap_sched {
++	uint64_t last_stop;
++	uint64_t ring_at[HAP_RING];     /* start of each admitted pulse (worker only) */
++	uint8_t  ring_ms[HAP_RING];
++	uint32_t ring_head;
++	bool     played;
++};
++static struct hap_sched hap_sched;
+ 
+ /* The worker publishes the inherited settings once, before leaving state 1.
+  * The overlay never reads PMIC registers or takes the PMIC mutex. */
+@@ -52,9 +111,15 @@ sagit_haptic_line(char *out, size_t size)
+ 	}
+ 	unsigned clicks = __atomic_load_n(&hap_clicks, __ATOMIC_RELAXED);
+ 	unsigned retries = __atomic_load_n(&hap_retries, __ATOMIC_RELAXED);
++	unsigned ui = __atomic_load_n(&hap_ui_pulses, __ATOMIC_RELAXED);
++	unsigned skip = __atomic_load_n(&hap_skipped, __ATOMIC_RELAXED);
++	unsigned wd = __atomic_load_n(&hap_wd_stops, __ATOMIC_RELAXED);
+ 	if (state == 3) {
+-		snprintf(out, size, "HAP! %s %umV init %02x/%02x clicks %u retry %u",
+-		    hap_reason ? hap_reason : "worker", hap_mv, hap_en, hap_play, clicks, retries);
++		snprintf(out, size, "HAP! %s %umV init %02x/%02x clicks %u retry %u ui %u wd %u",
++		    hap_reason ? hap_reason : "worker", hap_mv, hap_en, hap_play, clicks, retries, ui, wd);
++	} else if (hap_ui) {
++		snprintf(out, size, "HAP ok %umV clicks %u retry %u ui%s %u skip %u wd %u", hap_mv, clicks, retries,
++		    hap_ui_dry ? "?" : "", ui, skip, wd);
+ 	} else {
+ 		snprintf(out, size, "HAP ok %umV clicks %u retry %u", hap_mv, clicks, retries);
+ 	}
+@@ -78,6 +143,11 @@ hap_check(void)
+ 	hap_play = play;
+ 	printf("SAGIT HAPTIC: type %#x/%#x cfg1 %#x sel %#x vmax %#x (%u mV) ilim %#x en %#x play %#x\n",
+ 	    type, sub, cfg1, sel, vmax, mv, ilim, en, play);
++	/* Only for the log (does the bootloader leave the brake on, which waveform, which rate): reads, nothing decided. */
++	uint8_t en2 = 0xff, shape = 0xff, brake = 0xff, r1 = 0xff, r2 = 0xff;
++	(void)(sweet_pmic_read(HAP, 0x48, &en2) && sweet_pmic_read(HAP, 0x4d, &shape) && sweet_pmic_read(HAP, 0x5c, &brake) &&
++	    sweet_pmic_read(HAP, 0x54, &r1) && sweet_pmic_read(HAP, 0x55, &r2));
++	printf("SAGIT HAPTIC: en2 %#x shape %#x brake %#x rate %#x/%#x\n", en2, shape, brake, r1, r2);
+ 	const char *why = NULL;
+ 	if (type == 0 || type == 0xff) {
+ 		why = "no block";
+@@ -100,6 +170,61 @@ hap_check(void)
+ 	return true;
+ }
+ 
++/* ---- policy: plain arithmetic, no kernel calls (the host fixture runs these as they are) ---- */
++
++static uint32_t
++hap_clamp_ms(uint32_t ms)
++{
++	return ms < HAP_MIN_MS ? HAP_MIN_MS : ms > HAP_CAP_MS ? HAP_CAP_MS : ms;
++}
++
++/* 0: silence. Else HAP_UI_MIN_MS at the quietest audible sample up to HAP_UI_MAX_MS at HAP_FULL and louder. */
++static uint32_t
++hap_ui_ms(uint32_t peak)
++{
++	if (peak < HAP_SILENT) {
++		return 0;
++	}
++	if (peak >= HAP_FULL) {
++		return HAP_UI_MAX_MS;
++	}
++	return HAP_UI_MIN_MS + (HAP_UI_MAX_MS - HAP_UI_MIN_MS) * (peak - HAP_SILENT) / (HAP_FULL - HAP_SILENT);
++}
++
++/* The drive time this request may have (0: not now). Rate limit and duty limit; the request is dropped, never queued.
++ * The duty limit is a sliding window: the pulses admitted in the last HAP_WIN_MS plus this one never add up to more
++ * than HAP_WIN_ON_MS (a fixed window would allow twice that across its edge). Worker thread only. */
++static uint32_t
++hap_admit(struct hap_sched *s, uint64_t now, uint32_t want)
++{
++	want = hap_clamp_ms(want);
++	if (__atomic_load_n(&s->played, __ATOMIC_ACQUIRE) &&
++	    now < __atomic_load_n(&s->last_stop, __ATOMIC_ACQUIRE) + HAP_GAP_MS) {
++		return 0;
++	}
++	uint32_t on = 0;
++	for (unsigned i = 0; i < HAP_RING; i++) {
++		if (s->ring_ms[i] != 0 && s->ring_at[i] <= now && now - s->ring_at[i] < HAP_WIN_MS + 1u) {
++			on += s->ring_ms[i];
++		}
++	}
++	if (on + want > HAP_WIN_ON_MS) {
++		return 0;
++	}
++	s->ring_at[s->ring_head] = now;
++	s->ring_ms[s->ring_head] = (uint8_t)want;
++	s->ring_head = (s->ring_head + 1) % HAP_RING;
++	return want;
++}
++
++static uint64_t
++hap_now_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
+ static void
+ hap_sleep_ms(uint32_t ms)
+ {
+@@ -120,14 +245,26 @@ hap_write(uint8_t addr, uint8_t value)
+ }
+ 
+ static void
+-hap_click_now(void)
++hap_arm(uint32_t gen, uint32_t ms)
+ {
+-	bool enabled = hap_write(0x46, 0x80);
+-	bool ok = enabled && hap_write(0x70, 0x80);
+-	if (ok) {
+-		hap_sleep_ms(hap_ms);
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)thread_call_enter1_delayed(hap_wd_call, (thread_call_param_t)(uintptr_t)gen, deadline);
++}
++
++/*
++ * The one way a pulse ends, for the worker and the watchdog. The compare-and-swap decides who does it: only the
++ * caller that sees hap_on == gen<<2|from (the pulse it was started for, still playing, or dirty for a retry) gets
++ * to write. Returns 1 stopped and off, 0 the writes failed (the motor may still run: dirty, retried by the
++ * watchdog), -1 somebody else owns it or the generation is stale (nothing written).
++ */
++static int
++hap_stop_gen(uint32_t gen, uint32_t from)
++{
++	uint32_t expect = (gen << 2) | from;
++	if (!__atomic_compare_exchange_n(&hap_on, &expect, (gen << 2) | ON_STOPPING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		return -1;
+ 	}
+-	/* Always back to stopped and off, also after an error. */
+ 	bool stop = hap_write(0x70, 0);
+ 	for (unsigned i = 0; i < 4; i++) {
+ 		uint8_t st = 0;
+@@ -137,35 +274,246 @@ hap_click_now(void)
+ 		hap_sleep_ms(5);
+ 	}
+ 	bool off = hap_write(0x46, 0);
+-	if (!ok || !stop || !off) {
+-		printf("SAGIT HAPTIC: write failed (play %d stop %d off %d), off for this boot\n", ok, stop, off);
++	if (stop && off) {
++		__atomic_store_n(&hap_sched.last_stop, hap_now_ms(), __ATOMIC_RELEASE);
++		__atomic_store_n(&hap_sched.played, true, __ATOMIC_RELEASE);
++		__atomic_store_n(&hap_not_before_ms, hap_now_ms() + HAP_GAP_MS, __ATOMIC_RELEASE);
++		__atomic_store_n(&hap_on, 0, __ATOMIC_RELEASE);
++		return 1;
++	}
++	printf("SAGIT HAPTIC: stop failed (stop %d off %d), off for this boot\n", stop, off);
++	sagit_input_note("HAP! stop");
++	hap_reason = !off ? "off" : "stop";
++	__atomic_store_n(&hap_state, 3, __ATOMIC_RELEASE);
++	__atomic_store_n(&hap_on, (gen << 2) | ON_DIRTY, __ATOMIC_RELEASE);
++	if (__atomic_add_fetch(&hap_dirty_tries, 1, __ATOMIC_RELAXED) <= HAP_DIRTY_TRIES) {
++		hap_arm(gen, 100);
++	}
++	return 0;
++}
++
++/* thread_call: the pulse that armed it has run too long (or its stop failed). Older generations do nothing. */
++static void
++hap_wd_fire(thread_call_param_t p0, thread_call_param_t p1)
++{
++	(void)p0;
++	uint32_t gen = (uint32_t)(uintptr_t)p1;
++	uint32_t cur = __atomic_load_n(&hap_on, __ATOMIC_ACQUIRE);
++	if ((cur >> 2) != gen || (cur & 3u) == 0 || (cur & 3u) == ON_STOPPING) {
++		return;
++	}
++	int r = hap_stop_gen(gen, cur & 3u);
++	if (r >= 0 && (cur & 3u) == ON_PLAYING) {
++		if (__atomic_add_fetch(&hap_wd_stops, 1, __ATOMIC_RELAXED) <= 4) {
++			printf("SAGIT HAPTIC: watchdog stopped a pulse (%s)\n", r ? "ok" : "failed");
++		}
++	}
++}
++
++static void
++hap_pulse(uint32_t ms, bool ui)
++{
++	ms = hap_clamp_ms(ms);
++	uint32_t gen = (++hap_gen) & 0x3fffffffu;
++	/* The state first, then the watchdog, then the first write: from here on a stop is always owed. */
++	__atomic_store_n(&hap_on, (gen << 2) | ON_PLAYING, __ATOMIC_RELEASE);
++	hap_arm(gen, ms + HAP_WD_MARGIN);
++	bool enabled = hap_write(0x46, 0x80);
++	bool ok = enabled && hap_write(0x70, 0x80);
++	/* If the watchdog already took the pulse (the worker was held up before or between its writes), a write of ours
++	 * may have landed after the watchdog's stop. The watchdog takes the pulse with a compare-and-swap before its own
++	 * first write, so "still playing" here means every write of ours came before any write of the watchdog. */
++	bool late = __atomic_load_n(&hap_on, __ATOMIC_ACQUIRE) != ((gen << 2) | ON_PLAYING);
++	if (ok && !late) {
++		hap_sleep_ms(ms);
++	}
++	int r = hap_stop_gen(gen, ON_PLAYING);
++	if (r == 1) {
++		/* Stopped and off. Never cancel after a failed stop (r == 0): hap_stop_gen has just armed the retry. A
++		 * stale or foreign watchdog (r < 0) is a no-op by itself (generation check) and may own a retry. */
++		(void)thread_call_cancel(hap_wd_call);
++	}
++	if (r < 0) {
++		/* the watchdog got there first: let it finish before anything new may start */
++		for (unsigned i = 0; i < 20; i++) {
++			uint32_t cur = __atomic_load_n(&hap_on, __ATOMIC_ACQUIRE);
++			if (cur == 0 || (cur & 3u) == ON_DIRTY) {
++				break;
++			}
++			hap_sleep_ms(5);
++		}
++		if (late && __atomic_load_n(&hap_on, __ATOMIC_ACQUIRE) == 0) {
++			/* The watchdog ended this pulse and a late EN/PLAY of ours may have landed after its stop: the motor
++			 * could run with nobody owing a stop. Only the worker starts pulses, so it takes the pulse back and
++			 * stops it again (same generation). */
++			__atomic_store_n(&hap_on, (gen << 2) | ON_PLAYING, __ATOMIC_RELEASE);
++			(void)hap_stop_gen(gen, ON_PLAYING);    /* a failure marks it dirty and arms the retry */
++		}
++	}
++	if (!ok) {
++		printf("SAGIT HAPTIC: write failed (enable %d play %d), off for this boot\n", enabled, ok);
+ 		sagit_input_note("HAP! write");
+-		hap_reason = !off ? "off" : !stop ? "stop" : !enabled ? "enable" : "play";
++		hap_reason = !enabled ? "enable" : "play";
+ 		__atomic_store_n(&hap_state, 3, __ATOMIC_RELEASE);
+-	} else if (__atomic_add_fetch(&hap_clicks, 1, __ATOMIC_RELAXED) == 1) {
+-		printf("SAGIT HAPTIC: first click written (enable, play, stop, off)\n");
++	} else if (r >= 0 && __atomic_load_n(&hap_state, __ATOMIC_ACQUIRE) == 2) {
++		if (ui) {
++			__atomic_add_fetch(&hap_ui_pulses, 1, __ATOMIC_RELAXED);
++		} else if (__atomic_add_fetch(&hap_clicks, 1, __ATOMIC_RELAXED) == 1) {
++			printf("SAGIT HAPTIC: first click written (enable, play, stop, off)\n");
++		}
++	}
++}
++
++/* One request: runs on the worker only. */
++static void
++hap_service(void)
++{
++	uint32_t req = __atomic_exchange_n(&hap_req, 0, __ATOMIC_ACQ_REL);
++	if (req == 0) {
++		return;
++	}
++	if (__atomic_load_n(&hap_state, __ATOMIC_ACQUIRE) == 1) {
++		__atomic_store_n(&hap_state, hap_check() ? 2 : 3, __ATOMIC_RELEASE);
++	}
++	if (__atomic_load_n(&hap_state, __ATOMIC_ACQUIRE) != 2 || hap_wd_call == NULL) {
++		return;
++	}
++	bool ui = (req & REQ_UI) != 0;
++	uint64_t now = hap_now_ms();
++	uint32_t ms = 0;
++	if (__atomic_load_n(&hap_on, __ATOMIC_ACQUIRE) == 0) {
++		ms = hap_admit(&hap_sched, now, req & 0xffu);
++	}
++	if (ms == 0) {
++		__atomic_add_fetch(&hap_skipped, 1, __ATOMIC_RELAXED);
++		return;
++	}
++	if (ui && hap_ui_dry) {
++		/* dry run: pretend the pulse happened, drive nothing */
++		__atomic_store_n(&hap_sched.last_stop, now + ms, __ATOMIC_RELEASE);
++		__atomic_store_n(&hap_sched.played, true, __ATOMIC_RELEASE);
++		__atomic_store_n(&hap_not_before_ms, now + ms + HAP_GAP_MS, __ATOMIC_RELEASE);
++		__atomic_add_fetch(&hap_ui_pulses, 1, __ATOMIC_RELAXED);
++		return;
++	}
++	hap_pulse(ms, ui);
++}
++
++/* The one pending slot. A request that is not bigger than the pending one is dropped. Never blocks. */
++static void
++hap_post(uint32_t ms, bool ui)
++{
++	uint32_t v = (hap_clamp_ms(ms) & 0xffu) | (ui ? REQ_UI : 0);
++	uint32_t cur = __atomic_load_n(&hap_req, __ATOMIC_ACQUIRE);
++	/* A dry-run request never displaces a pending Home click (the click is real even in the dry run). */
++	bool dry = ui && hap_ui_dry;
++	while (cur == 0 || (!dry && (cur & 0xffu) < (v & 0xffu))) {
++		if (__atomic_compare_exchange_n(&hap_req, &cur, v, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			if (cur == 0) {
++				thread_wakeup(&hap_chan);
++			}
++			return;
++		}
+ 	}
+ }
+ 
++/* ---- /dev/sweet-haptic: the Actuator's samples (never touches the PMIC, never waits) ---- */
++
++static int
++hap_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int16_t samples[256];
++	uint32_t peak = 0, scanned = 0;
++	while (uio_resid(uio) >= 2) {
++		user_ssize_t bytes = uio_resid(uio);
++		if (bytes > (user_ssize_t)sizeof(samples)) {
++			bytes = sizeof(samples);
++		}
++		bytes &= ~(user_ssize_t)1;
++		int error = uiomove((caddr_t)samples, (int)bytes, uio);
++		if (error != 0) {
++			return error;
++		}
++		if (scanned < HAP_SCAN_BYTES) {
++			scanned += (uint32_t)bytes;
++			for (unsigned i = 0; i < (unsigned)bytes / 2; i++) {
++				int32_t s = samples[i];
++				uint32_t v = (uint32_t)(s < 0 ? -s : s);
++				peak = v > peak ? v : peak;
++			}
++		}
++	}
++	uint32_t ms = hap_ui_ms(peak);
++	int state = __atomic_load_n(&hap_state, __ATOMIC_ACQUIRE);
++	if (ms != 0 && (state == 1 || state == 2) && __atomic_load_n(&hap_on, __ATOMIC_ACQUIRE) == 0 &&
++	    hap_now_ms() >= __atomic_load_n(&hap_not_before_ms, __ATOMIC_ACQUIRE)) {
++		hap_post(ms, true);
++	}
++	return 0;
++}
++
++static int
++hap_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++static const struct cdevsw hap_cdevsw = {
++	.d_open       = hap_dev_open,
++	.d_close      = hap_dev_open,
++	.d_read       = eno_rdwrt,
++	.d_write      = hap_dev_write,
++	.d_ioctl      = eno_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++/* devfs is not mounted yet when the worker starts: try later, a few times. Without the node the part stays off. */
++static void
++hap_make_node(void)
++{
++	static int major = -1;
++	for (unsigned i = 0; i < 10; i++) {
++		hap_sleep_ms(1000);
++		if (major < 0) {
++			major = cdevsw_add(-1, &hap_cdevsw);
++			if (major < 0) {
++				break;
++			}
++		}
++		if (devfs_make_node(makedev(major, 0), DEVFS_CHAR, 0, 0, 0666, "sweet-haptic") != NULL) {
++			printf("SAGIT HAPTIC: /dev/sweet-haptic ready%s\n", hap_ui_dry ? " (dry run: counts, never drives)" : "");
++			return;
++		}
++	}
++	printf("SAGIT HAPTIC: /dev/sweet-haptic not created, iOS haptics off\n");
++	sagit_input_note("HAP! node");
++	__atomic_store_n(&hap_ui, 0, __ATOMIC_RELEASE);
++}
++
+ static void
+ hap_thread(void *arg, wait_result_t result)
+ {
+ 	(void)arg;
+ 	(void)result;
++	if (hap_ui) {
++		hap_make_node();
++	}
+ 	for (;;) {
+ 		(void)assert_wait(&hap_chan, THREAD_UNINT);
+-		if (__atomic_load_n(&hap_pending, __ATOMIC_ACQUIRE) == 0) {
++		if (__atomic_load_n(&hap_req, __ATOMIC_ACQUIRE) == 0) {
+ 			thread_block(THREAD_CONTINUE_NULL);
+ 		} else {
+ 			clear_wait(current_thread(), THREAD_AWAKENED);
+ 		}
+-		__atomic_store_n(&hap_pending, 0, __ATOMIC_RELEASE);
+-		if (__atomic_load_n(&hap_state, __ATOMIC_ACQUIRE) == 1) {
+-			__atomic_store_n(&hap_state, hap_check() ? 2 : 3, __ATOMIC_RELEASE);
+-		}
+-		if (__atomic_load_n(&hap_state, __ATOMIC_ACQUIRE) == 2) {
+-			hap_click_now();
+-		}
++		hap_service();
+ 	}
+ }
+ 
+@@ -174,8 +522,7 @@ sagit_haptic_click(void)
+ {
+ 	int state = __atomic_load_n(&hap_state, __ATOMIC_ACQUIRE);
+ 	if (state == 1 || state == 2) {
+-		__atomic_store_n(&hap_pending, 1, __ATOMIC_RELEASE);
+-		thread_wakeup(&hap_chan);
++		hap_post(hap_ms, false);
+ 	}
+ }
+ 
+@@ -188,12 +535,20 @@ sagit_haptic_init(void)
+ 	}
+ 	(void)PE_parse_boot_argn("sagit_haptic_ms", &hap_ms, sizeof(hap_ms));
+ 	hap_ms = hap_ms < 8 ? 8 : hap_ms > 40 ? 40 : hap_ms;
++	uint32_t ui = 0;
++	if (PE_parse_boot_argn("sagit_hapui", &ui, sizeof(ui)) && (ui == 1 || ui == 2)) {
++		hap_ui = 1;
++		hap_ui_dry = ui == 2;
++	}
++	hap_wd_call = thread_call_allocate(hap_wd_fire, NULL);
+ 	thread_t t;
+-	if (kernel_thread_start(hap_thread, NULL, &t) == KERN_SUCCESS) {
++	if (hap_wd_call != NULL && kernel_thread_start(hap_thread, NULL, &t) == KERN_SUCCESS) {
+ 		thread_deallocate(t);
+ 		__atomic_store_n(&hap_state, 1, __ATOMIC_RELEASE);
+-		printf("SAGIT HAPTIC: Home click %u ms, checked on the first press\n", hap_ms);
++		printf("SAGIT HAPTIC: Home click %u ms, checked on the first press%s\n", hap_ms,
++		    hap_ui ? (hap_ui_dry ? ", iOS haptics dry run" : ", iOS haptics on") : "");
+ 	} else {
++		hap_reason = hap_wd_call ? "thread" : "wdog";
+ 		__atomic_store_n(&hap_state, 3, __ATOMIC_RELEASE);
+ 	}
+ }
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 2d92b60..7aa1f42 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "dn0326"
++#define SAGIT_BUILD_TAG "df0327"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sagit_warm.c b/bsd/dev/sagit_warm.c
+new file mode 100644
+index 0000000..4ebcd27
+--- /dev/null
++++ b/bsd/dev/sagit_warm.c
+@@ -0,0 +1,699 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * SAGIT (Xiaomi Mi 6): cold-start page-cache warm-up (stream "warmup", 2026-12-18, R7 of GPU-FEEL-RESEARCH).
++ *
++ * Boot-arg sagit_warm=MB (1..256) switches it on; without it nothing starts. Needs rd=ufsroot0.
++ * One kernel thread at the lowest priority waits for the UFS root, for SpringBoard, for the picture to be drawn and for
++ * the phone to be quiet, then reads a short, ordered list of files through the vnode layer, so that the pages sit in the
++ * unified buffer cache when the owner opens Settings, Photos, Music, Calendar or Safari for the first time. The list is
++ * (1) the main shared-cache header and the app files (binaries, Assets.car, Info.plist), (2) the __TEXT ranges of the
++ * frameworks those apps load, taken from a table of this exact cache build, (3) the large app frameworks. Without
++ * the table (sagit_warm_plan.h, generated locally from the owner's cache, kept private) only the app files (18 paths with their sizes from
++ * the owner's iOS root manifest, about 21 MB) are read, no cache ranges.
++ * It READS ONLY: there is no write call of any kind in this file (the fixture greps for it). No device register is touched.
++ * It is a kernel thread, not a launchd job: ProcessType Background kept dasd from starting (never do that).
++ *
++ * Why this is careful. The UFS driver is single-command and polled (sweet_ufs.c): while one warm chunk is in flight,
++ * every page-in of the UI waits behind it. So:
++ *   - chunks are at most 256 KiB; after each chunk the thread sleeps as long as the chunk took (at least 20 ms, at most
++ *     200 ms): the duty cycle is at most 50 %, and the longest wait it can add to a foreground read is one chunk;
++ *   - it stops (does not pause) when the touch screen or a key has been used, when the free memory is under max(768 MB,
++ *     twice the VM's free target), when the other cores were busy in two sleep windows in a row (idle under 30 %, measured
++ *     only while this thread sleeps), when three chunks in a row were slow (over 200 ms), after 4 read errors, when the
++ *     MB budget is used or after 180 s;
++ *   - the thread runs at priority MAXPRI_THROTTLE (4), below every user thread.
++ * Waiting for the UI: the root vnode, a process named SpringBoard, 30 or more pictures from iOS (sweet_fb_stat_swaps), then
++ * three one-second windows in a row with the cores half idle and no touch. A touch before that only restarts the wait.
++ * Gives up after 900 s ("noui"), reading nothing.
++ *
++ * Safety on a cache that is not the one the table was made from: the UUID at 0x58 of dyld_shared_cache_arm64 must match
++ * the table, each sub-cache file must start with "dyld_v1 ", every file must have the expected size and every range must
++ * lie inside its file. Otherwise that part is skipped and the row says "uuid".
++ *
++ * The overlay row: "WARM n/m MB t ms reason". n = MB read (counted from the vnode layer: pages that were already cached
++ * count too), m = budget, t = ms since the reading started, reason = wait-root, wait-sb, wait-ui, wait-calm, run, done,
++ * budget, memory, touch, cpu, slow, error, time, noui, uuid, off.
++ *
++ * Own code. The idea of reading the shared cache once after boot is old (iOS prefetch); no code was taken from anywhere.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(SAGIT_WARM_HOST)
++
++#ifdef SAGIT_WARM_HOST
++#include "warm_host.h"
++#else
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc_internal.h>
++#include <sys/vnode_internal.h>
++#include <sys/uio.h>
++#include <sys/kauth.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_time.h>
++#include <mach/thread_act.h>
++#include <pexpert/pexpert.h>
++#endif
++
++void sagit_warm_init(void);
++unsigned sagit_warm_line(char *out, size_t size);
++
++#define WARM_CHUNK        (256u * 1024u)
++#define WARM_ITEM_CAP     (32ull << 20)         /* one item never asks for more than this */
++#define WARM_MAX_MB       256u
++#define WARM_FLOOR_MB     768u
++#define WARM_SLOW_MS      200u
++#define WARM_SLOW_STOP    3u
++#define WARM_ERR_STOP     4u
++#define WARM_SLEEP_MIN    20u
++#define WARM_SLEEP_MAX    200u
++#define WARM_IDLE_MIN     30                    /* percent of the online cores idle in a sleep window */
++#define WARM_BUSY_STOP    2u
++#define WARM_TIME_CAP_MS  180000ull
++#define WARM_WAIT_CAP_MS  900000ull
++#define WARM_SWAPS_MIN    30ull
++#define WARM_CALM_IDLE    50
++#define WARM_CALM_WINDOWS 3u
++#define WARM_BIG_FILE     (4ull << 20)          /* files above this go after the framework ranges */
++#define WARM_ITEMS        80u
++#define WARM_PATH         176u
++#define WARM_CACHE_BASE   "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"
++
++/* ---- the lists -------------------------------------------------------------------------------------------------- */
++#if defined(__has_include)
++#if __has_include("sagit_warm_plan.h")
++#include "sagit_warm_plan.h"                    /* private, generated by tests/warmup/gen-plan.py: SAGIT_WARM_UUID, imgs, files */
++#define WARM_HAVE_PLAN 1
++#endif
++#endif
++#ifndef WARM_HAVE_PLAN
++#define WARM_HAVE_PLAN 0
++#define SAGIT_WARM_UUID "00000000000000000000000000000000"
++struct sagit_warm_img { char app; const char *name; const char *suffix; uint64_t off, len; };
++static const struct sagit_warm_img sagit_warm_imgs[1] = { { 0, NULL, NULL, 0, 0 } };
++struct sagit_warm_file { const char *path; uint64_t size; };
++static const struct sagit_warm_file sagit_warm_files[] = {
++	{ "/Applications/Preferences.app/Assets.car", 42424ull },
++	{ "/Applications/Preferences.app/Info.plist", 2796ull },
++	{ "/Applications/Preferences.app/Localizable.loctable", 76976ull },
++	{ "/Applications/Preferences.app/Preferences", 232496ull },
++	{ "/Applications/MobileSlideShow.app/Assets.car", 39480ull },
++	{ "/Applications/MobileSlideShow.app/Info.plist", 4581ull },
++	{ "/Applications/MobileSlideShow.app/MobileSlideShow", 452640ull },
++	{ "/Applications/Music.app/Assets.car", 28648ull },
++	{ "/Applications/Music.app/Info.plist", 3766ull },
++	{ "/Applications/Music.app/Music", 95120ull },
++	{ "/Applications/MobileSafari.app/Assets.car", 171336ull },
++	{ "/Applications/MobileSafari.app/Info.plist", 3705ull },
++	{ "/Applications/MobileSafari.app/MobileSafari", 77152ull },
++	{ "/Applications/MobileCal.app/Assets.car", 26680ull },
++	{ "/Applications/MobileCal.app/Info.plist", 3294ull },
++	{ "/Applications/MobileCal.app/Localizable.loctable", 156773ull },
++	{ "/Applications/MobileCal.app/MobileCal", 1912288ull },
++	{ "/Applications/Music.app/Frameworks/MusicApplication.framework/MusicApplication", 18231760ull },
++};
++#endif
++#define WARM_N(a) (sizeof(a) / sizeof((a)[0]))
++
++/* ---- pure logic (the fixture compiles this file with SAGIT_WARM_HOST and a fake source) -------------------------- */
++enum warm_reason {
++	WR_ROOT, WR_SB, WR_UI, WR_CALM, WR_RUN, WR_DONE, WR_BUDGET, WR_MEMORY, WR_TOUCH, WR_CPU, WR_SLOW, WR_ERROR, WR_TIME,
++	WR_NOUI, WR_UUID, WR_OFF, WR_COUNT
++};
++static const char *const warm_reason_name[WR_COUNT] = {
++	"wait-root", "wait-sb", "wait-ui", "wait-calm", "run", "done", "budget", "memory", "touch", "cpu", "slow", "error",
++	"time", "noui", "uuid", "off"
++};
++
++struct warm_ops {
++	void *ctx;
++	uint64_t (*now_ms)(void *);
++	uint32_t (*free_mb)(void *);
++	uint32_t (*free_target_mb)(void *);
++	uint32_t (*touch_count)(void *);                    /* any touch or key since boot */
++	void (*idle_mark)(void *);                          /* start of a sleep window */
++	int (*idle_pct)(void *);                            /* percent idle over the window since the mark, -1 unknown */
++	void (*sleep_ms)(void *, uint32_t);
++	int (*file_size)(void *, const char *path, uint64_t *size);   /* 0 = regular file found */
++	int (*read_at)(void *, const char *path, uint64_t off, uint32_t len, uint32_t *got);
++	bool (*uuid_ok)(void *, const char *hex);           /* main cache header at 0x58 equals the table's UUID */
++	bool (*magic_ok)(void *, const char *path);         /* file starts with "dyld_v1 " */
++	void (*progress)(void *, uint64_t bytes);           /* after every chunk, for the overlay row */
++};
++
++struct warm_item { char path[WARM_PATH]; uint64_t off, len; };
++
++struct warm_state {
++	uint64_t bytes, budget, start_ms, end_ms;
++	uint32_t touch0, errors, slow, busy, read_calls, max_read, sleeps;
++	unsigned items_total, items_done;
++	enum warm_reason reason;
++	bool uuid_bad;
++	uint64_t read_ms, sleep_ms_total;                   /* for the duty-cycle check */
++};
++
++static uint32_t
++warm_floor_mb(uint32_t target_mb)
++{
++	uint32_t twice = target_mb > UINT32_MAX / 2 ? UINT32_MAX : target_mb * 2;
++	return twice > WARM_FLOOR_MB ? twice : WARM_FLOOR_MB;
++}
++
++static uint32_t
++warm_sleep_for(uint64_t chunk_ms, bool slow)
++{
++	uint64_t s = chunk_ms < WARM_SLEEP_MIN ? WARM_SLEEP_MIN : chunk_ms > WARM_SLEEP_MAX ? WARM_SLEEP_MAX : chunk_ms;
++	if (slow) {
++		s *= 2;
++	}
++	return (uint32_t)s;
++}
++
++static uint32_t
++warm_clamp_mb(uint32_t mb)
++{
++	return mb > WARM_MAX_MB ? WARM_MAX_MB : mb;
++}
++
++/* Hex string (32 digits) to 16 bytes. false on anything else. */
++static bool
++warm_hex16(const char *hex, uint8_t out[16])
++{
++	for (unsigned i = 0; i < 16; i++) {
++		unsigned v = 0;
++		for (unsigned k = 0; k < 2; k++) {
++			char c = hex[2 * i + k];
++			unsigned d = c >= '0' && c <= '9' ? (unsigned)(c - '0') : c >= 'a' && c <= 'f' ? (unsigned)(c - 'a' + 10) :
++			    c >= 'A' && c <= 'F' ? (unsigned)(c - 'A' + 10) : 99u;
++			if (d > 15) {
++				return false;
++			}
++			v = v * 16 + d;
++		}
++		out[i] = (uint8_t)v;
++	}
++	return hex[32] == 0;
++}
++
++static bool
++warm_add(struct warm_item *items, unsigned max, unsigned *n, const char *path, const char *suffix, uint64_t off, uint64_t len)
++{
++	if (*n >= max || len == 0) {
++		return false;
++	}
++	int w = snprintf(items[*n].path, WARM_PATH, "%s%s", path, suffix ? suffix : "");
++	if (w <= 0 || (unsigned)w >= WARM_PATH) {
++		return false;
++	}
++	items[*n].off = off;
++	items[*n].len = len > WARM_ITEM_CAP ? WARM_ITEM_CAP : len;
++	(*n)++;
++	return true;
++}
++
++/*
++ * Order of the plan (a bigger budget only reads further down the list):
++ *   1. every file of the table up to 4 MiB, in table order (the cache's main header first, then the apps one by one);
++ *   2. the framework __TEXT ranges, in table order (interleaved by app so that a small budget reaches every app);
++ *   3. files over 4 MiB.
++ * Stops adding when the plan covers the budget. Skips a file whose size differs from the table, a sub-cache that does not
++ * start with the magic, and a range that does not lie inside its file. Returns the number of items; *uuid_bad is set
++ * when the cache is not the one the table was made from (then no range of the cache is used).
++ */
++static unsigned
++warm_plan_build(const struct warm_ops *o, uint64_t budget, struct warm_item *items, unsigned max, bool *uuid_bad)
++{
++	unsigned n = 0;
++	uint64_t planned = 0;
++	*uuid_bad = false;
++	for (unsigned pass = 0; pass < 3 && planned < budget; pass++) {
++		if (pass == 1) {
++			if (!WARM_HAVE_PLAN) {
++				continue;
++			}
++			if (!o->uuid_ok(o->ctx, SAGIT_WARM_UUID)) {
++				*uuid_bad = true;
++				continue;
++			}
++			for (unsigned i = 0; i < WARM_N(sagit_warm_imgs) && planned < budget; i++) {
++				const struct sagit_warm_img *g = &sagit_warm_imgs[i];
++				char path[WARM_PATH];
++				uint64_t size = 0;
++				if (g->name == NULL || g->suffix == NULL) {
++					continue;
++				}
++				int w = snprintf(path, sizeof(path), "%s%s", WARM_CACHE_BASE, g->suffix);
++				if (w <= 0 || (unsigned)w >= sizeof(path) || o->file_size(o->ctx, path, &size) != 0 ||
++				    g->off >= size || g->len > size - g->off || !o->magic_ok(o->ctx, path)) {
++					continue;
++				}
++				if (warm_add(items, max, &n, WARM_CACHE_BASE, g->suffix, g->off, g->len)) {
++					planned += items[n - 1].len;
++				}
++			}
++			continue;
++		}
++		for (unsigned i = 0; i < WARM_N(sagit_warm_files) && planned < budget; i++) {
++			const struct sagit_warm_file *f = &sagit_warm_files[i];
++			uint64_t size = 0;
++			bool big = f->size > WARM_BIG_FILE;
++			if (big != (pass == 2) || o->file_size(o->ctx, f->path, &size) != 0 || size != f->size) {
++				continue;
++			}
++			if (warm_add(items, max, &n, f->path, NULL, 0, size)) {
++				planned += items[n - 1].len;
++			}
++		}
++	}
++	return n;
++}
++
++/* The checks done before every chunk. WR_RUN = go on. */
++static enum warm_reason
++warm_check(const struct warm_ops *o, const struct warm_state *st)
++{
++	uint64_t now = o->now_ms(o->ctx);
++	if (o->touch_count(o->ctx) != st->touch0) {
++		return WR_TOUCH;
++	}
++	if (o->free_mb(o->ctx) < warm_floor_mb(o->free_target_mb(o->ctx))) {
++		return WR_MEMORY;
++	}
++	if (now - st->start_ms > WARM_TIME_CAP_MS) {
++		return WR_TIME;
++	}
++	if (st->bytes >= st->budget) {
++		return WR_BUDGET;
++	}
++	return WR_RUN;
++}
++
++/* Reads the plan. Returns the reason it ended (never WR_RUN). */
++static enum warm_reason
++warm_run(const struct warm_ops *o, struct warm_state *st, const struct warm_item *items, unsigned n)
++{
++	st->items_total = n;
++	st->start_ms = o->now_ms(o->ctx);
++	st->touch0 = o->touch_count(o->ctx);
++	st->reason = WR_RUN;
++	for (unsigned i = 0; i < n; i++) {
++		uint64_t off = items[i].off, end = items[i].off + items[i].len;
++		while (off < end) {
++			enum warm_reason r = warm_check(o, st);
++			if (r != WR_RUN) {
++				st->reason = r;
++				goto out;
++			}
++			uint64_t left = st->budget - st->bytes, want = end - off;
++			uint32_t len = (uint32_t)(want < WARM_CHUNK ? want : WARM_CHUNK);
++			if (len > left) {
++				len = (uint32_t)left;
++			}
++			uint32_t got = 0;
++			uint64_t t0 = o->now_ms(o->ctx);
++			int err = o->read_at(o->ctx, items[i].path, off, len, &got);
++			uint64_t dur = o->now_ms(o->ctx) - t0;
++			st->read_calls++;
++			st->read_ms += dur;
++			if (len > st->max_read) {
++				st->max_read = len;
++			}
++			if (err != 0 || got > len) {
++				if (++st->errors >= WARM_ERR_STOP) {
++					st->reason = WR_ERROR;
++					goto out;
++				}
++				break;                                  /* the rest of this item is skipped */
++			}
++			if (got == 0) {
++				break;                                  /* end of file */
++			}
++			off += got;
++			st->bytes += got;
++			o->progress(o->ctx, st->bytes);
++			bool slow = dur > WARM_SLOW_MS;
++			st->slow = slow ? st->slow + 1 : 0;
++			if (st->slow >= WARM_SLOW_STOP) {
++				st->reason = WR_SLOW;
++				goto out;
++			}
++			uint32_t nap = warm_sleep_for(dur, slow);
++			o->idle_mark(o->ctx);
++			o->sleep_ms(o->ctx, nap);
++			st->sleeps++;
++			st->sleep_ms_total += nap;
++			int idle = o->idle_pct(o->ctx);
++			st->busy = idle >= 0 && idle < WARM_IDLE_MIN ? st->busy + 1 : 0;
++			if (st->busy >= WARM_BUSY_STOP) {
++				st->reason = WR_CPU;
++				goto out;
++			}
++		}
++		st->items_done = i + 1;
++	}
++	st->reason = WR_DONE;
++out:
++	st->end_ms = o->now_ms(o->ctx);
++	return st->reason;
++}
++
++/* Waiting for the UI: one call a second. 0 = go on waiting, 1 = go, -1 = give up. *why = the row text. */
++struct warm_settle {
++	uint64_t start_ms;
++	uint32_t touch_seen, calm;
++	enum warm_reason why;
++	bool started;
++};
++static int
++warm_settle_step(struct warm_settle *s, uint64_t now_ms, bool root, bool springboard, uint64_t swaps, uint32_t touches,
++    int idle_pct)
++{
++	if (!s->started) {
++		s->started = true;
++		s->start_ms = now_ms;
++		s->touch_seen = touches;
++	}
++	if (now_ms - s->start_ms > WARM_WAIT_CAP_MS) {
++		return -1;
++	}
++	if (!root) {
++		s->why = WR_ROOT;
++		return 0;
++	}
++	if (!springboard) {
++		s->why = WR_SB;
++		return 0;
++	}
++	if (swaps < WARM_SWAPS_MIN) {
++		s->why = WR_UI;
++		return 0;
++	}
++	s->why = WR_CALM;
++	if (touches != s->touch_seen) {
++		s->touch_seen = touches;
++		s->calm = 0;
++		return 0;
++	}
++	if (idle_pct >= WARM_CALM_IDLE) {
++		s->calm++;
++	} else {
++		s->calm = 0;
++	}
++	return s->calm >= WARM_CALM_WINDOWS ? 1 : 0;
++}
++
++/* ---- published state for the overlay row -------------------------------------------------------------------------- */
++static uint32_t warm_budget_mb;
++static volatile uint64_t pub_bytes, pub_start_ms, pub_end_ms;
++static const char *volatile pub_reason;
++static volatile uint64_t pub_now_ms;                  /* last time the thread updated, for the live "t ms" */
++
++unsigned
++sagit_warm_line(char *out, size_t size)
++{
++	if (warm_budget_mb == 0) {
++		return 0;
++	}
++	const char *why = pub_reason;
++	if (why == NULL) {
++		return 0;
++	}
++	uint64_t bytes = pub_bytes, s = pub_start_ms, e = pub_end_ms, ms = 0;
++	if (s != 0) {
++		uint64_t until = e ? e : pub_now_ms;
++		ms = until > s ? until - s : 0;                   /* pub_now_ms can still be older than the start */
++	}
++	snprintf(out, size, "WARM %u/%u MB %llu ms %s", (unsigned)(bytes >> 20), warm_budget_mb, (unsigned long long)ms, why);
++	return 1;
++}
++
++#ifndef SAGIT_WARM_HOST
++/* ---- kernel glue ---------------------------------------------------------------------------------------------------- */
++/* osfmk/kern/sched_prim.h declares it for osfmk only; the VM pageout thread uses MAXPRI_THROTTLE (sched.h) = 4, the lowest
++ * priority a kernel thread is normally given. */
++extern void sched_set_kernel_thread_priority(thread_t thread, int priority);
++#define WARM_PRIORITY 4
++extern uint64_t sweet_fb_stat_swaps;                  /* iOS pictures, SweetFramebuffer.cpp */
++extern volatile uint32_t sagit_input_acts;            /* touches and keys, SweetHID.cpp */
++extern unsigned int vm_page_free_count, vm_page_free_target;
++unsigned sagit_online_idle(uint64_t idle[4]);         /* osfmk/kern/processor.c */
++
++static uint8_t *warm_buf;
++static uint64_t warm_idle0[4], warm_t0;
++static unsigned warm_mask0;
++
++static uint64_t
++k_now_ms(__unused void *c)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC + 1;                      /* never 0: 0 means "not started" in the published state */
++}
++
++static uint32_t
++k_free_mb(__unused void *c)
++{
++	return (uint32_t)((uint64_t)__atomic_load_n(&vm_page_free_count, __ATOMIC_RELAXED) * PAGE_SIZE >> 20);
++}
++
++static uint32_t
++k_free_target_mb(__unused void *c)
++{
++	return (uint32_t)((uint64_t)__atomic_load_n(&vm_page_free_target, __ATOMIC_RELAXED) * PAGE_SIZE >> 20);
++}
++
++static uint32_t
++k_touch_count(__unused void *c)
++{
++	return __atomic_load_n(&sagit_input_acts, __ATOMIC_RELAXED);
++}
++
++static void
++k_idle_mark(__unused void *c)
++{
++	warm_mask0 = sagit_online_idle(warm_idle0);
++	warm_t0 = mach_absolute_time();
++}
++
++static int
++k_idle_pct(__unused void *c)
++{
++	uint64_t idle[4] = { 0 }, now = mach_absolute_time(), sum = 0;
++	unsigned mask = sagit_online_idle(idle), both = mask & warm_mask0, cores = 0;
++	if (both == 0 || now <= warm_t0) {
++		return -1;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		if (both & (1u << i)) {
++			cores++;
++			if (idle[i] < warm_idle0[i]) {
++				return -1;
++			}
++			sum += idle[i] - warm_idle0[i];
++		}
++	}
++	uint64_t pct = sum * 100 / ((now - warm_t0) * cores);
++	return pct > 100 ? 100 : (int)pct;
++}
++
++static void
++k_sleep_ms(__unused void *c, uint32_t ms)
++{
++	uint64_t deadline;
++	static int chan;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	if (assert_wait_deadline(&chan, THREAD_UNINT, deadline) == THREAD_WAITING) {
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++/* One read through the vnode layer. No IO_NOCACHE (the pages must stay in the cache), IO_RAOFF (the budget stays exact),
++ * no IO_NODELOCKED (that flag claims the caller already holds the node lock, which it does not). */
++static int
++k_read_at(__unused void *c, const char *path, uint64_t off, uint32_t len, uint32_t *got)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int resid = 0;
++	*got = 0;
++	if (warm_buf == NULL || len == 0 || len > WARM_CHUNK || off > (uint64_t)INT64_MAX / 2) {
++		return EINVAL;
++	}
++	int e = vnode_lookup(path, 0, &vp, ctx);
++	if (e != 0) {
++		return e;
++	}
++	if (!vnode_isreg(vp)) {
++		vnode_put(vp);
++		return EINVAL;
++	}
++	e = vn_rdwr(UIO_READ, vp, (caddr_t)warm_buf, (int)len, (off_t)off, UIO_SYSSPACE, IO_RAOFF,
++	    vfs_context_ucred(ctx), &resid, current_proc());
++	vnode_put(vp);
++	if (e == 0) {
++		*got = resid < 0 || (uint32_t)resid > len ? 0 : len - (uint32_t)resid;
++	}
++	return e;
++}
++
++static int
++k_file_size(__unused void *c, const char *path, uint64_t *size)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	off_t sz = 0;
++	int e = vnode_lookup(path, 0, &vp, ctx);
++	if (e != 0) {
++		return e;
++	}
++	if (!vnode_isreg(vp)) {
++		e = EINVAL;
++	} else {
++		e = vnode_size(vp, &sz, ctx);
++	}
++	vnode_put(vp);
++	if (e == 0 && sz < 0) {
++		e = EINVAL;
++	}
++	if (e == 0) {
++		*size = (uint64_t)sz;
++	}
++	return e;
++}
++
++static bool
++k_uuid_ok(void *c, const char *hex)
++{
++	uint8_t want[16];
++	uint32_t got = 0;
++	if (!warm_hex16(hex, want) || k_read_at(c, WARM_CACHE_BASE, 0, 0x68, &got) != 0 || got < 0x68) {
++		return false;
++	}
++	return memcmp(warm_buf + 0x58, want, 16) == 0 && memcmp(warm_buf, "dyld_v1 ", 8) == 0;
++}
++
++static bool
++k_magic_ok(void *c, const char *path)
++{
++	uint32_t got = 0;
++	return k_read_at(c, path, 0, 16, &got) == 0 && got >= 16 && memcmp(warm_buf, "dyld_v1 ", 8) == 0;
++}
++
++static int
++sb_visit(proc_t p, void *arg)
++{
++	if (strncmp(proc_best_name(p), "SpringBoard", 12) == 0) {
++		*(bool *)arg = true;
++		return PROC_RETURNED_DONE;
++	}
++	return PROC_RETURNED;
++}
++
++static bool
++k_springboard(void)
++{
++	bool found = false;
++	proc_iterate(PROC_ALLPROCLIST, sb_visit, &found, NULL, NULL);
++	return found;
++}
++
++static struct warm_item warm_items[WARM_ITEMS];
++static struct warm_state warm_st;
++
++static void
++warm_pub(enum warm_reason r)
++{
++	pub_reason = warm_reason_name[r];
++}
++
++static void
++k_progress(__unused void *c, uint64_t bytes)
++{
++	pub_bytes = bytes;
++	pub_now_ms = k_now_ms(NULL);
++}
++
++static void
++warm_thread(__unused void *arg, __unused wait_result_t result)
++{
++	static const struct warm_ops ops = {
++		.ctx = NULL, .now_ms = k_now_ms, .free_mb = k_free_mb, .free_target_mb = k_free_target_mb,
++		.touch_count = k_touch_count, .idle_mark = k_idle_mark, .idle_pct = k_idle_pct, .sleep_ms = k_sleep_ms,
++		.file_size = k_file_size, .read_at = k_read_at, .uuid_ok = k_uuid_ok, .magic_ok = k_magic_ok, .progress = k_progress,
++	};
++	struct warm_settle settle = { 0 };
++	int verdict;
++	bool uuid_bad = false;
++	unsigned n;
++	enum warm_reason r;
++	sched_set_kernel_thread_priority(current_thread(), WARM_PRIORITY);
++	warm_pub(WR_ROOT);
++	do {
++		k_idle_mark(NULL);
++		k_sleep_ms(NULL, 1000);
++		pub_now_ms = k_now_ms(NULL);
++		verdict = warm_settle_step(&settle, k_now_ms(NULL), __atomic_load_n(&rootvnode, __ATOMIC_ACQUIRE) != NULL,
++		    __atomic_load_n(&rootvnode, __ATOMIC_ACQUIRE) != NULL && k_springboard(),
++		    __atomic_load_n(&sweet_fb_stat_swaps, __ATOMIC_RELAXED), k_touch_count(NULL), k_idle_pct(NULL));
++		warm_pub(settle.why);
++	} while (verdict == 0);
++	if (verdict < 0) {
++		warm_pub(WR_NOUI);
++		printf("SAGIT WARM: the UI never settled in 900 s, nothing read\n");
++		goto end;
++	}
++	warm_buf = kalloc_data(WARM_CHUNK, Z_WAITOK);
++	if (warm_buf == NULL) {
++		warm_pub(WR_MEMORY);
++		goto end;
++	}
++	warm_st.budget = (uint64_t)warm_budget_mb << 20;
++	n = warm_plan_build(&ops, warm_st.budget, warm_items, WARM_ITEMS, &uuid_bad);
++	warm_st.uuid_bad = uuid_bad;
++	pub_start_ms = k_now_ms(NULL);
++	warm_pub(WR_RUN);
++	r = warm_run(&ops, &warm_st, warm_items, n);
++	pub_bytes = warm_st.bytes;
++	pub_end_ms = warm_st.end_ms;
++	warm_pub(r == WR_DONE && uuid_bad ? WR_UUID : r);
++	printf("SAGIT WARM: %u items, %llu KB read in %llu ms (%u reads, slept %llu ms), stop %s%s\n", n,
++	    (unsigned long long)(warm_st.bytes >> 10), (unsigned long long)(warm_st.end_ms - warm_st.start_ms), warm_st.read_calls,
++	    (unsigned long long)warm_st.sleep_ms_total, warm_reason_name[r], uuid_bad ? " (cache differs from the table: ranges skipped)" : "");
++	kfree_data(warm_buf, WARM_CHUNK);
++	warm_buf = NULL;
++end:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++sagit_warm_init(void)
++{
++	static int once;
++	uint32_t mb = 0;
++	char rd[16] = "";
++	thread_t t;
++	if (!PE_parse_boot_argn("sagit_warm", &mb, sizeof(mb)) || mb == 0) {
++		return;
++	}
++	if (__atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL) != 0) {
++		return;
++	}
++	(void)PE_parse_boot_argn("rd", rd, sizeof(rd));
++	if (strcmp(rd, "ufsroot0") != 0) {
++		printf("SAGIT WARM: off (needs rd=ufsroot0)\n");
++		return;
++	}
++	warm_budget_mb = warm_clamp_mb(mb);
++	warm_pub(WR_ROOT);
++	if (kernel_thread_start(warm_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++		printf("SAGIT WARM: %u MB budget%s, starts when SpringBoard is drawn and quiet\n", warm_budget_mb,
++		    WARM_HAVE_PLAN ? "" : " (no plan table: app files only)");
++	} else {
++		warm_pub(WR_OFF);
++	}
++}
++#endif /* !SAGIT_WARM_HOST */
++#endif /* ARM64_BOARD_CONFIG_SWEET || SAGIT_WARM_HOST */
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 3a3b988..1b23ef4 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -666,6 +666,7 @@ unsigned sagit_crash_count(void);
+ uint32_t sagit_app_line(char *line, size_t size);         /* sagit_crash.c */
+ const char *sagit_ddr_line(void);       /* sweet_rpm.c */
+ void sagit_ddrvote_start(void);
++unsigned sagit_membw_rows(char (*rows)[68], unsigned max);      /* sweet_rpm.c: MEMBW rows, 0 unless sagit_cpubw=1..3 */
+ bool sagit_renderer_live(void);
+ extern volatile uint32_t sagit_gpu_mhz;
+ /*
+@@ -701,6 +702,7 @@ const char *sagit_devices(void);
+ const char *sagit_radio_state(void);
+ bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
+ void sagit_haptic_line(char *out, size_t size);
++unsigned sagit_warm_line(char *out, size_t size);      /* sagit_warm.c: "WARM n/m MB t ms reason", 0 when off */
+ const char *sagit_inventory_line(unsigned i);
+ bool sagit_fpc_code(char *out, size_t size);                   /* sagit_fpc.c, strip row 1 */
+ int sagit_gpu_heat(char *why, size_t size, int gpu10, int soc10);       /* sagit_thermal.c */
+@@ -930,6 +932,7 @@ extern unsigned sagit_online_idle(uint64_t idle[4]);
+ extern bool sagit_pace_lines(char (*out)[68]);
+ static char pace_rows[12][68];
+ static bool pace_valid;
++static unsigned pace_kt = ~0u;          /* kernel_task, percent of one CPU over the last sample; ~0u until the first */
+ static void
+ pace_update(void)
+ {
+@@ -949,15 +952,17 @@ pace_update(void)
+ 	    mhz, capped ? "c" : "", mask, sagit_temp_cores, pct[0],pct[1],pct[2],pct[3]);
+ 	if (previous && now > previous) {
+ 		uint64_t span = perf_ns(now-previous);
+-		uint64_t bb=0, sb=0;
++		uint64_t bb=0, sb=0, kt=0;
+ 		top_gen++;
+ 		proc_iterate(PROC_ALLPROCLIST, top_visit, NULL, NULL, NULL);
+ 		for (unsigned i=0; i<TOP_SLOTS; i++) {
+ 			if (top_tab[i].gen != top_gen) { continue; }
+ 			if (!strcmp(top_tab[i].name,"backboardd")) { bb += top_tab[i].delta; }
+ 			if (!strcmp(top_tab[i].name,"SpringBoard")) { sb += top_tab[i].delta; }
++			if (top_tab[i].pid == 0) { kt += top_tab[i].delta; }
+ 		}
+ 		if (flow_mode & 2u) { flow_top(span); }
++		pace_kt = (unsigned)MIN(9999ull, kt*100/MAX(span,1ull));
+ 		snprintf(pace_rows[11],68,"CPU ms/s backboardd %u SpringBoard %u",
+ 		    (unsigned)(bb*1000/MAX(span,1ull)),(unsigned)(sb*1000/MAX(span,1ull)));
+ 	} else {
+@@ -999,15 +1004,20 @@ sagit_input_overlay_full(void)
+ 	/* Owner, 2026-12-10 (Job 1): the renderer rows of the last live second, shown frozen after a life ends. */
+ 	static char keep_frame[68], keep_sub[68], keep_dyl[3][68];
+ 	static unsigned keep_dyl_n;
+-	const char *rows[INPUT_ROWS + 80];
++	const char *rows[INPUT_ROWS + 92];   /* worst case offset is about 82 with every optional row on */
+ 	char raster[68];
+ 	char center[OV_COLS + 1], registry[OV_COLS + 1], probe[OV_COLS + 1], heat[OV_COLS + 1], wlan[OV_COLS + 1];
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
++	char membw[2][68], vmrow[68];
+ 	uint32_t offset = 1;
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
+ 	char haptic[68], mtl[68];
+ 	sagit_haptic_line(haptic, sizeof(haptic));
+ 	rows[offset++] = haptic;
++	char warm[68];
++	if (sagit_warm_line(warm, sizeof(warm))) {      /* off without sagit_warm=MB (sagit_warm.c) */
++		rows[offset++] = warm;
++	}
+ 	if (sagit_mtltest) {
+ 		uint64_t word = __atomic_load_n(&sagit_mtl_result, __ATOMIC_ACQUIRE);
+ 		unsigned step = word & 255, error = (word >> 8) & 255;
+@@ -1032,6 +1042,18 @@ sagit_input_overlay_full(void)
+ 	if (pace_valid) {
+ 		for (unsigned i=0; i<12; i++) { rows[offset++]=pace_rows[i]; }
+ 		if (flow_row[0]) { rows[offset++] = flow_row; }
++		/* R11 (2026-12-18): memory by page counts (16 KB pages, racy reads of plain counters) and kernel_task's share. */
++		extern unsigned int vm_page_free_count, vm_page_active_count, vm_page_wire_count;
++		extern uint32_t c_segment_pages_compressed;
++		char kt[12] = "?";
++		if (pace_kt != ~0u) { snprintf(kt, sizeof(kt), "%u%%", pace_kt); }
++		snprintf(vmrow, sizeof(vmrow), "VM free %uM act %uM wired %uM comp %uM ktask %s",
++		    (unsigned)((uint64_t)vm_page_free_count * PAGE_SIZE >> 20), (unsigned)((uint64_t)vm_page_active_count * PAGE_SIZE >> 20),
++		    (unsigned)((uint64_t)vm_page_wire_count * PAGE_SIZE >> 20), (unsigned)((uint64_t)c_segment_pages_compressed * PAGE_SIZE >> 20), kt);
++		rows[offset++] = vmrow;
++	}
++	for (unsigned i = 0, nm = sagit_membw_rows(membw, 2); i < nm; i++) {
++		rows[offset++] = membw[i];
+ 	}
+ 	if (sagit_hwdiag) {
+ 		uint32_t state = sagit_center_snapshot(), wires = sagit_center_wiring_snapshot();
+diff --git a/bsd/dev/sweet_rpm.c b/bsd/dev/sweet_rpm.c
+index 4ee3cf4..6dc107a 100644
+--- a/bsd/dev/sweet_rpm.c
++++ b/bsd/dev/sweet_rpm.c
+@@ -546,20 +546,58 @@ sweet_rpm_clk_scaling(void)
+ }
+ 
+ /*
+- * SAGIT (MSM8998) GPU bus votes (owner YES 2026-12-10/11; boot-arg sagit_ddrvote=1, off by default).
+- * Xiaomi KGSL -> bw_vbif -> devbw, active set. IB is the DT bucket
+- * in MiB/s. Default AB is floor(IB / 4) MiB/s. The two-channel
+- * adjusted AB is below IB. IB / buswidth wins for the BIMC clock.
+- * mas-oxili is AP-owned (bypass), so only slv-ebi gets an RPM AB vote.
+- * Leave clock scaling, CX/MX and all other RPM resources untouched.
++ * SAGIT (MSM8998) memory-bus votes (owner YES 2026-12-10/11 for the GPU, 2026-12-18 "build and ship"
++ * for the CPU side; both off by default). Xiaomi KGSL -> bw_vbif -> devbw, active set. IB is the DT
++ * bucket in MiB/s (cpubw bw-tbl of msm8998.dtsi). Default AB is floor(IB / 4) MiB/s. The two-channel
++ * adjusted AB is below IB. IB / buswidth wins for the BIMC clock. mas-oxili is AP-owned (bypass), so
++ * only slv-ebi gets an RPM AB vote. Leave clock scaling, CX/MX and all other RPM resources untouched.
++ *
++ *   sagit_ddrvote=1  the bucket follows the GPU clock (342 -> 5859, 414 -> 7759), as before.
++ *   sagit_cpubw=1    the bucket also follows the Gold clock, like the stock devfreq_memlat_4 table of
++ *                    msm8998-v2.dtsi (first row at or above the clock: 1132 -> 4173, 1344 -> 5859,
++ *                    1728 -> 7759, 1958 -> 11863, 2208 -> 13763 MiB/s; none below 1000 MHz). Never above
++ *                    the stock bucket of that clock. With both on, the larger bucket wins.
++ *   sagit_cpubw=2    no vote at all (the RPM is not even opened): only the memory probe runs. The control.
++ *   sagit_cpubw=3    the vote alternates, 16 s off then 16 s on, so one boot compares both states.
++ * 1..3 also start the probe: every 2 s a low-priority thread reads and copies an 8 MiB buffer for about
++ * 8 ms each and keeps the last, smallest and largest MB/s for "vote on" and "vote off" (the overlay's
++ * MEMBW rows). A vote is only acked by the RPM; the probe is the evidence that the real rate changed.
++ * Any RPM error rolls the vote back to 0 once and ends all voting; the probe goes on. Safe mode (Volume
++ * Up) withdraws a vote that is already on.
+  */
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
++#include <kern/kalloc.h>
+ #include <pexpert/pexpert.h>
+ extern volatile uint32_t sagit_gpu_mhz;
++extern int sagit_safe_mode;             /* pexpert/gen/bootargs.c */
++uint32_t sagit_cpu_mhz(bool *capped);   /* sagit_cpuclk.c: the Gold speed now, 0 = not set by that file */
+ static const char *volatile ddr_line;
+ const char *sagit_ddr_line(void);
++unsigned sagit_membw_rows(char (*rows)[68], unsigned max);
+ void sagit_ddrvote_start(void);
++extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
++
++#define CPUBW_AB_SECONDS 16u
++#define MEMBW_BYTES      (8u << 20)
++#define MEMBW_NS         8000000ull
++#define MEMBW_PERIOD_MS  2000u
++#define MEMBW_SETTLE_NS  1500000000ull
++#define MEMBW_START_S    20u
++
++static const uint32_t ddr_buckets[] = {1525, 3143, 4173, 5859, 7759, 11863, 13763};
++/* msm8998-v2.dtsi devfreq_memlat_4 qcom,core-dev-table (kHz -> MiB/s), rows from 1132 MHz up */
++static const struct { uint32_t mhz, ib; } cpubw_tab[] = {
++	{1132, 4173}, {1344, 5859}, {1728, 7759}, {1958, 11863}, {2208, 13763},
++};
++
++static uint32_t cpubw_mode;                     /* sagit_cpubw: 0 off, 1 vote, 2 probe only, 3 alternate */
++static bool gpu_follow, ddr_dead;
++static uint32_t ddr_cur, ddr_pend, ddr_pend_n;  /* the vote thread only */
++static volatile uint32_t ddr_pub;               /* acked bucket for the probe; ~0u = unknown */
++static volatile uint32_t ddr_epoch;
++static volatile uint64_t ddr_changed_at;
++static volatile uint32_t ddr_failed;
+ 
+ const char *
+ sagit_ddr_line(void)
+@@ -567,10 +605,51 @@ sagit_ddr_line(void)
+ 	return __atomic_load_n(&ddr_line, __ATOMIC_ACQUIRE);
+ }
+ 
++static bool
++ddr_bucket_ok(uint32_t ib)
++{
++	for (unsigned i = 0; i < sizeof(ddr_buckets) / sizeof(ddr_buckets[0]); i++) {
++		if (ddr_buckets[i] == ib) {
++			return true;
++		}
++	}
++	return ib == 0;
++}
++
++static const char *
++ddr_label(uint32_t ib)
++{
++	switch (ib) {
++	case 1525: return "BW1.5k";
++	case 3143: return "BW3.1k";
++	case 4173: return "BW4.2k";
++	case 5859: return "BW8ack";
++	case 7759: return "BW9ack";
++	case 11863: return "BW11.9k";
++	case 13763: return "BW13.8k";
++	default: return "BW0ack";
++	}
++}
++
++/* The stock Gold bucket for a clock, 0 = no vote (clock unknown or below 1000 MHz). */
++static uint32_t
++cpubw_bucket(uint32_t mhz)
++{
++	if (mhz < 1000) {
++		return 0;
++	}
++	for (unsigned i = 0; i < sizeof(cpubw_tab) / sizeof(cpubw_tab[0]); i++) {
++		if (mhz <= cpubw_tab[i].mhz + 1u) {
++			return cpubw_tab[i].ib;
++		}
++	}
++	return cpubw_tab[sizeof(cpubw_tab) / sizeof(cpubw_tab[0]) - 1].ib;
++}
++
+ static bool
+ ddr_vote(uint32_t ib)
+ {
+-	if (ib && ib != 5859 && ib != 7759) {
++	if (!ddr_bucket_ok(ib)) {
+ 		return false;
+ 	}
+ 	uint64_t ab = (uint64_t)(ib / 4u) << 20;
+@@ -586,22 +665,75 @@ ddr_vote(uint32_t ib)
+ 	return ok;
+ }
+ 
++/* The bucket wanted now; t_s = seconds since the thread started. */
++static uint32_t
++ddr_want(uint32_t t_s)
++{
++	uint32_t want = 0;
++	if (__atomic_load_n(&sagit_safe_mode, __ATOMIC_ACQUIRE)) {
++		return 0;       /* Volume Up at the early prompt, even if it came after this thread started */
++	}
++	if (gpu_follow) {
++		uint32_t mhz = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE);
++		want = mhz == 414 ? 7759 : mhz == 342 ? 5859 : 0;
++	}
++	if (cpubw_mode == 1 || (cpubw_mode == 3 && (t_s / CPUBW_AB_SECONDS) % 2 == 1)) {
++		bool capped;
++		uint32_t b = cpubw_bucket(sagit_cpu_mhz(&capped));
++		want = MAX(want, b);
++	}
++	return want;
++}
++
++static void
++ddr_publish(uint32_t state)
++{
++	__atomic_store_n(&ddr_pub, state, __ATOMIC_RELEASE);
++	__atomic_store_n(&ddr_changed_at, mach_absolute_time(), __ATOMIC_RELEASE);
++	__atomic_fetch_add(&ddr_epoch, 1u, __ATOMIC_ACQ_REL);
++}
++
++/* One look every 250 ms. A change needs to be wanted twice in a row (no flapping with the thermal clock). */
++static void
++ddr_tick(uint32_t t_s)
++{
++	if (ddr_dead) {
++		return;
++	}
++	uint32_t want = ddr_want(t_s);
++	if (want == ddr_cur) {
++		ddr_pend_n = 0;
++		return;
++	}
++	if (want != ddr_pend) {
++		ddr_pend = want;
++		ddr_pend_n = 0;
++	}
++	if (++ddr_pend_n < 2) {
++		return;
++	}
++	ddr_pend_n = 0;
++	if (!ddr_vote(want)) {
++		bool back = ddr_vote(0);
++		__atomic_store_n(&ddr_line, back ? "BW fail" : "BW err!", __ATOMIC_RELEASE);
++		ddr_dead = true;
++		ddr_cur = 0;
++		__atomic_store_n(&ddr_failed, 1u, __ATOMIC_RELAXED);
++		ddr_publish(back ? 0u : ~0u);
++		return;
++	}
++	ddr_cur = want;
++	__atomic_store_n(&ddr_line, ddr_label(want), __ATOMIC_RELEASE);
++	ddr_publish(want);
++}
++
+ static void
+ ddr_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+-	uint32_t cur = 0;
++	uint32_t ticks = 0;
+ 	for (;;) {
+-		uint32_t mhz = __atomic_load_n(&sagit_gpu_mhz, __ATOMIC_ACQUIRE);
+-		uint32_t want = mhz == 414 ? 7759 : mhz == 342 ? 5859 : 0;
+-		if (want != cur) {
+-			if (!ddr_vote(want)) {
+-				const char *msg = ddr_vote(0) ? "BW fail" : "BW err!";
+-				__atomic_store_n(&ddr_line, msg, __ATOMIC_RELEASE);
+-				return;
+-			}
+-			cur = want;
+-			__atomic_store_n(&ddr_line, want == 7759 ? "BW9ack" : want ? "BW8ack" : "BW0ack", __ATOMIC_RELEASE);
+-		}
++		ddr_tick(ticks / 4);
++		ticks++;
+ 		uint64_t deadline;
+ 		clock_interval_to_deadline(250, NSEC_PER_MSEC, &deadline);
+ 		(void)assert_wait_deadline(&rpm, THREAD_UNINT, deadline);
+@@ -609,11 +741,154 @@ ddr_thread(__unused void *arg, __unused wait_result_t wr)
+ 	}
+ }
+ 
++/* The memory probe: [vote on][read, copy] in MB/s (10^6 bytes per second) */
++static struct membw_stat {
++	uint32_t last, min, max, n;
++} membw_stat[2][2];
++static uint32_t membw_ib[2];                    /* the bucket a state's last sample ran under */
++
++static volatile uint64_t membw_sink;
++
++/* Read (sum of every 64-bit word) or copy (second half from the first) for MEMBW_NS; MB/s, 0 = no usable timing. */
++static uint32_t
++membw_run(uint8_t *buf, size_t len, bool copy)
++{
++	uint64_t t0 = mach_absolute_time(), ns = 0, bytes = 0;
++	uint64_t a = 0, b = 0, c = 0, d = 0;
++	for (unsigned pass = 0; pass < 256 && ns < MEMBW_NS; pass++) {
++		if (copy) {
++			memcpy(buf + len / 2, buf, len / 2);
++			bytes += len / 2;
++		} else {
++			const uint64_t *p = (const uint64_t *)(const void *)buf;
++			for (size_t i = 0; i + 4 <= len / 8; i += 4) {
++				a += p[i];
++				b += p[i + 1];
++				c += p[i + 2];
++				d += p[i + 3];
++			}
++			bytes += len;
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	}
++	membw_sink = a + b + c + d;
++	if (ns < 1000000ull || bytes == 0) {
++		return 0;
++	}
++	return (uint32_t)MIN(99999ull, bytes * 1000ull / ns);
++}
++
++static void
++membw_note(unsigned st, uint32_t ib, uint32_t r, uint32_t c)
++{
++	const uint32_t v[2] = {r, c};
++	for (unsigned k = 0; k < 2; k++) {
++		struct membw_stat *s = &membw_stat[st][k];
++		uint32_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED);
++		__atomic_store_n(&s->last, v[k], __ATOMIC_RELAXED);
++		__atomic_store_n(&s->min, n ? MIN(s->min, v[k]) : v[k], __ATOMIC_RELAXED);
++		__atomic_store_n(&s->max, n ? MAX(s->max, v[k]) : v[k], __ATOMIC_RELAXED);
++		__atomic_store_n(&s->n, MIN(n + 1, 99999u), __ATOMIC_RELEASE);
++	}
++	__atomic_store_n(&membw_ib[st], ib, __ATOMIC_RELAXED);
++}
++
++/* One sample if the vote has been steady for MEMBW_SETTLE_NS; true when one was stored. */
++static bool
++membw_sample(uint8_t *buf)
++{
++	uint32_t e0 = __atomic_load_n(&ddr_epoch, __ATOMIC_ACQUIRE), ib = __atomic_load_n(&ddr_pub, __ATOMIC_ACQUIRE);
++	uint64_t since, ns;
++	since = mach_absolute_time() - __atomic_load_n(&ddr_changed_at, __ATOMIC_ACQUIRE);
++	absolutetime_to_nanoseconds(since, &ns);
++	if (ib == ~0u || (e0 && ns < MEMBW_SETTLE_NS)) {
++		return false;
++	}
++	uint32_t r = membw_run(buf, MEMBW_BYTES, false), c = membw_run(buf, MEMBW_BYTES, true);
++	if (!r || !c || __atomic_load_n(&ddr_epoch, __ATOMIC_ACQUIRE) != e0) {
++		return false;
++	}
++	membw_note(ib != 0, ib, r, c);
++	return true;
++}
++
++unsigned
++sagit_membw_rows(char (*rows)[68], unsigned max)
++{
++	unsigned n = 0;
++	if (!cpubw_mode || !max || !rows) {
++		return 0;
++	}
++	for (unsigned st = 0; st < 2 && n < max; st++) {
++		const struct membw_stat *r = &membw_stat[st][0], *c = &membw_stat[st][1];
++		uint32_t cnt = __atomic_load_n(&r->n, __ATOMIC_ACQUIRE);
++		if (!cnt) {
++			continue;
++		}
++		uint32_t ib = __atomic_load_n(&membw_ib[st], __ATOMIC_RELAXED);
++		char tag[12] = "";
++		if (st) {
++			snprintf(tag, sizeof(tag), "%u", ib);
++		}
++		snprintf(rows[n++], 68, "MEMBW %s%s R%u/%u/%u C%u/%u/%u n%u%s", st ? "on" : "off", tag,
++		    r->last, r->min, r->max, c->last, c->min, c->max, cnt,
++		    __atomic_load_n(&ddr_failed, __ATOMIC_RELAXED) ? " VOTE-OFF" : "");
++	}
++	if (!n) {
++		snprintf(rows[n++], 68, "MEMBW mode %u waiting for the first sample", cpubw_mode);
++	}
++	return n;
++}
++
++static void
++membw_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint8_t *buf = NULL;
++	unsigned taken = 0;
++	for (;;) {
++		uint64_t deadline;
++		clock_interval_to_deadline(MEMBW_PERIOD_MS, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&membw_stat, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++		clock_sec_t sec;
++		clock_nsec_t nsec;
++		clock_get_system_nanotime(&sec, &nsec);
++		if (sec < MEMBW_START_S) {
++			continue;
++		}
++		if (!buf) {
++			buf = kalloc_data(MEMBW_BYTES, Z_WAITOK | Z_ZERO);
++			if (!buf) {
++				continue;
++			}
++		}
++		if (membw_sample(buf) && ++taken % 5 == 0) {
++			char rows[2][68];
++			unsigned n = sagit_membw_rows(rows, 2);
++			for (unsigned i = 0; i < n; i++) {
++				printf("SAGIT %s\n", rows[i]);
++			}
++		}
++	}
++}
++
+ void
+ sagit_ddrvote_start(void)
+ {
+-	int v = 0;
+-	if (!PE_parse_boot_argn("sagit_ddrvote", &v, sizeof(v)) || v != 1) {
++	int v = 0, bw = 0;
++	gpu_follow = PE_parse_boot_argn("sagit_ddrvote", &v, sizeof(v)) && v == 1;
++	if (PE_parse_boot_argn("sagit_cpubw", &bw, sizeof(bw)) && bw >= 1 && bw <= 3 &&
++	    !__atomic_load_n(&sagit_safe_mode, __ATOMIC_ACQUIRE)) {
++		cpubw_mode = (uint32_t)bw;
++	}
++	thread_t t;
++	if (cpubw_mode) {
++		/* Priority 20 (BASEPRI_UTILITY), below the apps (foreground 47): the probe runs only where the UI leaves room. */
++		if (kernel_thread_start_priority(membw_thread, NULL, 20, &t) == KERN_SUCCESS) {
++			thread_deallocate(t);
++		}
++	}
++	if (!gpu_follow && cpubw_mode != 1 && cpubw_mode != 3) {
+ 		return;
+ 	}
+ 	rpm_ram_pa = 0x00778000u;
+@@ -621,7 +896,6 @@ sagit_ddrvote_start(void)
+ 	rpm_ipc_pa = 0x17911000u;
+ 	rpm_ipc_off = 0x8u;
+ 	__atomic_store_n(&ddr_line, "BW wait", __ATOMIC_RELEASE);
+-	thread_t t;
+ 	if (kernel_thread_start(ddr_thread, NULL, &t) == KERN_SUCCESS) {
+ 		thread_deallocate(t);
+ 	} else {
+diff --git a/iokit/Kernel/arm/SagitPace.h b/iokit/Kernel/arm/SagitPace.h
+index a1b3448..30961c6 100644
+--- a/iokit/Kernel/arm/SagitPace.h
++++ b/iokit/Kernel/arm/SagitPace.h
+@@ -2,6 +2,84 @@
+  * reporting boundary. One presenter, with history protected by fPresentLock.
+  * The two input hooks publish only scalar timestamps. */
+ extern "C" void sagit_frame_cpu(uint64_t out[4]);	/* bsd/dev/sweet_perf.c */
++// SAGIT-FOLLOW-BEGIN (host fixture extracts this block: keep it free of kernel types)
++/* Vsync phase-follow (boot argument sagit_vsync=1, with sagit_pace=3). The
++ * beat thread still sends a callback every 1/60 s. CoreAnimation ignores a
++ * callback that lands while it renders, so a frame of 17-30 ms waits for the
++ * tick after its swap. When that happened (a callback arrived between swap
++ * begin and swap end) the presenter asks for ONE extra callback as soon as
++ * the panel copy of that frame has finished, and the beat thread restarts its
++ * 1/60 s period from it. Bounds, all checked in gate():
++ *  - at least minGap (8 ms) after the previous callback,
++ *  - at most two callbacks in any window of one period,
++ *  - the request is never delayed more than maxDefer past the end of the copy.
++ * With no late frame nothing here acts and the grid is exactly as before.
++ * cb0, cb1 are used under fLock only. phase and seq are published to the beat
++ * thread with release/acquire. Anything unexpected returns "no early call". */
++namespace SagitFollow {
++static bool enabled;
++static uint64_t period, minGap, maxDefer;
++static uint64_t cb0, cb1, lastSwap;
++static uint64_t phase, seq;
++static uint64_t sent, refused, rephased, planned;
++static void init(uint64_t second, bool on)
++{
++	period = second / 60;
++	minGap = second / 125;
++	maxDefer = minGap;
++	cb0 = cb1 = phase = seq = lastSwap = sent = refused = rephased = planned = 0;
++	enabled = on && second >= 1000 && period > minGap && minGap;
++}
++/* Every delivered callback, tick or early, passes here with fLock held. */
++static bool gate(uint64_t now, bool early)
++{
++	if (!enabled) { return true; }
++	bool ok = !cb0 || (now >= cb0 + minGap && (!cb1 || now >= cb1 + period));
++	if (!ok) { refused++; return false; }
++	cb1 = cb0;
++	cb0 = now;
++	if (early) {
++		sent++;
++		__atomic_store_n(&phase, now, __ATOMIC_RELEASE);
++		__atomic_add_fetch(&seq, 1u, __ATOMIC_RELEASE);
++	}
++	return true;
++}
++/* fLock held, after the copy of the frame ended at `end`. swap: when CA handed
++ * the frame over, begin: SwapBegin time (0 unknown). Returns the absolute time
++ * for the early callback, or 0. Late means: two callbacks reached CA between
++ * the previous swap and this one (the first started the frame, the later one
++ * was dropped; cb0 = the later one). SwapBegin may be taken right before
++ * SwapEnd (unknown on the phone), so it only refines the test when it is
++ * clearly earlier than the swap. A gap of 4 periods or more is an idle start,
++ * not a late frame. A callback after the swap started the next frame already.
++ * Called for every presented frame, it also remembers the swap time. */
++static uint64_t plan(uint64_t begin, uint64_t swap, uint64_t end)
++{
++	uint64_t prev = lastSwap;
++	lastSwap = swap;
++	if (!enabled || !prev || swap <= prev || swap - prev >= 4 * period || end < swap) { return 0; }
++	if (!(cb0 > prev && cb0 < swap && cb1 > prev)) { return 0; }
++	if (begin && swap > begin + minGap / 4 && !(cb0 > begin)) { return 0; }
++	uint64_t t = end;
++	if (t < cb0 + minGap) { t = cb0 + minGap; }
++	if (t < cb1 + period) { t = cb1 + period; }
++	if (t > end + maxDefer) { return 0; }
++	planned++;
++	return t;
++}
++/* Beat thread, on every wake: restart the period from the last early call. */
++static void rephase(uint64_t &seen, uint64_t &due)
++{
++	if (!enabled) { return; }
++	uint64_t s = __atomic_load_n(&seq, __ATOMIC_ACQUIRE);
++	if (s == seen) { return; }
++	seen = s;
++	uint64_t next = __atomic_load_n(&phase, __ATOMIC_ACQUIRE) + period;
++	if (next > due) { due = next; rephased++; }
++}
++}
++// SAGIT-FOLLOW-END
+ namespace SagitPace {
+ static unsigned mode;
+ static uint64_t second, lastTouch, lastLight, tick, late, worst, missed, delivered;
+@@ -233,6 +311,12 @@ static void lines(char (*out)[68])
+ 	unsigned high = us(__atomic_exchange_n(&worst,0ull,__ATOMIC_RELAXED));
+ 	snprintf(out[7],68,"CLOCK %s ticks%u miss%u late%u peak%uus",mode == 9 ? "scan" : mode & 2 ? "abs60" : "timer",
+ 	    (unsigned)read64(&delivered),(unsigned)read64(&missed),us(read64(&late)),high);
++	if (SagitFollow::enabled) {	/* F sent/refused/rephased (each capped at 9999) goes before the counters: they can grow */
++		snprintf(out[7],68,"CLOCK abs60 F%u/%u/%u ticks%u miss%u late%u peak%uus",
++		    (unsigned)MIN(SagitFollow::sent,9999ull),(unsigned)MIN(SagitFollow::refused,9999ull),
++		    (unsigned)MIN(SagitFollow::rephased,9999ull),
++		    (unsigned)read64(&delivered),(unsigned)read64(&missed),us(read64(&late)),high);
++	}
+ 	if (mode==3 || mode==9) {
+ 		snprintf(out[8],68,"LIVE %u/300 %u.%ufps >50 %u max%ums copy%uus",live.n,
+ 		    live.fps10/10,live.fps10%10,live.bins[3],live.peak/1000,(unsigned)(live.copy/MAX(live.n,1u)));
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 542f70b..2763290 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -126,6 +126,7 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 	static void presenter(void *arg, wait_result_t wr);
+ 	static void beat(void *arg, wait_result_t wr);
+ 	bool fPermit, fBenchPending;
++	uint64_t fFollowAt;	/* deferred phase-follow callback, under fLock; 0 none */
+ 
+ public:
+ 	uint64_t      fPhys;
+@@ -177,7 +178,7 @@ public:
+ 	bool scanShow(SweetSurface *s, uintptr_t src);
+ 	void scanCheck(void);
+ 	void scanWatch(uint64_t t);
+-	void vsyncDeliver(uint64_t t);
++	void vsyncDeliver(uint64_t t, bool early = false);
+ 	static void scanFired(OSObject *, IOInterruptEventSource *, int);
+ 	void presentPending(void);
+ 	void benchFrame(void);
+@@ -894,10 +895,17 @@ AppleCLCD::start(IOService *provider)
+ 		SagitPace::mode = pacing;
+ 	}
+ 	thread_t clockThread;
++	uint32_t follow = 0;
++	(void)PE_parse_boot_argn("sagit_vsync", &follow, sizeof(follow));
++	fFollowAt = 0;
++	/* Phase-follow only with the absolute 60 Hz thread of sagit_pace=3. Set up BEFORE the beat thread
++	 * exists (it reads the state without a lock); switched off again if the thread does not start. */
++	SagitFollow::init(SagitPace::second, follow == 1 && SagitPace::mode == 3 && SagitPace::second >= 60);
+ 	if ((SagitPace::mode & 2) && SagitPace::second >= 60 &&
+ 	    kernel_thread_start(&AppleCLCD::beat, this, &clockThread) == KERN_SUCCESS) {
+ 		thread_deallocate(clockThread);
+ 	} else {
++		SagitFollow::init(SagitPace::second, false);
+ 		SagitPace::mode &= 1;
+ 		fVsync->setTimeoutUS(sweet_fb_vsync_us);
+ 	}
+@@ -910,7 +918,18 @@ AppleCLCD::start(IOService *provider)
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/* VideoToolbox looks up the linear key in a dictionary (ios-taimen 0315). */
++	OSDictionary *planeRules = OSDictionary::withCapacity(1);
++	if (planeRules) {
++		OSNumber *pitch = OSNumber::withNumber(64ULL, 32);
++		if (pitch) {
++			if (planeRules->setObject("PlaneBaseAlignmentLinear", pitch)) {
++				setProperty("DisplayPipePlaneBaseAlignment", planeRules);
++			}
++			pitch->release();
++		}
++		planeRules->release();
++	}
+ 	registerService();
+ 	sagit_gpu_publish_nub(this);
+ 	int accel = 1;
+@@ -1289,9 +1308,10 @@ AppleCLCD::beat(void *arg, __unused wait_result_t wr)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)arg;
+ 	uint64_t period = SagitPace::second / 60;
+-	uint64_t due = mach_absolute_time() + period;
++	uint64_t due = mach_absolute_time() + period, seen = 0;
+ 	for (;;) {
+ 		uint64_t now = mach_absolute_time();
++		SagitFollow::rephase(seen, due);	/* no-op unless sagit_vsync=1 */
+ 		if (now < due) { sagit_frame_sleep(due); continue; }
+ 		uint64_t skipped;
+ 		uint64_t next = SagitPace::advanceClock(now, due, period, skipped);
+@@ -1319,9 +1339,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ }
+ 
+ void
+-AppleCLCD::vsyncDeliver(uint64_t now)
++AppleCLCD::vsyncDeliver(uint64_t now, bool early)
+ {
+ 	AppleCLCD *fb = this;
++	if (SagitFollow::enabled) {
++		/* One gate for both senders: spacing and two-per-period bounds. */
++		IOLockLock(fb->fLock);
++		bool ok = SagitFollow::gate(now, early);
++		IOLockUnlock(fb->fLock);
++		if (!ok) { return; }
++	}
+ 	if (SagitPace::mode == 9) {
+ 		uint64_t prev = SagitPace::read64(&SagitPace::tick);
+ 		SagitPace::clockNote(now, prev ? prev + SagitPace::second / 60 : now, 0);
+@@ -1335,7 +1362,7 @@ AppleCLCD::vsyncDeliver(uint64_t now)
+ 	};
+ 
+ 	IOLockLock(fb->fLock);
+-	if (SagitPace::mode & 2) {
++	if ((SagitPace::mode & 2) && !early) {	/* an early callback gives no extra present permit */
+ 		fb->fPermit = true;
+ 		fb->fBenchPending = !fb->fBlanked && !fb->fDirty && SagitPace::testWindow(now);
+ 		if (fb->fDirty || fb->fBenchPending) { IOLockWakeup(fb->fLock, &fb->fDirty, true); }
+@@ -1433,6 +1460,24 @@ AppleCLCD::presenter(void *arg, __unused wait_result_t wr)
+ 	AppleCLCD *fb = (AppleCLCD *)arg;
+ 	IOLockLock(fb->fLock);
+ 	for (;;) {
++		/* Phase-follow: a due extra callback goes out first, a frame that can
++		 * be presented cancels it (fFollowAt is cleared in presentPending). */
++		if (fb->fFollowAt) {
++			bool ready = (fb->fDirty || fb->fBenchPending) && !fb->fBlanked &&
++			    (!(SagitPace::mode & 2) || fb->fPermit);
++			uint64_t at = fb->fFollowAt, t = mach_absolute_time();
++			if (ready || fb->fBlanked) { fb->fFollowAt = 0; }
++			else if (t >= at) {
++				fb->fFollowAt = 0;
++				IOLockUnlock(fb->fLock);
++				fb->vsyncDeliver(t, true);
++				IOLockLock(fb->fLock);
++				continue;
++			} else {
++				IOLockSleepDeadline(fb->fLock, &fb->fDirty, at, THREAD_UNINT);
++				continue;
++			}
++		}
+ 		/* blanked: setPower(true) presents what is pending */
+ 		if ((!fb->fDirty && !fb->fBenchPending) || fb->fBlanked ||
+ 		    ((SagitPace::mode & 2) && !fb->fPermit)) {
+@@ -1464,6 +1509,7 @@ AppleCLCD::presentPending(void)
+ 	uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
+ 	IOLockLock(fLock);
+ 	fSwapTime = fPendingTime;
++	fFollowAt = 0;
+ 	SagitPace::begin = fPendingBegin;
+ 	memcpy(rec, fPending, sizeof(rec));
+ 	fDirty = false;
+@@ -1482,6 +1528,13 @@ AppleCLCD::presentPending(void)
+ 		if (measure && !SagitContent::finish(end)) { return; }
+ 		SagitPace::record(fSwapTime, t0, end);
+ 		__atomic_add_fetch(&sweet_fb_stat_presents, 1, __ATOMIC_RELAXED);
++		if (SagitFollow::enabled) {
++			IOLockLock(fLock);
++			uint64_t at = SagitFollow::plan(SagitPace::begin, fSwapTime, end);
++			/* Not when a newer frame is already waiting: it is presented first. */
++			if (!fBlanked && !fDirty) { fFollowAt = at; }
++			IOLockUnlock(fLock);
++		}
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 9d9b697..cb1759a 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -414,6 +414,15 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 		if (planes->getCount() > SWEET_SURFACE_MAX_PLANES) {
+ 			return kIOReturnBadArgument;
+ 		}
++		/* Preserve negotiated pitches for pre-positioned planes (ios-taimen 0370). */
++		unsigned int pitchKeys = props->getCount();
++		for (unsigned int k = 0; k < planes->getCount(); ++k) {
++			OSDictionary *info = OSDynamicCast(OSDictionary, planes->getObject(k));
++			if (info && (info->getObject("IOSurfacePlaneSize") || info->getObject("IOSurfacePlaneOffset"))) {
++				pitchKeys = 0;
++				break;
++			}
++		}
+ 		for (unsigned int i = 0; i < planes->getCount(); i++) {
+ 			OSDictionary *pd = OSDynamicCast(OSDictionary, planes->getObject(i));
+ 			struct sweet_surface_plane *p = &s->planes[i];
+@@ -430,7 +439,7 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 				return kIOReturnBadArgument;
+ 			}
+ 			p->bytesPerRow = sweet_rows(sweet_dict_u32(pd, "IOSurfacePlaneBytesPerRow", 0),
+-			    p->width, p->elementWidth, p->bytesPerElement, props->getCount());
++			    p->width, p->elementWidth, p->bytesPerElement, pitchKeys);
+ 			p->offset = sweet_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
+ 			p->size = sweet_dict_u32(pd, "IOSurfacePlaneSize",
+ 			    p->bytesPerRow * sweet_div_up(p->height, p->elementHeight));
+@@ -753,7 +762,7 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ 		const struct sweet_surface_plane *pl = &s->planes[i];
+ 		put32(p, 0x00, pl->width);
+ 		put32(p, 0x04, pl->height);
+-		put32(p, 0x08, pl->bytesPerRow);
++		put32(p, 0x10, pl->bytesPerRow); /* IOSurface plane lock ABI, ios-taimen 0316 */
+ 		put32(p, 0x0c, pl->offset);
+ 		put32(p, 0x14, pl->size);
+ 		memcpy(p + 0x18, &pl->bytesPerElement, 2);
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index ef9ccd9..bb9aa2b 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -543,10 +543,15 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	collection->release();
+ }
+ 
++/* Touches and keys seen since boot: the page-cache warm-up (bsd/dev/sagit_warm.c) stops when this moves. */
++extern "C" volatile uint32_t sagit_input_acts;
++volatile uint32_t sagit_input_acts;
++
+ /* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
+ extern "C" void
+ sweet_hid_key(int key, int down)
+ {
++	__atomic_fetch_add(&sagit_input_acts, 1u, __ATOMIC_RELAXED);
+ 	static const UInt32 usages[] = {
+ 		kHIDUsage_Csmr_Power, kHIDUsage_Csmr_VolumeIncrement,
+ 		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu,
+@@ -566,6 +571,7 @@ sweet_hid_key(int key, int down)
+ extern "C" void
+ sweet_hid_touch(int finger, int down, int x, int y)
+ {
++	__atomic_fetch_add(&sagit_input_acts, 1u, __ATOMIC_RELAXED);
+ 	if (gSweetTouch) {
+ 		gSweetTouch->touch(finger, down != 0, x, y);
+ 	}
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index cc165d7..7f1f0c8 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -806,6 +806,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		sagit_power_init();
+ 		extern void sagit_haptic_init(void);    // off without sagit_haptic=1 (bsd/dev/sagit_haptic.c)
+ 		sagit_haptic_init();
++		extern void sagit_warm_init(void);      // cold-start page-cache warm-up, off without sagit_warm=MB (bsd/dev/sagit_warm.c)
++		sagit_warm_init();
+ 	}
+ //
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 0d61ef4..2cb6b7d 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -198,7 +198,8 @@ gotit:
+ static char sagit_profile_daily[] =
+     "sagit_throttle=80 sweetfb_noconsole=1 sagit_input=1 sagit_battery=3 sagit_bl=2 sagit_state=1 "
+     "sagit_top=5 sagit_wledsync=1 sagit_overlay=2 sagit_fast=2 sagit_pace=3 sagit_watch=3 "
+-    "sagit_flow=127 sagit_dim=1 sagit_voldn=1 sagit_power=45 sagit_haptic=1";
++    "sagit_flow=127 sagit_dim=1 sagit_voldn=1 sagit_power=45 sagit_haptic=1 "
++    "sagit_vsync=1 sagit_cpubw=1 sagit_warm=32 sagit_hapui=1";
+ 
+ /*
+  * SAGIT safe mode (2026-12-17): sagit_power.c sets this when Volume Up is held at its early prompt (sagit_power bit 32).
+@@ -210,6 +211,7 @@ static char sagit_profile_daily[] =
+ int sagit_safe_mode;
+ int sagit_cpu_only;
+ static const char *const sagit_safe_off[] = {
++	"sagit_vsync", "sagit_cpubw", "sagit_warm", "sagit_hapui",
+ 	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest",
+ 	"sagit_haptic", "sagit_haptic_ms", "sagit_wledtest", "sagit_burn",
+ 	"sagit_gpuui", "sagit_mtltest", "sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
+-- 
+2.53.0
+
