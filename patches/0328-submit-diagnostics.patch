@@ -1,0 +1,725 @@
+From 71689d5b8d3a46f1d0070188aa81c4383467ad1f Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:45:00 +0100
+Subject: [PATCH] Add selector 13 submit diagnostics
+
+---
+ bsd/dev/sweet_gpu.c           | 298 +++++++++++++++++++++++++++++++++-
+ bsd/dev/sweet_gpu.h           |  33 ++++
+ bsd/dev/sweet_perf.c          |  24 ++-
+ iokit/Kernel/arm/SweetGPU.cpp | 115 +++++++++++--
+ 4 files changed, 449 insertions(+), 21 deletions(-)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 3efbaa5..12f4993 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -249,6 +249,7 @@ bool sagit_dma_closed = true;
+ const char *sagit_renderer_reason = "waiting for startup";
+ unsigned sagit_renderer_faults;
+ uint32_t sagit_completed_seq;
++int sagit_s13diag;
+ static bool render_live, render_claimed, render_published;
+ static const char *render_error;
+ extern int sagit_temp_now(void);
+@@ -3138,6 +3139,213 @@ renderer_idle_locked(unsigned ms)
+ 	}
+ }
+ 
++/* Selector 13 diagnostics (boot-arg sagit_s13diag=1, default off): last 128 calls and waits. */
++#define SAGIT_S13_SAMPLES       128u
++#define SAGIT_S13_WAITS         64u
++static LCK_MTX_DECLARE(sagit_s13_lock, &sweet_gpu_grp);
++static struct sagit_s13_sample s13_ring[SAGIT_S13_SAMPLES];
++static uint32_t s13_head, s13_count;
++static uint64_t s13_calls, s13_ok, s13_fail, s13_ibs, s13_bos;
++static uint64_t s13_wait_ring[SAGIT_S13_WAITS];
++static uint32_t s13_wait_head, s13_wait_count;
++static uint64_t s13_wait_calls, s13_wait_fails;
++extern uint64_t sweet_fb_stat_presents;
++
++uint64_t
++sagit_s13_now(void)
++{
++	return mach_absolute_time();
++}
++
++uint64_t
++sagit_s13_cpu_now(void)
++{
++	return thread_get_runtime_self();
++}
++
++uint64_t
++sagit_s13_ns(uint64_t start, uint64_t end)
++{
++	uint64_t ns = 0;
++	if (end > start) {
++		absolutetime_to_nanoseconds(end - start, &ns);
++	}
++	return ns;
++}
++
++void
++sagit_s13_record(const struct sagit_s13_sample *s)
++{
++	if (s == NULL) {
++		return;
++	}
++	lck_mtx_lock(&sagit_s13_lock);
++	s13_ring[s13_head] = *s;
++	s13_head = (s13_head + 1) % SAGIT_S13_SAMPLES;
++	if (s13_count < SAGIT_S13_SAMPLES) {
++		s13_count++;
++	}
++	s13_calls++;
++	if (s->flags & SAGIT_S13_FLAG_ERROR) {
++		s13_fail++;
++	} else {
++		s13_ok++;
++		s13_ibs += s->ibs;
++		s13_bos += s->bos;
++	}
++	lck_mtx_unlock(&sagit_s13_lock);
++}
++
++void
++sagit_s13_wait_note(uint64_t elapsed_ns, int err)
++{
++	lck_mtx_lock(&sagit_s13_lock);
++	s13_wait_ring[s13_wait_head] = elapsed_ns;
++	s13_wait_head = (s13_wait_head + 1) % SAGIT_S13_WAITS;
++	if (s13_wait_count < SAGIT_S13_WAITS) {
++		s13_wait_count++;
++	}
++	s13_wait_calls++;
++	if (err != 0) {
++		s13_wait_fails++;
++	}
++	lck_mtx_unlock(&sagit_s13_lock);
++}
++
++static void
++s13_sort(uint64_t *v, unsigned n)
++{
++	for (unsigned i = 1; i < n; i++) {
++		uint64_t x = v[i];
++		unsigned j = i;
++		while (j > 0 && v[j - 1] > x) {
++			v[j] = v[j - 1];
++			j--;
++		}
++		v[j] = x;
++	}
++}
++
++static uint64_t
++s13_pct(const uint64_t *v, unsigned n, unsigned p)
++{
++	if (n == 0) {
++		return 0;
++	}
++	unsigned idx = (n * p + 99u) / 100u;
++	if (idx > 0) {
++		idx--;
++	}
++	if (idx >= n) {
++		idx = n - 1;
++	}
++	return v[idx];
++}
++
++static uint64_t
++s13_us(uint64_t ns)
++{
++	return (ns + 500) / 1000;
++}
++
++/* Persistent full-overlay rows while sagit_s13diag=1. */
++void
++sagit_s13_lines(char *a, size_t asz, char *b, size_t bsz)
++{
++	static uint64_t last_at, last_calls, last_ok, last_fail, last_pres, last_wait;
++	uint64_t el[SAGIT_S13_SAMPLES], cp[SAGIT_S13_SAMPLES], wt[SAGIT_S13_WAITS];
++	uint64_t calls, ok, fail, wait_calls, wait_fails;
++	uint64_t sum_desc = 0, sum_val = 0, sum_cache = 0, sum_kval = 0, sum_ring = 0;
++	uint64_t sum_emit = 0, sum_done = 0, sum_book = 0, sum_ibs = 0, sum_bos = 0;
++	uint64_t sum_wait = 0, max_wait = 0;
++	unsigned n = 0, nok = 0, wn = 0;
++	lck_mtx_lock(&sagit_s13_lock);
++	calls = s13_calls;
++	ok = s13_ok;
++	fail = s13_fail;
++	wait_calls = s13_wait_calls;
++	wait_fails = s13_wait_fails;
++	(void)wait_fails;
++	n = s13_count;
++	for (unsigned k = 0; k < n; k++) {
++		const struct sagit_s13_sample *s = &s13_ring[(s13_head + SAGIT_S13_SAMPLES - n + k) % SAGIT_S13_SAMPLES];
++		el[k] = s->elapsed;
++		cp[k] = s->cpu;
++		sum_desc += s->desc;
++		sum_val += s->val;
++		sum_cache += s->cache;
++		sum_kval += s->kval;
++		sum_ring += s->ring;
++		sum_emit += s->emit;
++		sum_done += s->done;
++		sum_book += s->book;
++		if (!(s->flags & SAGIT_S13_FLAG_ERROR)) {
++			nok++;
++			sum_ibs += s->ibs;
++			sum_bos += s->bos;
++		}
++	}
++	wn = s13_wait_count;
++	for (unsigned k = 0; k < wn; k++) {
++		uint64_t w = s13_wait_ring[(s13_wait_head + SAGIT_S13_WAITS - wn + k) % SAGIT_S13_WAITS];
++		wt[k] = w;
++		sum_wait += w;
++		if (w > max_wait) {
++			max_wait = w;
++		}
++	}
++	lck_mtx_unlock(&sagit_s13_lock);
++	uint64_t now = mach_absolute_time();
++	uint64_t presents = __atomic_load_n(&sweet_fb_stat_presents, __ATOMIC_RELAXED);
++	if (last_at == 0) {
++		last_at = now;
++		last_calls = calls;
++		last_ok = ok;
++		last_fail = fail;
++		last_pres = presents;
++		last_wait = wait_calls;
++	}
++	uint64_t span = usecs(now - last_at);
++	if (span == 0) {
++		span = 1;
++	}
++	uint64_t dcalls = calls - last_calls, dok = ok - last_ok, dfail = fail - last_fail;
++	uint64_t dpres = presents - last_pres, dwait = wait_calls - last_wait;
++	uint64_t rate = (dcalls * 1000000 + span / 2) / span;
++	uint64_t wrate = (dwait * 1000000 + span / 2) / span;
++	uint64_t f10 = dpres ? (dok * 10 + dpres / 2) / dpres : 0;
++	uint64_t ib10 = nok ? (sum_ibs * 10 + nok / 2) / nok : 0;
++	uint64_t bo10 = nok ? (sum_bos * 10 + nok / 2) / nok : 0;
++	s13_sort(el, n);
++	s13_sort(cp, n);
++	uint64_t el50 = s13_us(s13_pct(el, n, 50)), el95 = s13_us(s13_pct(el, n, 95));
++	uint64_t elmx = s13_us(n ? el[n - 1] : 0);
++	uint64_t cp50 = s13_us(s13_pct(cp, n, 50)), cp95 = s13_us(s13_pct(cp, n, 95));
++	uint64_t cpmx = s13_us(n ? cp[n - 1] : 0);
++	uint64_t av_desc = n ? (sum_desc + n * 500) / (n * 1000) : 0;
++	uint64_t av_val = n ? (sum_val + n * 500) / (n * 1000) : 0;
++	uint64_t av_cache = n ? (sum_cache + n * 500) / (n * 1000) : 0;
++	uint64_t av_kval = n ? (sum_kval + n * 500) / (n * 1000) : 0;
++	uint64_t av_ring = n ? (sum_ring + n * 500) / (n * 1000) : 0;
++	uint64_t av_emit = n ? (sum_emit + n * 500) / (n * 1000) : 0;
++	uint64_t av_done = n ? (sum_done + n * 500) / (n * 1000) : 0;
++	uint64_t av_book = n ? (sum_book + n * 500) / (n * 1000) : 0;
++	uint64_t wmean = wn ? (sum_wait + wn * 50000) / (wn * 100000) : 0;
++	uint64_t wmax = (max_wait + 50000) / 100000;
++	snprintf(a, asz, "S13 %llu/s e%llu f%llu.%llu ib%llu.%llu bo%llu.%llu | call %llu/%llu/%llu cpu %llu/%llu/%llu",
++	    rate, dfail, f10 / 10, f10 % 10, ib10 / 10, ib10 % 10, bo10 / 10, bo10 % 10,
++	    el50, el95, elmx, cp50, cp95, cpmx);
++	snprintf(b, bsz, "S13 dsc%llu val%llu cac%llu kvl%llu rng%llu emt%llu don%llu bk%llu | wt%llu/s %llu.%llu/%llu.%llums",
++	    av_desc, av_val, av_cache, av_kval, av_ring, av_emit, av_done, av_book,
++	    wrate, wmean / 10, wmean % 10, wmax / 10, wmax % 10);
++	last_at = now;
++	last_calls = calls;
++	last_ok = ok;
++	last_fail = fail;
++	last_pres = presents;
++	last_wait = wait_calls;
++}
++
+ /* The overlay's SUB row: the submissions and the waits of the last window. */
+ void
+ sagit_submit_line(char *line, size_t size)
+@@ -3162,15 +3370,28 @@ sagit_submit_line(char *line, size_t size)
+ 	sub_fly_max = fly;
+ }
+ 
+-int
+-sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
++static int
++sweet_gpu_submit_impl(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno,
++    struct sagit_s13_sample *s13)
+ {
++	uint64_t tstage = s13 ? sagit_s13_now() : 0;
+ 	if (!(sagit_renderer ? sagit_renderer_live() : g_ready) || g_fence_va == 0) {
++		if (s13) {
++			s13->kval += sagit_s13_ns(tstage, sagit_s13_now());
++			s13->flags |= SAGIT_S13_FLAG_ERROR;
++		}
+ 		return ENXIO;
+ 	}
+ 	if (n == 0 || n > SWEET_GPU_MAX_IBS) {
++		if (s13) {
++			s13->kval += sagit_s13_ns(tstage, sagit_s13_now());
++			s13->flags |= SAGIT_S13_FLAG_ERROR;
++		}
+ 		return EINVAL;
+ 	}
++	if (s13) {
++		s13->ibs = n;
++	}
+ 	lck_mtx_lock(&sweet_gpu_vm_lock);
+ 	int ret = 0;
+ 	for (uint32_t i = 0; i < n && ret == 0; i++) {
+@@ -3181,7 +3402,11 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 		}
+ 	}
+ 	if (sagit_renderer) {
+-		if (renderer_async()) {
++		bool async = renderer_async();
++		if (s13 && async) {
++			s13->flags |= SAGIT_S13_FLAG_ASYNC;
++		}
++		if (async) {
+ 			renderer_reap_locked();
+ 		}
+ 		if (!sagit_renderer_live()) {
+@@ -3196,13 +3421,26 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 	} else {
+ 		smmu_report();
+ 	}
++	if (s13) {
++		uint64_t now = sagit_s13_now();
++		s13->kval += sagit_s13_ns(tstage, now);
++		tstage = now;
++	}
+ 	uint32_t need = 4 * n + 6 + 5;
+ 	uint64_t deadline;
+ 	clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
++	bool ring_waited = false;
++	if (s13) {
++		tstage = sagit_s13_now();
++	}
+ 	if (sagit_renderer && renderer_async()) {
+ 		/* queued submissions fill the ring: wait for the GPU (reaped, so a hang is named) */
+ 		clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
+ 		while (ret == 0 && sagit_renderer_live() && rb_free() < need) {
++			if (s13 && !ring_waited) {
++				s13->ring_waits++;
++				ring_waited = true;
++			}
+ 			renderer_reap_locked();
+ 			if (mach_absolute_time() > deadline) {
+ 				retire_with(submit_reason, "ring full 2 s: done %u, queued %u",
+@@ -3214,6 +3452,10 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 		}
+ 	}
+ 	while (ret == 0 && g_ready && rb_free() < need) {
++		if (s13 && !ring_waited) {
++			s13->ring_waits++;
++			ring_waited = true;
++		}
+ 		if (mach_absolute_time() > deadline) {
+ 			gpu_hung("submit: ring full");
+ 			ret = ETIMEDOUT;
+@@ -3222,6 +3464,11 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 	if (ret == 0 && !(sagit_renderer ? sagit_renderer_live() : g_ready)) {
+ 		ret = ENXIO;
+ 	}
++	if (s13) {
++		uint64_t now = sagit_s13_now();
++		s13->ring += sagit_s13_ns(tstage, now);
++		tstage = now;
++	}
+ 	if (ret == 0) {
+ 		for (uint32_t i = 0; i < n; i++) {
+ 			emit(pkt7(CP_INDIRECT_BUFFER_PFE, 3));
+@@ -3238,6 +3485,11 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 		gw(g_gpu, R_CP_RB_WPTR, rb_n);
+ 		sagit_tl_submit(seq, false);
+ 		sub_count++;
++		if (s13) {
++			uint64_t now = sagit_s13_now();
++			s13->emit += sagit_s13_ns(tstage, now);
++			tstage = now;
++		}
+ 		if (sagit_renderer && renderer_async()) {
+ 			if (was_idle) {
+ 				g_fence_when = mach_absolute_time();    /* the watchdog counts from here */
+@@ -3274,14 +3526,35 @@ sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+ 				__atomic_store_n(&sagit_completed_seq, seq, __ATOMIC_RELEASE);
+ 			}
+ 		}
++		if (s13) {
++			uint64_t now = sagit_s13_now();
++			s13->done += sagit_s13_ns(tstage, now);
++			tstage = now;
++		}
+ 		*seqno = seq;
+ 	}
+ 	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	if (s13 && ret != 0) {
++		s13->flags |= SAGIT_S13_FLAG_ERROR;
++	}
+ 	return ret;
+ }
+ 
+ int
+-sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
++sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
++{
++	return sweet_gpu_submit_impl(ib, n, seqno, NULL);
++}
++
++int
++sweet_gpu_submit_diag(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno,
++    struct sagit_s13_sample *diag)
++{
++	return sweet_gpu_submit_impl(ib, n, seqno, diag);
++}
++
++static int
++sweet_gpu_wait_impl(uint32_t seqno, uint32_t timeout_ms)
+ {
+ 	if (sagit_renderer) {
+ 		if (!sagit_renderer_live()) {
+@@ -3363,6 +3636,23 @@ sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
+ 	}
+ }
+ 
++int
++sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms)
++{
++	if (!sagit_s13diag) {
++		return sweet_gpu_wait_impl(seqno, timeout_ms);
++	}
++	uint64_t t0 = mach_absolute_time();
++	int ret = sweet_gpu_wait_impl(seqno, timeout_ms);
++	uint64_t ns = 0;
++	uint64_t t1 = mach_absolute_time();
++	if (t1 > t0) {
++		absolutetime_to_nanoseconds(t1 - t0, &ns);
++	}
++	sagit_s13_wait_note(ns, ret);
++	return ret;
++}
++
+ void
+ sweet_gpu_set_fence_page(uintptr_t kva, uint64_t pa)
+ {
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 36f06dd..a99d554 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -259,6 +259,39 @@ int sweet_gpu_submit(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno)
+  */
+ int sweet_gpu_wait(uint32_t seqno, uint32_t timeout_ms);
+ 
++/*
++ * Selector 13 submit diagnostics (boot-arg sagit_s13diag=1, default off).
++ * Times are nanoseconds within one submit call: elapsed wall time and the
++ * calling thread's CPU time; desc (externalMethod descriptor allocation,
++ * prepare, read and release, excluding submit), val (submit header and
++ * handle checks), cache (BO cache maintenance), kval (sweet_gpu_submit
++ * validation and SMMU check), ring (wait for ring room), emit (packets and
++ * doorbell), done (synchronous fence wait/check) and book (post-submit BO
++ * and panel bookkeeping). ibs/bos are the call's counts; ring_waits counts
++ * waits for ring room. Overlay rows show medians/p95/max of elapsed and CPU
++ * time, stage means, submits per presented frame and sweet_gpu_wait time.
++ */
++struct sagit_s13_sample {
++	uint64_t elapsed, cpu;
++	uint64_t desc, val, cache, kval, ring, emit, done, book;
++	uint32_t ibs, bos, ring_waits;
++	uint8_t mode, flags;
++	uint8_t pad[2];
++	int32_t err;
++};
++#define SAGIT_S13_MODE_DESC      1u
++#define SAGIT_S13_FLAG_ASYNC     1u
++#define SAGIT_S13_FLAG_ERROR     2u
++extern int sagit_s13diag;
++int sweet_gpu_submit_diag(const struct sweet_gpu_ib *ib, uint32_t n, uint32_t *seqno,
++    struct sagit_s13_sample *diag);
++uint64_t sagit_s13_now(void);
++uint64_t sagit_s13_cpu_now(void);
++uint64_t sagit_s13_ns(uint64_t start, uint64_t end);
++void sagit_s13_record(const struct sagit_s13_sample *s);
++void sagit_s13_wait_note(uint64_t elapsed_ns, int err);
++void sagit_s13_lines(char *a, size_t asz, char *b, size_t bsz);
++
+ struct sweet_gpu_info {
+ 	uint32_t chip_id;               /* core << 24 | major << 16 | minor << 8 | patch */
+ 	uint32_t gmem_size;
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 1b23ef4..18e9454 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -998,11 +998,11 @@ static void
+ sagit_input_overlay_full(void)
+ {
+ 	char text[INPUT_ROWS][OV_COLS + 1] = {{0}};
+-	char gles[4][68], faults[3][68], frame_a[68], frame_b[68], disp[68], rpm[68], sub[68], dyl[3][68], fpc[68];
++	char gles[4][68], faults[3][68], frame_a[68], frame_b[68], disp[68], rpm[68], sub[68], s13a[68], s13b[68], dyl[3][68], fpc[68];
+ 	char tl[68], sw[68];
+ 	char memory[45], rrow[68], crash[7][68], frozen[68];
+ 	/* Owner, 2026-12-10 (Job 1): the renderer rows of the last live second, shown frozen after a life ends. */
+-	static char keep_frame[68], keep_sub[68], keep_dyl[3][68];
++	static char keep_frame[68], keep_sub[68], keep_s13a[68], keep_s13b[68], keep_dyl[3][68];
+ 	static unsigned keep_dyl_n;
+ 	const char *rows[INPUT_ROWS + 92];   /* worst case offset is about 82 with every optional row on */
+ 	char raster[68];
+@@ -1101,6 +1101,9 @@ sagit_input_overlay_full(void)
+ 			sagit_frame_lines(frame_a, frame_b, sizeof(frame_a));
+ 			/* Owner, 2026-12-10 (Job 1c/1d): the submissions and waits, the GL slot times and the sampler. */
+ 			sagit_submit_line(sub, sizeof(sub));
++			if (sagit_s13diag) {
++				sagit_s13_lines(s13a, sizeof(s13a), s13b, sizeof(s13b));
++			}
+ 			n = sagit_frame_text_rows(dyl, 3);
+ 			uint32_t flevel = 0, fat = sagit_life_frozen_at(&flevel);
+ 			if (sagit_renderer_live() || fat == 0) {
+@@ -1108,6 +1111,10 @@ sagit_input_overlay_full(void)
+ 					memcpy(keep_frame, frame_a, sizeof(keep_frame));        /* stale text keeps the last counters */
+ 				}
+ 				memcpy(keep_sub, sub, sizeof(keep_sub));
++				if (sagit_s13diag) {
++					memcpy(keep_s13a, s13a, sizeof(keep_s13a));
++					memcpy(keep_s13b, s13b, sizeof(keep_s13b));
++				}
+ 				if (n > 0) {
+ 					memcpy(keep_dyl, dyl, sizeof(keep_dyl));
+ 					keep_dyl_n = n;
+@@ -1115,6 +1122,10 @@ sagit_input_overlay_full(void)
+ 				rows[offset++] = frame_a;
+ 				rows[offset++] = frame_b;
+ 				rows[offset++] = sub;
++				if (sagit_s13diag) {
++					rows[offset++] = s13a;
++					rows[offset++] = s13b;
++				}
+ 				for (unsigned i = 0; i < n; i++) {
+ 					rows[offset++] = dyl[i];
+ 				}
+@@ -1125,6 +1136,10 @@ sagit_input_overlay_full(void)
+ 				rows[offset++] = keep_frame[0] ? keep_frame : frame_a;
+ 				rows[offset++] = frame_b;
+ 				rows[offset++] = keep_sub;
++				if (sagit_s13diag) {
++					rows[offset++] = keep_s13a;
++					rows[offset++] = keep_s13b;
++				}
+ 				for (unsigned i = 0; i < keep_dyl_n; i++) {
+ 					rows[offset++] = keep_dyl[i];
+ 				}
+@@ -1289,6 +1304,11 @@ sweet_perf_init(void)
+ 	}
+ 	uint32_t diag = 0;
+ 	sagit_hwdiag = PE_parse_boot_argn("sagit_hwdiag", &diag, sizeof(diag)) && diag == 1;
++	int s13diag = 0;
++	sagit_s13diag = PE_parse_boot_argn("sagit_s13diag", &s13diag, sizeof(s13diag)) && s13diag == 1;
++	if (sagit_s13diag) {
++		printf("SAGIT S13DIAG: selector 13 submit timing on\n");
++	}
+ 	(void)PE_parse_boot_argn("sagit_flow", &flow_mode, sizeof(flow_mode));
+ 	watch_detail = (flow_mode & 128u) != 0;
+ 	sagit_input_trace_on = overlay != 0 || sagit_hwdiag;     /* the compact strip shows the last key */
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index e48191c..93de9ce 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -208,7 +208,7 @@ class SweetGPUUserClient : public IOUserClient {
+ 	void freeBo(struct sweet_gpu_bo *b);
+ 	IOReturn boNew(uint64_t size, uint64_t *out);
+ 	IOReturn boImport(uint32_t id, uint64_t userVA, uint64_t *out);
+-	IOReturn submit(const void *in, size_t len, uint64_t *seq);
++	IOReturn submit(const void *in, size_t len, uint64_t *seq, struct sagit_s13_sample *s13);
+ 	void faultRow(const struct sweet_gpu_ib *ib, uint32_t nib, const uint32_t *handles, uint32_t nbos, uint32_t seq);
+ 
+ public:
+@@ -746,17 +746,24 @@ SweetGPUUserClient::faultRow(const struct sweet_gpu_ib *ib, uint32_t nib, const
+ 
+ /* Lock held. in: struct sweet_gpu_submit, ibs, handles. */
+ IOReturn
+-SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
++SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut, struct sagit_s13_sample *s13)
+ {
++	uint64_t tstage = s13 ? sagit_s13_now() : 0;
+ 	struct sweet_gpu_submit h;
+ 	if (len < sizeof(h)) {
++		if (s13) { s13->val += sagit_s13_ns(tstage, sagit_s13_now()); }
+ 		return kIOReturnBadArgument;
+ 	}
+ 	memcpy(&h, in, sizeof(h));
+ 	if (h.nr_ibs == 0 || h.nr_ibs > SWEET_GPU_MAX_IBS || h.nr_bos > SWEET_GPU_MAX_BOS ||
+ 	    len != sizeof(h) + h.nr_ibs * sizeof(struct sweet_gpu_ib) + h.nr_bos * sizeof(uint32_t)) {
++		if (s13) { s13->val += sagit_s13_ns(tstage, sagit_s13_now()); }
+ 		return kIOReturnBadArgument;
+ 	}
++	if (s13) {
++		s13->ibs = h.nr_ibs;
++		s13->bos = h.nr_bos;
++	}
+ 	const struct sweet_gpu_ib *ib = (const struct sweet_gpu_ib *)((const char *)in + sizeof(h));
+ 	const uint32_t *handles = (const uint32_t *)(ib + h.nr_ibs);
+ 	if (fRenderer) {
+@@ -768,14 +775,28 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 				found = b && !b->surface && !b->panel && bytes && bytes <= b->size && ib[j].iova >= b->iova &&
+ 				    ib[j].iova - b->iova <= b->size - bytes;
+ 			}
+-			if (!found) { return kIOReturnBadArgument; }
++			if (!found) {
++				if (s13) { s13->val += sagit_s13_ns(tstage, sagit_s13_now()); }
++				return kIOReturnBadArgument;
++			}
+ 		}
+ 	}
++	if (s13) {
++		uint64_t t = sagit_s13_now();
++		s13->val += sagit_s13_ns(tstage, t);
++		tstage = t;
++	}
+ 	for (uint32_t i = 0; i < h.nr_bos; i++) {
+ 		struct sweet_gpu_bo *b = bo(fRenderer ? handles[i] & 0x7fffffffu : handles[i]);
+ 		if (b == NULL || (fRenderer && (handles[i] >> 31) && b->surface && b->surface->readOnly)) {
++			if (s13) { s13->val += sagit_s13_ns(tstage, sagit_s13_now()); }
+ 			return kIOReturnBadArgument;
+ 		}
++		if (s13) {
++			uint64_t t = sagit_s13_now();
++			s13->val += sagit_s13_ns(tstage, t);
++			tstage = t;
++		}
+ 		/*
+ 		 * CPU-cached: its CPU writes to memory, no stale lines over GPU
+ 		 * writes. Only pages written since the last submit: flushing every
+@@ -784,9 +805,20 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 		for (uint32_t p = 0; p < b->npages; p++) {
+ 			flush_if_written(b->pa[p]);
+ 		}
++		if (s13) {
++			uint64_t t = sagit_s13_now();
++			s13->cache += sagit_s13_ns(tstage, t);
++			tstage = t;
++		}
+ 	}
+ 	uint32_t seq = 0;
+-	int e = sweet_gpu_submit(ib, h.nr_ibs, &seq);
++	int e;
++	if (s13) {
++		e = sweet_gpu_submit_diag(ib, h.nr_ibs, &seq, s13);
++		tstage = sagit_s13_now();
++	} else {
++		e = sweet_gpu_submit(ib, h.nr_ibs, &seq);
++	}
+ 	if (e != 0 && fRenderer && e == EIO) {
+ 		faultRow(ib, h.nr_ibs, handles, h.nr_bos, seq);
+ 	}
+@@ -796,6 +828,7 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 		printf("SWEET GPU: submit %u: %u IB at %llx+%x, %u bos\n", seq, h.nr_ibs, ib[0].iova, ib[0].dwords * 4, h.nr_bos);
+ 	}
+ 	if (e != 0) {
++		if (s13) { s13->book += sagit_s13_ns(tstage, sagit_s13_now()); }
+ 		return e == EFAULT ? kIOReturnNotPermitted : e == EINVAL ? kIOReturnBadArgument :
+ 		       e == ETIMEDOUT ? kIOReturnTimeout : kIOReturnNotReady;
+ 	}
+@@ -831,6 +864,7 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut)
+ 	}
+ 	*seqOut = seq;
+ 	if (sagit_mtltest) { fTestFence = seq; }
++	if (s13) { s13->book += sagit_s13_ns(tstage, sagit_s13_now()); }
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -1011,30 +1045,81 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			args->scalarOutputCount = ret == kIOReturnSuccess ? 3 : 0;
+ 		}
+ 		break;
+-	case 13:                /* submit */
++	case 13: {              /* submit */
++		bool diag = sagit_s13diag != 0;
++		struct sagit_s13_sample s13;
++		uint64_t t_entry = 0, cpu_entry = 0;
++		if (diag) {
++			bzero(&s13, sizeof(s13));
++			t_entry = sagit_s13_now();
++			cpu_entry = sagit_s13_cpu_now();
++		}
+ 		if (args->scalarOutputCount >= 1) {
+ 			uint64_t seq = 0;
++			bool wrote = true;
+ 			if (args->structureInputDescriptor != NULL) {
+ 				IOMemoryDescriptor *d = args->structureInputDescriptor;
++				uint64_t tdesc = 0;
++				if (diag) {
++					s13.mode = SAGIT_S13_MODE_DESC;
++					tdesc = sagit_s13_now();
++				}
+ 				size_t len = d->getLength();
+ 				void *buf = len <= (1u << 20) ? IOMallocData(len) : NULL;
+ 				if (buf == NULL) {
+ 					ret = kIOReturnNoMemory;
+-					break;
+-				}
+-				ret = d->prepare() == kIOReturnSuccess ? kIOReturnSuccess : kIOReturnVMError;
+-				if (ret == kIOReturnSuccess) {
+-					ret = d->readBytes(0, buf, len) == len ? submit(buf, len, &seq) : kIOReturnVMError;
+-					d->complete();
++					wrote = false;
++					if (diag) {
++						uint64_t t = sagit_s13_now();
++						s13.desc += sagit_s13_ns(tdesc, t);
++					}
++				} else {
++					ret = d->prepare() == kIOReturnSuccess ? kIOReturnSuccess : kIOReturnVMError;
++					if (diag) {
++						uint64_t t = sagit_s13_now();
++						s13.desc += sagit_s13_ns(tdesc, t);
++						tdesc = t;
++					}
++					if (ret == kIOReturnSuccess) {
++						size_t got = d->readBytes(0, buf, len);
++						if (diag) {
++							uint64_t t = sagit_s13_now();
++							s13.desc += sagit_s13_ns(tdesc, t);
++							tdesc = t;
++						}
++						ret = got == len ? submit(buf, len, &seq, diag ? &s13 : NULL) : kIOReturnVMError;
++						if (diag) {
++							tdesc = sagit_s13_now();
++						}
++						d->complete();
++					}
++					IOFreeData(buf, len);
++					if (diag) {
++						uint64_t t = sagit_s13_now();
++						s13.desc += sagit_s13_ns(tdesc, t);
++					}
+ 				}
+-				IOFreeData(buf, len);
+ 			} else if (args->structureInput != NULL) {
+-				ret = submit(args->structureInput, args->structureInputSize, &seq);
++				ret = submit(args->structureInput, args->structureInputSize, &seq, diag ? &s13 : NULL);
++			}
++			if (wrote) {
++				args->scalarOutput[0] = seq;
++				args->scalarOutputCount = 1;
+ 			}
+-			args->scalarOutput[0] = seq;
+-			args->scalarOutputCount = 1;
++		}
++		if (diag) {
++			uint64_t t_end = sagit_s13_now();
++			uint64_t cpu_end = sagit_s13_cpu_now();
++			s13.elapsed = sagit_s13_ns(t_entry, t_end);
++			s13.cpu = sagit_s13_ns(cpu_entry, cpu_end);
++			s13.err = (int32_t)ret;
++			if (ret != kIOReturnSuccess) {
++				s13.flags |= SAGIT_S13_FLAG_ERROR;
++			}
++			sagit_s13_record(&s13);
+ 		}
+ 		break;
++	}
+ 	case 15:                /* info */
+ 		if (args->scalarOutputCount >= 5) {
+ 			struct sweet_gpu_info info;
+-- 
+2.53.0
+
