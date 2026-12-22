@@ -1,0 +1,433 @@
+From 9e4e6d66e3dc3f534f0bafed6484aec72c60874c Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:11:54 +0100
+Subject: [PATCH] Add a software radio for the virtual machine, off by default
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_wifisim.h           | 285 ++++++++++++++++++++++++++++++
+ bsd/dev/sailfish_wlan.c           |  35 +++-
+ iokit/Kernel/arm/SailfishWLAN.cpp |   6 +-
+ 3 files changed, 321 insertions(+), 5 deletions(-)
+ create mode 100644 bsd/dev/sagit_wifisim.h
+
+diff --git a/bsd/dev/sagit_wifisim.h b/bsd/dev/sagit_wifisim.h
+new file mode 100644
+index 0000000..57e492c
+--- /dev/null
++++ b/bsd/dev/sagit_wifisim.h
+@@ -0,0 +1,285 @@
++/*
++ * SAGIT, virtual machine only: a radio made of software behind sailfish_wlan.c's iOS front end, so that Settings, joining, DHCP and
++ * Safari can be tested before the real chip runs. Included once, by sailfish_wlan.c.
++ *
++ * It starts only if the lab has written the address of a virtio-mmio network device into sagit_wifi_sim_pa from outside the machine.
++ * There is no boot argument that sets it and nothing on the phone writes it. The device is checked before anything is written to it.
++ *
++ * Two networks: "Sagit Lab" (WPA2, channel 6, password "opensagit") and "Sagit Lab 5G" (WPA2, channel 36, same password).
++ * Once joined, Ethernet frames go to and from the virtio device.
++ */
++__attribute__((used)) volatile uint64_t sagit_wifi_sim_pa;
++
++#define VS_Q            16u                     /* descriptors per queue; every descriptor owns one buffer */
++#define VS_BUF          2048u
++#define VS_HDR          12u                     /* struct virtio_net_hdr with num_buffers */
++#define VS_SIZE         (2u * 0x1000u + 2u * VS_Q * VS_BUF)
++
++struct vs_desc { uint64_t pa; uint32_t len; uint16_t flags, next; };
++struct vs_ring {
++	volatile struct vs_desc desc[VS_Q];
++	volatile uint16_t aflags, aidx, avail[VS_Q], aevent;
++	volatile uint16_t uflags __attribute__((aligned(4))), uidx;
++	volatile struct { uint32_t id, len; } used[VS_Q];
++};
++
++static struct {
++	vm_offset_t regs, dma;
++	uint64_t pa;
++	uint16_t rx_seen, tx_next;
++} vs;
++
++static const struct { const char *name; uint8_t bssid[6]; uint32_t ch, snr; } vs_net[] = {
++	{ "Sagit Lab", { 0x02, 0x5a, 0x67, 0x00, 0x00, 0x06 }, 6, 47 },
++	{ "Sagit Lab 5G", { 0x02, 0x5a, 0x67, 0x00, 0x00, 0x24 }, 36, 38 },
++};
++#define VS_PASSWORD     "opensagit"
++
++static struct vs_ring *
++vs_ring(unsigned q)
++{
++	return (struct vs_ring *)(vs.dma + 0x1000u * q);
++}
++
++static uint32_t
++vs_buf(unsigned q, unsigned i)                  /* offset in the DMA block */
++{
++	return 2u * 0x1000u + (q * VS_Q + i) * VS_BUF;
++}
++
++static void
++vs_queue(unsigned q)
++{
++	uint64_t pa = vs.pa + 0x1000u * q;
++	uint64_t at[3] = { pa, pa + __offsetof(struct vs_ring, aflags), pa + __offsetof(struct vs_ring, uflags) };
++	wr(vs.regs, 0x30, q);
++	if (rd(vs.regs, 0x34) < VS_Q) {
++		printf("SAGIT WIFI SIM: queue %u has only %u places\n", q, rd(vs.regs, 0x34));
++		return;
++	}
++	wr(vs.regs, 0x38, VS_Q);
++	for (unsigned i = 0; i < 3; i++) {
++		wr(vs.regs, 0x80 + 0x10 * i, (uint32_t)at[i]);
++		wr(vs.regs, 0x84 + 0x10 * i, (uint32_t)(at[i] >> 32));
++	}
++	wr(vs.regs, 0x44, 1);
++}
++
++static bool
++vs_start(void)
++{
++	uint64_t pa = sagit_wifi_sim_pa;
++	vm_offset_t v = 0;
++	if (!pa || !(vs.regs = ml_io_map(pa & ~(vm_offset_t)PAGE_MASK, PAGE_SIZE))) {
++		return false;
++	}
++	vs.regs += pa & PAGE_MASK;
++	if (rd(vs.regs, 0) != 0x74726976u || rd(vs.regs, 4) != 2 || rd(vs.regs, 8) != 1) {
++		printf("SAGIT WIFI SIM: no virtio network device at %#llx\n", pa);
++		return false;
++	}
++	if (kmem_alloc_contig(kernel_map, &v, round_page(VS_SIZE), PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return false;
++	}
++	vs.dma = v;
++	vs.pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)v));
++	if (!vs.pa) {
++		return false;
++	}
++	wr(vs.regs, 0x70, 0);
++	wr(vs.regs, 0x70, 1 | 2);                       /* acknowledge, driver */
++	wr(vs.regs, 0x24, 0);
++	wr(vs.regs, 0x20, 1u << 5);                     /* the device's MAC address, nothing else */
++	wr(vs.regs, 0x24, 1);
++	wr(vs.regs, 0x20, 1u);                          /* VERSION_1 */
++	wr(vs.regs, 0x70, 1 | 2 | 8);
++	if (!(rd(vs.regs, 0x70) & 8)) {
++		return false;
++	}
++	for (unsigned q = 0; q < 2; q++) {
++		for (unsigned i = 0; i < VS_Q; i++) {
++			vs_ring(q)->desc[i] = (struct vs_desc){ vs.pa + vs_buf(q, i), VS_BUF, q ? 0 : 2, 0 };
++			vs_ring(q)->avail[i] = (uint16_t)i;
++		}
++		vs_ring(q)->aflags = 1;                 /* no interrupts, the thread looks */
++		vs_queue(q);
++	}
++	wr(vs.regs, 0x70, 1 | 2 | 8 | 4);
++	OSSynchronizeIO();
++	vs_ring(0)->aidx = VS_Q;
++	OSSynchronizeIO();
++	wr(vs.regs, 0x50, 0);
++	for (unsigned i = 0; i < 6; i++) {
++		wl_mac[i] = ((volatile uint8_t *)vs.regs)[0x100 + i];
++	}
++	return true;
++}
++
++/* One Ethernet frame out; false: all places are busy, try again. */
++static bool
++vs_tx(const uint8_t *frame, uint32_t len)
++{
++	struct vs_ring *t = vs_ring(1);
++	if ((uint16_t)(vs.tx_next - t->uidx) >= VS_Q) {
++		return false;
++	}
++	unsigned i = vs.tx_next % VS_Q;
++	uint8_t *b = (uint8_t *)vs.dma + vs_buf(1, i);
++	bzero(b, VS_HDR);
++	memcpy(b + VS_HDR, frame, len);
++	t->desc[i].len = VS_HDR + len;
++	OSSynchronizeIO();
++	t->aidx = ++vs.tx_next;
++	OSSynchronizeIO();
++	wr(vs.regs, 0x50, 1);
++	return true;
++}
++
++/* Frames in. Before a network is joined they are thrown away, as a radio would never have received them. */
++static uint32_t
++vs_rx(void)
++{
++	struct vs_ring *r = vs_ring(0);
++	uint32_t n = 0;
++	while (vs.rx_seen != r->uidx) {
++		OSSynchronizeIO();
++		uint32_t i = r->used[vs.rx_seen % VS_Q].id, len = r->used[vs.rx_seen % VS_Q].len;
++		mbuf_t m = NULL;
++		if (i < VS_Q && len > VS_HDR + ETHER_HDR_LEN && len <= VS_BUF && wl_net_up &&
++		    mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 && mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 &&
++		    (mbuf_flags(m) & MBUF_EXT) && mbuf_maxlen(m) >= len - VS_HDR) {
++			memcpy(mbuf_data(m), (uint8_t *)vs.dma + vs_buf(0, i) + VS_HDR, len - VS_HDR);
++			mbuf_setlen(m, len - VS_HDR);
++			mbuf_pkthdr_setlen(m, len - VS_HDR);
++			sailfish_wlan_iokit_input(m);
++			n++;
++		} else if (m) {
++			mbuf_freem(m);
++		}
++		r->avail[(uint16_t)(VS_Q + vs.rx_seen) % VS_Q] = (uint16_t)(i % VS_Q);
++		vs.rx_seen++;
++		OSSynchronizeIO();
++		r->aidx = (uint16_t)(VS_Q + vs.rx_seen);
++	}
++	if (n) {
++		OSSynchronizeIO();
++		wr(vs.regs, 0x50, 0);
++	}
++	return n;
++}
++
++static bool
++vs_scan(void)
++{
++	static const uint8_t rates[] = { 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
++	static const uint8_t rsn[] = { 0x30, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
++	wl_msleep(1200);                                /* what a scan of 17 channels takes */
++	wl_nnets = 0;
++	for (unsigned i = 0; i < sizeof(vs_net) / sizeof(vs_net[0]); i++) {
++		struct wl_net *n = &wl_nets[wl_nnets++];
++		uint8_t *e = n->ie, sl = (uint8_t)strlen(vs_net[i].name);
++		bzero(n, sizeof(*n));
++		memcpy(n->bssid, vs_net[i].bssid, 6);
++		memcpy(n->ssid, vs_net[i].name, sl);
++		n->ssid_len = sl;
++		n->cap = 0x0411;                        /* ESS, privacy, short slot */
++		n->bint = 100;
++		n->ch = vs_net[i].ch;
++		n->snr = vs_net[i].snr;
++		*e++ = 0;
++		*e++ = sl;
++		memcpy(e, n->ssid, sl);
++		e += sl;
++		memcpy(e, rates, sizeof(rates));
++		e += sizeof(rates);
++		*e++ = 3;
++		*e++ = 1;
++		*e++ = (uint8_t)n->ch;
++		memcpy(e, rsn, sizeof(rsn));
++		e += sizeof(rsn);
++		n->ie_len = (uint16_t)(e - n->ie);
++	}
++	wl_scan_next = 0;
++	return true;
++}
++
++/* The access point's side of the password check: the key iOS derived (or typed) has to give the same PMK. */
++static bool
++vs_join(void)
++{
++	uint8_t want[32], got[32];
++	wl_msleep(300);
++	wl_pmk(VS_PASSWORD, wl_ssid, want);
++	if (wl_use_pmk) {
++		memcpy(got, wl_pmk_given, sizeof(got));
++	} else {
++		wl_pmk(wl_psk, wl_ssid, got);
++	}
++	bool ok = memcmp(want, got, sizeof(want)) == 0;
++	wl_auth_fail = !ok;
++	printf("SAGIT WIFI SIM: join \"%s\" with %s: %s\n", wl_ssid, wl_use_pmk ? "a derived key" : "a password", ok ? "right" : "WRONG");
++	bzero(want, sizeof(want));
++	bzero(got, sizeof(got));
++	return ok;
++}
++
++/* The simulated radio's thread; false if there is none. */
++static bool
++vs_run(void)
++{
++	static uint8_t fr[ETHER_MAX_LEN];
++	uint32_t tx = 0, rx = 0, len = 0;
++	uint64_t next = 0;
++	if (!vs_start()) {
++		return false;
++	}
++	vs_on = true;
++	printf("SAGIT WIFI SIM: started, no real radio\n");
++	(void)vs_scan();
++	if (!sailfish_wlan_iokit_attach(wl_mac)) {
++		printf("SAGIT WIFI SIM: no IOKit service\n");
++	}
++	wl_ready = true;
++	for (;;) {
++		if (wl_req.join || wl_req.leave || wl_req.power_set) {
++			wl_requests();
++		}
++		if (wl_scan_req) {
++			wl_scan_req = false;
++			if (wl_power) {
++				(void)vs_scan();
++			}
++			sailfish_wlan_iokit_event(A80211_EV_SCAN_DONE, NULL, 0);
++		}
++		mbuf_t m = NULL;
++		if (!len) {
++			lck_mtx_lock(wl_ifq_lock);
++			if (wl_ifq_count) {
++				m = wl_ifq[wl_ifq_head];
++				wl_ifq_head = (wl_ifq_head + 1) % WL_IFQ;
++				wl_ifq_count--;
++			}
++			lck_mtx_unlock(wl_ifq_lock);
++		}
++		if (m) {
++			size_t l = mbuf_pkthdr_len(m);
++			if (l > ETHER_HDR_LEN && l <= sizeof(fr) && mbuf_copydata(m, 0, l, fr) == 0) {
++				len = (uint32_t)l;
++			}
++			mbuf_freem(m);
++		}
++		if (len && vs_tx(fr, len)) {
++			len = 0;
++			tx++;
++		}
++		uint32_t in = vs_rx();
++		rx += in;
++		if (wl_ms() >= next) {
++			next = wl_ms() + 20000;
++			printf("SAGIT WIFI SIM: %s, out %u, in %u\n", wl_net_up ? "joined" : "not joined", tx, rx);
++		}
++		if (!m && !in) {
++			wl_msleep(2);
++		}
++	}
++}
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index c279a3f..c7610ad 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -26,6 +26,8 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
+ #include <libkern/crypto/sha1.h>
+ #include <libkern/crypto/aes.h>
+ #include <sys/random.h>
+@@ -47,6 +49,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+ extern vm_map_address_t phystokv(uint64_t pa);
+ extern kern_return_t thread_terminate(thread_t);
++extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
+ extern bool sweet_rpm_ldoa(unsigned ldo, uint32_t uv);
+ extern bool sweet_rpm_xo_buffer(uint32_t id);
+ extern bool sweet_rpm_smpa(unsigned smps, uint32_t uv);
+@@ -1457,6 +1460,9 @@ static uint32_t wl_txc_status;
+ static uint8_t wl_eapol[512];                   /* last EAPOL-Key frame received */
+ static uint32_t wl_eapol_len;
+ static bool wl_net_up;                          /* connected: data frames go to the IOKit interface */
++static bool wl_sagit;                           /* boot-arg sagit_wlan: this phone's chip, or the simulated radio */
++static bool vs_on;                              /* the simulated radio runs (sagit_wifisim.h, virtual machine only) */
++static bool vs_scan(void), vs_join(void), vs_run(void);
+ extern bool sailfish_wlan_iokit_attach(const uint8_t *mac);    /* iokit/Kernel/arm/SailfishWLAN.cpp */
+ extern void sailfish_wlan_iokit_link(bool up);
+ extern void sailfish_wlan_iokit_input(mbuf_t m);
+@@ -2010,6 +2016,9 @@ static bool
+ wl_scan(void)
+ {
+ 	static bool ready;
++	if (vs_on) {
++		return vs_scan();
++	}
+ 	bool quiet = ready;                             /* rescans for wifid: only the summary line */
+ 	uint32_t *w0 = (uint32_t *)wl_htc_tx_payload(&ce3), *w = w0;
+ 	if (ready) {
+@@ -2984,7 +2993,7 @@ sailfish_wlan_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uin
+ 		case A80211_DRIVER_VERSION:             /* the text alone, 256 bytes */
+ 		case A80211_HARDWARE_VERSION:
+ 			bzero(b, 256);
+-			strlcpy((char *)b, type == A80211_DRIVER_VERSION ? "sailfish: QCA6174 (bsd/dev/sailfish_wlan.c)" : "QCA6174", 256);
++			strlcpy((char *)b, type == A80211_DRIVER_VERSION ? "bsd/dev/sailfish_wlan.c" : wl_sagit ? "WCN3990" : "QCA6174", 256);
+ 			n = 256;
+ 			break;
+ 		case A80211_SCAN_RESULT:                /* next record of the last scan, EIO after the last */
+@@ -3368,6 +3377,9 @@ static void
+ wl_leave(void)
+ {
+ 	uint32_t v[3] = { 0, 0, 0 };
++	if (vs_on) {
++		return;
++	}
+ 	(void)wl_wmi_simple(WMI_VDEV_DOWN_CMDID, TAG_VDEV_DOWN, v, 1);
+ 	wl_put_mac(&v[1], wl_bss.bssid);
+ 	(void)wl_wmi_simple(WMI_PEER_DELETE_CMDID, TAG_PEER_DELETE, v, 3);
+@@ -3383,6 +3395,9 @@ wl_join(void)
+ {
+ 	uint32_t ch = wl_bss.ch, freq = ch <= 14 ? 2407 + 5 * ch : 5000 + 5 * ch, nr;
+ 	bool g = ch <= 14;
++	if (vs_on) {
++		return vs_join();
++	}
+ 	printf("SAILFISH WLAN: joining \"%s\": ch %u (%u MHz) snr %u cap %#x\n", wl_ssid, ch, freq, wl_bss.snr, wl_bss.cap);
+ 	wl_eapol_len = 0;
+ 	wl_step("connect");
+@@ -3647,10 +3662,19 @@ wl_requests(void)
+ 	sweet_log_kick();
+ }
+ 
++#include "sagit_wifisim.h"
++
+ static void
+ wl_thread(__unused void *arg, __unused wait_result_t wr_)
+ {
+ 	wl_msleep(20000);       /* after boot: the log thread runs, iOS is up */
++	if (wl_sagit) {                                 /* never the Pixel's registers below */
++		if (!vs_run()) {
++			printf("SAGIT WIFI: no radio\n");
++			(void)sailfish_wlan_iokit_attach(NULL);
++		}
++		thread_terminate(current_thread());
++	}
+ 	bool ok = wl_bringup();
+ 	printf("SAILFISH WLAN: stage 1 %s\n", ok ? "done: QCA6174 on PCIe" : "FAILED");
+ 	if (ok) {
+@@ -3685,11 +3709,16 @@ sailfish_wlan_init(void)
+ {
+ 	int on = 0;
+ 	thread_t thread;
+-	(void)PE_parse_boot_argn("sailfishwlan", &on, sizeof(on));
++	int sagit = 0;
++	(void)PE_parse_boot_argn("sagit_wlan", &sagit, sizeof(sagit));
++	wl_sagit = sagit == 1;
++	if (!wl_sagit) {
++		(void)PE_parse_boot_argn("sailfishwlan", &on, sizeof(on));
++	}
+ 	(void)PE_parse_boot_argn("sailfishssid", wl_ssid, sizeof(wl_ssid));
+ 	(void)PE_parse_boot_argn("sailfishpsk", wl_psk, sizeof(wl_psk));
+ 	(void)PE_parse_boot_argn("sailfishdrop", &wl_drop_test, sizeof(wl_drop_test));
+-	if (!on) {
++	if (!on && !wl_sagit) {
+ 		return;
+ 	}
+ 	wl_ifq_lock = lck_mtx_alloc_init(lck_grp_alloc_init("sailfish_wlan", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
+diff --git a/iokit/Kernel/arm/SailfishWLAN.cpp b/iokit/Kernel/arm/SailfishWLAN.cpp
+index 18a32de..78be80c 100644
+--- a/iokit/Kernel/arm/SailfishWLAN.cpp
++++ b/iokit/Kernel/arm/SailfishWLAN.cpp
+@@ -124,8 +124,10 @@ static SailfishWLAN *gWLAN;
+ bool
+ SailfishWLAN::start(IOService *provider)
+ {
+-	int on = 0;
+-	if (!PE_parse_boot_argn("sailfishwlan", &on, sizeof(on)) || !on) {
++	int on = 0, sagit = 0;
++	(void)PE_parse_boot_argn("sailfishwlan", &on, sizeof(on));
++	(void)PE_parse_boot_argn("sagit_wlan", &sagit, sizeof(sagit));
++	if (!on && sagit != 1) {
+ 		return false;
+ 	}
+ 	IOLog("SAILFISH WLAN: IOEthernetController start\n");
+-- 
+2.53.0
+
