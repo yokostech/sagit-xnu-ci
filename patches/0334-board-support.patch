@@ -1,0 +1,1395 @@
+From ca1240fc670648fd1464ee6cefb08fe473f23ced Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:39:21 +0100
+Subject: [PATCH] Add an optional overlay journal, off by default
+
+---
+ bsd/dev/sagit_persist.h        | 449 ++++++++++++++++++++
+ bsd/dev/sagit_persist_config.h |  13 +
+ bsd/dev/sagit_persist_core.h   | 756 +++++++++++++++++++++++++++++++++
+ bsd/dev/sweet_ufs.c            |  66 +++
+ pexpert/gen/bootargs.c         |   2 +-
+ 5 files changed, 1285 insertions(+), 1 deletion(-)
+ create mode 100644 bsd/dev/sagit_persist.h
+ create mode 100644 bsd/dev/sagit_persist_config.h
+ create mode 100644 bsd/dev/sagit_persist_core.h
+
+diff --git a/bsd/dev/sagit_persist.h b/bsd/dev/sagit_persist.h
+new file mode 100644
+index 0000000..a75c382
+--- /dev/null
++++ b/bsd/dev/sagit_persist.h
+@@ -0,0 +1,449 @@
++/*
++ * SAGIT persist-journal, kernel glue. Included by sweet_ufs.c after the RAM layer,
++ * and only when SAGIT_PERSIST_JOURNAL is 1 (sagit_persist_config.h). The daily
++ * kernel does not contain any of this.
++ *
++ * Boot arguments (all default 0 = off, nothing read or written):
++ *   sagit_persist=1   live: replay the journal into the RAM overlay at boot; ONE commit at switch-off, after
++ *                     the root is unmounted (sagit_ufs_quiesce), and only if the overlay's HFS+ volume header
++ *                     says "unmounted cleanly". The root has no HFS journal and SWEET has no fsck, so only a
++ *                     cleanly unmounted volume is a state worth keeping.
++ *   sagit_persist=2   dry run: does everything except sending WRITE or SYNCHRONIZE CACHE (replay is reads only,
++ *                     batching, CRCs and log lines happen, a pretend commit every 30 s shows the size, the
++ *                     gate stays shut). The switch-off commit follows the rule of mode 1.
++ *   sagit_persist=3   live as 1, plus a commit every 30 s and an ungated one at switch-off. GUESS, owner's own
++ *                     decision: a snapshot taken while iOS is writing can hold a half-updated catalog, and nothing
++ *                     repairs it. Periodic commits stop by themselves when the log is over half full.
++ *   sagit_persist_forget=1 (with sagit_persist=1) zero the two header blocks and nothing else, then
++ *                     stay RAM only for this boot. Remove the argument afterwards.
++ *
++ * Writes go only into the 1 GiB area at userdata block 0x600000 (24 GiB). The root (the first 16 GiB) is
++ * never written. su.writable stays false and ufs_write_blocks() is not used: writes need su.jopen, which is
++ * armed only after every check below passed, and the device gate (sweet_ufs.c) decodes each request again.
++ * Any doubt means RAM only, the same as today.
++ *
++ * Part of the XNU port, APSL 2.0 (new code).
++ */
++#define SJ_PART_FIRST   0x29c000ull             /* userdata, the phone's own GPT (2026-12-03) */
++#define SJ_PART_BLOCKS  0xaa20ebull             /* 0xAA20EB000 bytes */
++#define SJ_PERIOD_SECS  30
++
++enum { SJ_OFF = 0, SJ_RAMONLY, SJ_READY };
++
++static struct {
++	int mode, state;
++	char why[56];
++	struct sp sp;
++	struct sp_ops ops;
++	uint32_t *bits;                         /* dirty (and, during the scan, "seen") bit per root block */
++	uint32_t bit_words, dirty, cap;
++	uint32_t *dblk, *dcrc, *ablk, *acrc;    /* batch lists, cap entries each */
++	bool replaying, periodic_off;
++	uint32_t skipped_unclean;
++	uint64_t outside, last_ms, replayed, dry_writes;
++	uint32_t rnd;
++} jp;
++
++static uint64_t
++sj_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000ull;
++}
++
++static bool
++sj_volume_clean(void)
++{
++	/* The HFS+ volume header lives at byte 1024 of partition block 0; attributes at +4, bit 0x100 = unmounted cleanly. */
++	uint32_t at;
++	const uint8_t *p = sagit_ram_find(0, &at);
++	if (p == NULL) {
++		return true;            /* never written: still the root as flashed, which is clean (checked at boot) */
++	}
++	uint32_t attr = (uint32_t)p[1028] << 24 | (uint32_t)p[1029] << 16 | (uint32_t)p[1030] << 8 | p[1031];
++	return (attr & 0x100u) != 0;
++}
++
++static void
++sj_stop(const char *why)
++{
++	jp.state = SJ_RAMONLY;
++	su.jopen = false;
++	strlcpy(jp.why, why, sizeof(jp.why));
++	printf("SAGIT PERSIST: RAM ONLY: %s\n", why);
++}
++
++/* ---- ops, all called with sweet_ufs_lock held ---- */
++static int
++sj_rd(__unused void *c, uint32_t rel, uint32_t n)
++{
++	if (n == 0 || n > SP_CHUNK_MAX || rel >= SP_AREA_BLOCKS || n > SP_AREA_BLOCKS - rel) {
++		return EINVAL;
++	}
++	return ufs_read_blocks(su.first_block + SP_AREA_START + rel, n);
++}
++
++static int
++sj_wr(__unused void *c, uint32_t rel, uint32_t n)
++{
++	if (jp.mode == 2) {
++		jp.dry_writes++;
++		return 0;
++	}
++	if (n == 0 || n > SP_CHUNK_MAX || rel >= SP_AREA_BLOCKS || n > SP_AREA_BLOCKS - rel) {
++		return EINVAL;
++	}
++	return ufs_journal_write(su.first_block + SP_AREA_START + rel, n);
++}
++
++static int
++sj_sync(__unused void *c)
++{
++	return jp.mode == 2 ? 0 : ufs_sync_cache();
++}
++
++static const uint8_t *
++sj_page(__unused void *c, uint32_t blk)
++{
++	uint32_t at;
++	return su.ram_used ? sagit_ram_find(blk, &at) : NULL;
++}
++
++static int
++sj_apply(__unused void *c, uint32_t blk, const uint8_t *data)
++{
++	return sagit_ram_write((uint64_t)blk * UFS_BLOCK, data, UFS_BLOCK);
++}
++
++static int
++sj_unique(__unused void *c, uint32_t blk)
++{
++	uint32_t w = blk >> 5, m = 1u << (blk & 31);
++	if (w >= jp.bit_words || (jp.bits[w] & m)) {
++		return 0;
++	}
++	jp.bits[w] |= m;
++	return 1;
++}
++
++static uint32_t
++sj_rand(__unused void *c)
++{
++	uint64_t t = mach_absolute_time();
++	jp.rnd = jp.rnd * 1664525u + 1013904223u + (uint32_t)t + (uint32_t)(t >> 32);
++	return jp.rnd ^ (uint32_t)(t * 2654435761u);
++}
++
++static int
++sj_all(__unused void *c, struct sp_batch *b)
++{
++	b->n = 0;
++	for (uint32_t i = 0; i <= su.ram_mask; i++) {
++		if (su.ram_key[i] == 0) {
++			continue;
++		}
++		if (b->n >= jp.cap) {
++			return SP_E_TOOBIG;
++		}
++		b->blk[b->n++] = su.ram_key[i] - 1;
++	}
++	return SP_OK;
++}
++
++/* Called under the lock from sagit_ram_write for every stored block. */
++static void
++sagit_persist_mark(uint64_t block)
++{
++	if (jp.bits == NULL || jp.replaying || jp.state != SJ_READY) {
++		return;
++	}
++	if (block >= jp.sp.root_limit) {
++		jp.outside++;           /* beyond the HFS volume (for example the sweetlog tail): never journaled */
++		return;
++	}
++	uint32_t w = (uint32_t)block >> 5, m = 1u << (block & 31);
++	if (!(jp.bits[w] & m)) {
++		jp.bits[w] |= m;
++		jp.dirty++;
++	}
++}
++
++/* Order-independent fingerprint of whatever the overlay already holds (sagit_state=1 seeds it from the boot image). */
++static uint32_t
++sj_seed_fp(void)
++{
++	uint32_t sum = 0, n = 0;
++	for (uint32_t i = 0; su.ram_used && i <= su.ram_mask; i++) {
++		if (su.ram_key[i]) {
++			sum += (su.ram_key[i] * 0x9e3779b1u) ^ sp_crc32c(0, su.ram + (uint64_t)su.ram_slot[i] * UFS_BLOCK, UFS_BLOCK);
++			n++;
++		}
++	}
++	return sum ^ (n * 0x85ebca6bu);
++}
++
++/* One commit. Called with sweet_ufs_lock held. */
++static void
++sj_commit_locked(const char *why, bool periodic)
++{
++	if (jp.state != SJ_READY || jp.dirty == 0) {
++		return;
++	}
++	if (periodic && (jp.mode == 1 || jp.periodic_off)) {
++		return;
++	}
++	if (!periodic && jp.mode != 3 && !sj_volume_clean()) {
++		jp.skipped_unclean++;
++		printf("SAGIT PERSIST: %s: the volume is not marked cleanly unmounted, nothing saved (journal stays at seq %u)\n",
++		    why, jp.sp.last_seq);
++		return;
++	}
++	struct sp_batch d = { jp.dblk, jp.dcrc, 0 }, a = { jp.ablk, jp.acrc, 0 };
++	uint32_t seq0 = jp.sp.last_seq, comp0 = jp.sp.compactions;
++	uint64_t t0 = sj_ms();
++	int r;
++
++	if (jp.dirty > jp.cap) {
++		r = sj_all(NULL, &a);
++		if (r == SP_OK) {
++			r = jp.sp.hdr_valid ? sp_compact(&jp.sp, &jp.ops, &a) : sp_commit(&jp.sp, &jp.ops, &a);
++		}
++	} else {
++		for (uint32_t w = 0; w < jp.bit_words && d.n < jp.dirty; w++) {
++			uint32_t v = jp.bits[w];
++			while (v) {
++				uint32_t bit = (uint32_t)__builtin_ctz(v);
++				v &= v - 1;
++				if (d.n < jp.cap) {
++					d.blk[d.n++] = (w << 5) | bit;
++				}
++			}
++		}
++		r = sp_flush(&jp.sp, &jp.ops, &d, &a);
++	}
++	if (r == SP_OK) {
++		memset(jp.bits, 0, (size_t)jp.bit_words * 4);
++		jp.dirty = 0;
++		jp.last_ms = sj_ms();
++		if (jp.sp.tail > jp.sp.region_blocks / 2 && !jp.periodic_off) {
++			jp.periodic_off = true;         /* big log: no more periodic rewrites, only the switch-off commit */
++			printf("SAGIT PERSIST: log is over half full, periodic commits stop; the switch-off commit remains\n");
++		}
++		printf("SAGIT PERSIST: %s%s: seq %u..%u%s, %llu blocks so far, %llu ms\n", jp.mode == 2 ? "DRY RUN, nothing sent, " : "",
++		    why, seq0 + 1, jp.sp.last_seq, jp.sp.compactions != comp0 ? " (compacted)" : "",
++		    jp.sp.blocks_written, sj_ms() - t0);
++	} else if (r == SP_E_TOOBIG || r == SP_E_FULL) {
++		sj_stop("journal area full, the overlay is bigger than one region");
++	} else {
++		printf("SAGIT PERSIST: commit failed (%d), device errors %u\n", r, jp.sp.errors);
++		sj_stop("a journal write failed, no more writes this boot");
++	}
++}
++
++static void
++sj_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		(void)tsleep(&jp, PZERO, "persist", hz * SJ_PERIOD_SECS);
++		lck_mtx_lock(&sweet_ufs_lock);
++		sj_commit_locked("periodic", true);
++		lck_mtx_unlock(&sweet_ufs_lock);
++	}
++}
++
++/* sagit_ufs_quiesce, sweet_ufs_lock already taken and never released: nothing else can write, the overlay is final. */
++static void
++sagit_persist_shutdown_locked(void)
++{
++	if (jp.state == SJ_READY) {
++		sj_commit_locked("shutdown", false);
++		su.jopen = false;
++	}
++}
++
++/* Overlay row (hook in sweet_perf.c): "JRN L seq 12 3.2M age 31s err 0 dirty 17". Empty when off. */
++void sagit_persist_line(char *out, uint64_t ms);
++void
++sagit_persist_line(char *out, uint64_t ms)
++{
++	(void)ms;
++	if (jp.mode == 0) {
++		out[0] = 0;
++		return;
++	}
++	char m = jp.state == SJ_RAMONLY ? 'R' : jp.mode == 2 ? 'D' : jp.mode == 3 ? 'P' : 'L';
++	uint64_t kib = jp.sp.blocks_written * 4;
++	uint64_t age = jp.last_ms ? (sj_ms() - jp.last_ms) / 1000 : 0;
++	snprintf(out, 68, "JRN %c seq %u %u.%uM age %llus err %u dirty %u rep %llu", m, jp.sp.last_seq,
++	    (unsigned)(kib >> 10), (unsigned)((kib & 1023) * 10 >> 10), age, jp.sp.errors, jp.dirty, jp.replayed);
++}
++
++static bool
++sj_geometry_ok(const char *want, uint32_t *root_limit, uint32_t *root_fp)
++{
++	if (!su.ram || su.writable || su.lun != 0 || strcmp(want, "userdata") != 0) {
++		sj_stop("needs ufsram and the userdata root on LUN 0");
++		return false;
++	}
++	if (su.first_block != SJ_PART_FIRST || su.nblocks != SJ_PART_BLOCKS ||
++	    (uint64_t)SP_AREA_START + 2ull * SP_AREA_BLOCKS > su.nblocks) {
++		sj_stop("the partition table is not the one of 2026-12-03");
++		return false;
++	}
++	/* The whole GPT, read through this driver: header and entry CRCs (as the old p1 fence demanded). */
++	if (sagit_ufs_check_gpt() != 0) {
++		sj_stop("the partition table does not check out (CRC)");
++		return false;
++	}
++	/* The root's own HFS+ volume header, read from the device (never through the overlay). */
++	if (ufs_read_blocks(su.first_block, 1) != 0) {
++		sj_stop("cannot read the root's volume header");
++		return false;
++	}
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE), *vh = b + 1024;
++	uint32_t sig = (uint32_t)vh[0] << 8 | vh[1];
++	uint32_t bsz = (uint32_t)vh[40] << 24 | (uint32_t)vh[41] << 16 | (uint32_t)vh[42] << 8 | vh[43];
++	uint32_t total = (uint32_t)vh[44] << 24 | (uint32_t)vh[45] << 16 | (uint32_t)vh[46] << 8 | vh[47];
++	if ((sig != 0x482b && sig != 0x4858) || bsz < 512 || bsz > (1u << 20) || (bsz & (bsz - 1)) || total == 0) {
++		sj_stop("the root is not a plain HFS+ volume");
++		return false;
++	}
++	uint64_t bytes = (uint64_t)bsz * total;
++	if (bytes % UFS_BLOCK || bytes > (uint64_t)SP_AREA_START * UFS_BLOCK || bytes < (1ull << 20)) {
++		sj_stop("the HFS+ volume does not end below the journal area");
++		return false;
++	}
++	*root_limit = (uint32_t)(bytes / UFS_BLOCK);
++	uint32_t fp = sp_crc32c(0, b, UFS_BLOCK);
++	fp = sp_crc32c(fp, &su.first_block, sizeof(su.first_block));
++	*root_fp = sp_crc32c(fp, &su.nblocks, sizeof(su.nblocks));
++	return true;
++}
++
++/* Boot-time: checks, replay into the overlay, then arm. Called from sweet_ufs_init, before su.ready. */
++static void
++sagit_persist_init(const char *want)
++{
++	unsigned mode = 0, forget = 0;
++
++	(void)PE_parse_boot_argn("sagit_persist", &mode, sizeof(mode));
++	(void)PE_parse_boot_argn("sagit_persist_forget", &forget, sizeof(forget));
++	if (mode == 0 || mode > 3) {
++		return;
++	}
++	jp.mode = (int)mode;
++	jp.state = SJ_OFF;
++	jp.rnd = (uint32_t)mach_absolute_time();
++	printf("SAGIT PERSIST: mode %u (%s)\n", mode, mode == 2 ? "dry run, nothing is written" : mode == 3 ? "live, also every 30 s (GUESS: may keep a half-written state)" : "live, one commit at a clean switch-off");
++
++	lck_mtx_lock(&sweet_ufs_lock);
++	uint32_t root_limit = 0, root_fp = 0;
++	if (!sj_geometry_ok(want, &root_limit, &root_fp)) {
++		goto out;
++	}
++	jp.bit_words = (root_limit + 31) / 32;
++	uint32_t region = (SP_AREA_BLOCKS - SP_HDR_BLOCKS) / 2;
++	jp.cap = region;
++	vm_offset_t mem = 0;
++	vm_size_t bytes = round_page((vm_size_t)jp.bit_words * 4 + (vm_size_t)region * 4 * 4);
++	if (kmem_alloc(kernel_map, &mem, bytes, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		sj_stop("no memory for the journal tables");
++		goto out;
++	}
++	jp.bits = (uint32_t *)mem;
++	jp.dblk = jp.bits + jp.bit_words;
++	jp.dcrc = jp.dblk + region;
++	jp.ablk = jp.dcrc + region;
++	jp.acrc = jp.ablk + region;
++
++	memset(&jp.ops, 0, sizeof(jp.ops));
++	jp.ops.buf = (uint8_t *)(su.dma + DMA_BOUNCE);
++	jp.ops.chunk_blocks = SP_CHUNK_MAX;
++	jp.ops.rd = sj_rd;
++	jp.ops.wr = sj_wr;
++	jp.ops.sync = sj_sync;
++	jp.ops.page = sj_page;
++	jp.ops.apply = sj_apply;
++	jp.ops.unique = sj_unique;
++	jp.ops.rand32 = sj_rand;
++	jp.ops.collect_all = sj_all;
++	sp_init(&jp.sp, SP_AREA_BLOCKS, root_fp, sj_seed_fp(), root_limit);
++	jp.sp.dry = (mode == 2);
++	su.jfirst = su.first_block + SP_AREA_START;
++	su.jend = su.jfirst + SP_AREA_BLOCKS;
++	printf("SAGIT PERSIST: root volume %u MiB (HFS+), journal area partition blocks 0x%x..0x%x, root fp %08x seed fp %08x\n",
++	    root_limit >> 8, SP_AREA_START, SP_AREA_START + SP_AREA_BLOCKS - 1, root_fp, jp.sp.seed_fp);
++
++	if (forget) {
++		if (mode != 1) {
++			sj_stop("forget needs sagit_persist=1; nothing was written");
++			goto out;
++		}
++		su.jopen = true;
++		int r = sp_forget(&jp.sp, &jp.ops);
++		sj_stop(r == 0 ? "journal forgotten (both headers zeroed); remove sagit_persist_forget" : "forget failed");
++		printf("SAGIT PERSIST: forget result %d\n", r);
++		goto out;
++	}
++
++	int k = sp_open(&jp.sp, &jp.ops);
++	if (k < 0) {
++		sj_stop("cannot read the journal headers");
++		goto out;
++	}
++	if (k == SP_OPEN_FOREIGN) {
++		sj_stop("the journal belongs to another root or state: boot with sagit_persist_forget=1 to wipe it");
++		goto out;
++	}
++	if (k == SP_OPEN_FOUND) {
++		int r = sp_replay(&jp.sp, &jp.ops, 0);
++		uint32_t free_slots = ram_wired - su.ram_used + su.ram_nfree;
++		memset(jp.bits, 0, (size_t)jp.bit_words * 4);
++		if (r != 0) {
++			sj_stop("reading the journal failed");
++			goto out;
++		}
++		printf("SAGIT PERSIST: journal holds %u committed batches (seq %u..%u), %u distinct blocks, overlay has room for %u%s\n",
++		    jp.sp.scan_batches, jp.sp.first_seq, jp.sp.scan_last_seq, jp.sp.scan_unique, free_slots,
++		    jp.sp.short_replays ? ", HEADER NAMED NEWER BATCHES THAN THE DEVICE HOLDS" : "");
++		if (jp.sp.scan_unique > free_slots && ram_wired < su.ram_max) {
++			/* Elastic overlay: the worker thread has not started, so grow it here, once, before the replay. */
++			uint32_t add = MIN(su.ram_max - ram_wired, ((jp.sp.scan_unique - free_slots) + RAM_STEP - 1) / RAM_STEP * RAM_STEP);
++			if (ram_grow(ram_wired, add)) {
++				ram_wired += add;
++				free_slots = ram_wired - su.ram_used + su.ram_nfree;
++			}
++		}
++		if (jp.sp.scan_unique > free_slots) {
++			sj_stop("the journal is bigger than the overlay");
++			goto out;
++		}
++		jp.replaying = true;
++		r = sp_replay(&jp.sp, &jp.ops, 1);
++		jp.replaying = false;
++		ram_waking = false;
++		if (r != 0) {
++			/* Drop what was loaded: all or nothing. */
++			bzero(su.ram_key, (size_t)(su.ram_mask + 1) * sizeof(uint32_t));
++			su.ram_used = 0;
++			su.ram_nfree = 0;
++			sj_stop("replay failed half way, the overlay was emptied");
++			goto out;
++		}
++		jp.replayed = jp.sp.scan_unique;
++		sp_resume(&jp.sp);
++	} else {
++		printf("SAGIT PERSIST: no journal yet (fresh area), nothing replayed\n");
++	}
++	jp.state = SJ_READY;
++	strlcpy(jp.why, "ok", sizeof(jp.why));
++	su.jopen = (mode != 2);
++	thread_t t;
++	if (mode >= 2 && kernel_thread_start(sj_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++	printf("SAGIT PERSIST: ready, writes %s\n", mode == 2 ? "OFF (dry run)" : "armed inside the journal area only");
++out:
++	lck_mtx_unlock(&sweet_ufs_lock);
++}
+diff --git a/bsd/dev/sagit_persist_config.h b/bsd/dev/sagit_persist_config.h
+new file mode 100644
+index 0000000..0ded89b
+--- /dev/null
++++ b/bsd/dev/sagit_persist_config.h
+@@ -0,0 +1,13 @@
++/*
++ * SAGIT persist-journal switch. The daily kernel leaves it at 0: no code that
++ * can send a WRITE or SYNCHRONIZE CACHE to the UFS device is compiled in
++ * (sweet_ufs.c keeps SAGIT_UFS_WRITE_BLOCK and its gate refuses everything but
++ * TEST UNIT READY and READ(10)). The persist kernel is built from a tree where
++ * the one line below reads 1 (fast1-20261218/persist-journal/enable-persist.patch)
++ * or with -DSAGIT_PERSIST_JOURNAL=1.
++ *
++ * Part of the XNU port. APSL 2.0 as the files that include it.
++ */
++#ifndef SAGIT_PERSIST_JOURNAL
++#define SAGIT_PERSIST_JOURNAL 1
++#endif
+diff --git a/bsd/dev/sagit_persist_core.h b/bsd/dev/sagit_persist_core.h
+new file mode 100644
+index 0000000..61698ab
+--- /dev/null
++++ b/bsd/dev/sagit_persist_core.h
+@@ -0,0 +1,756 @@
++/*
++ * SAGIT persist-journal, core. No kernel dependency (host tests compile this
++ * very file). Needs uint8_t/uint32_t/uint64_t, size_t, memcpy, memset.
++ *
++ * What it is: a journal of 4 KiB root blocks inside a fixed 1 GiB area of
++ * "userdata" far behind the iOS root. The root itself is never written.
++ *
++ *   area block 0, 1      header A / header B (alternate, newest valid "gen" wins)
++ *   area block 2 ...     region 0, then region 1 (region_blocks each)
++ *
++ * A region is a chain of batches, each laid out in 4 KiB blocks:
++ *   [descriptor 0..D-1][data blocks 0..n-1][commit]
++ * A descriptor lists up to 504 {root block, CRC32C of its data}. The commit
++ * carries the batch CRC (over the descriptor CRCs), the sequence number, the
++ * epoch and the CRC chain (the previous commit's CRC; the first batch of a
++ * region starts from a seed of epoch + root fingerprints). A batch counts only
++ * if every block checks and the commit checks. Replay walks from the start of
++ * the region the newest valid header names, stops at the first bad block, and
++ * applies batches only to the RAM overlay (apply callback), never to the root.
++ *
++ * Write order of one commit: descriptors+data, SYNC, commit, SYNC, header (the
++ * slot that is not current), SYNC. Compaction writes every live block into the
++ * other region as one batch, then flips the header to it; the old region is
++ * untouched until then. Any I/O error stops all further writes (sp->failed).
++ *
++ * Part of the XNU port, APSL 2.0 (new code, no third-party source).
++ */
++#ifndef SAGIT_PERSIST_CORE_H
++#define SAGIT_PERSIST_CORE_H
++
++#define SP_BLK          4096u
++#define SP_DESC_MAX     504u
++#define SP_VERSION      1u
++#define SP_MAGIC_H      0x53474a48u     /* "HJGS" in memory order */
++#define SP_MAGIC_D      0x53474a44u
++#define SP_MAGIC_C      0x53474a43u
++#define SP_HDR_BLOCKS   2u
++/* Production geometry: 1 GiB at partition block 24 GiB / 4 KiB. */
++#define SP_AREA_START   6291456u
++#define SP_AREA_BLOCKS  262144u
++#define SP_CHUNK_MAX    256u
++
++#define SP_OK           0
++#define SP_E_IO         (-1)
++#define SP_E_FULL       (-2)            /* the batch does not fit the region */
++#define SP_E_TOOBIG     (-3)
++#define SP_E_FENCE      (-4)
++#define SP_E_BAD        (-5)
++#define SP_E_STATE      (-6)
++
++#define SP_OPEN_FRESH   0
++#define SP_OPEN_FOUND   1
++#define SP_OPEN_FOREIGN 2
++
++struct sp_batch {
++	uint32_t *blk;          /* root blocks, filtered in place by sp_filter() */
++	uint32_t *crc;          /* scratch, same size */
++	uint32_t n;
++};
++
++struct sp_ops {
++	void *ctx;
++	uint8_t *buf;           /* chunk_blocks * 4096 bytes, owned by the ops (the DMA bounce in the kernel) */
++	uint32_t chunk_blocks;  /* 1..SP_CHUNK_MAX */
++	int (*rd)(void *ctx, uint32_t rel, uint32_t n);          /* area blocks -> buf */
++	int (*wr)(void *ctx, uint32_t rel, uint32_t n);          /* buf -> area blocks */
++	int (*sync)(void *ctx);                                  /* SYNCHRONIZE CACHE */
++	const uint8_t *(*page)(void *ctx, uint32_t root_blk);    /* current overlay copy or NULL */
++	int (*apply)(void *ctx, uint32_t root_blk, const uint8_t *data);   /* into the overlay, 0 or error */
++	int (*unique)(void *ctx, uint32_t root_blk);             /* 1 the first time a block is seen in a scan */
++	uint32_t (*rand32)(void *ctx);
++	int (*collect_all)(void *ctx, struct sp_batch *b);       /* every block in the overlay, b->blk has room for region_blocks */
++};
++
++struct sp {
++	uint32_t area_blocks, region_blocks, root_fp, seed_fp, root_limit;
++	uint32_t gen, epoch, region, first_seq, last_seq, tail, chain, hdr_last_seq;
++	uint32_t next_slot;
++	int hdr_valid, failed, dry;     /* dry: nothing reaches the device, so nothing can be read back */
++	uint32_t scan_batches, scan_tail, scan_last_seq, scan_chain, scan_unique, scan_stop;
++	uint32_t commits, compactions, errors, headers, short_replays, verify_fails;
++	uint64_t blocks_written;
++	uint32_t ent[2 * SP_DESC_MAX];
++};
++
++/* ---- CRC32C (Castagnoli), table built on first use ---- */
++static uint32_t sp_tab[256];
++static int sp_tab_ready;
++
++static uint32_t
++sp_crc32c(uint32_t crc, const void *p, size_t n)
++{
++	const uint8_t *b = (const uint8_t *)p;
++	if (!sp_tab_ready) {
++		for (uint32_t i = 0; i < 256; i++) {
++			uint32_t c = i;
++			for (int k = 0; k < 8; k++) {
++				c = (c & 1) ? (c >> 1) ^ 0x82f63b78u : c >> 1;
++			}
++			sp_tab[i] = c;
++		}
++		sp_tab_ready = 1;
++	}
++	crc = ~crc;
++	while (n--) {
++		crc = sp_tab[(crc ^ *b++) & 0xff] ^ (crc >> 8);
++	}
++	return ~crc;
++}
++
++/* ---- block field helpers (little endian words, no struct packing) ---- */
++static inline uint32_t
++sp_get(const uint8_t *b, unsigned w)
++{
++	return (uint32_t)b[4 * w] | (uint32_t)b[4 * w + 1] << 8 | (uint32_t)b[4 * w + 2] << 16 | (uint32_t)b[4 * w + 3] << 24;
++}
++
++static inline void
++sp_put(uint8_t *b, unsigned w, uint32_t v)
++{
++	b[4 * w] = (uint8_t)v;
++	b[4 * w + 1] = (uint8_t)(v >> 8);
++	b[4 * w + 2] = (uint8_t)(v >> 16);
++	b[4 * w + 3] = (uint8_t)(v >> 24);
++}
++
++/* The CRC word of a block is `w`; the CRC is taken with that word zero. */
++static void
++sp_seal(uint8_t *b, unsigned w)
++{
++	sp_put(b, w, 0);
++	sp_put(b, w, sp_crc32c(0, b, SP_BLK));
++}
++
++static int
++sp_sealed(uint8_t *b, unsigned w)
++{
++	uint32_t was = sp_get(b, w);
++	sp_put(b, w, 0);
++	uint32_t c = sp_crc32c(0, b, SP_BLK);
++	sp_put(b, w, was);
++	return c == was;
++}
++
++static uint32_t
++sp_seed(const struct sp *sp, uint32_t epoch)
++{
++	uint32_t v[3] = { epoch, sp->root_fp, sp->seed_fp };
++	uint8_t raw[12];
++	for (unsigned i = 0; i < 3; i++) {
++		sp_put(raw, i, v[i]);
++	}
++	return sp_crc32c(0x4a53u, raw, sizeof(raw));
++}
++
++static inline uint32_t
++sp_region_start(const struct sp *sp, uint32_t r)
++{
++	return SP_HDR_BLOCKS + r * sp->region_blocks;
++}
++
++static void
++sp_init(struct sp *sp, uint32_t area_blocks, uint32_t root_fp, uint32_t seed_fp, uint32_t root_limit)
++{
++	memset(sp, 0, sizeof(*sp));
++	sp->area_blocks = area_blocks;
++	sp->region_blocks = (area_blocks - SP_HDR_BLOCKS) / 2;
++	sp->root_fp = root_fp;
++	sp->seed_fp = seed_fp;
++	sp->root_limit = root_limit;
++}
++
++/* ---- the range fence, in area-relative blocks. Everything that touches the device goes through these two. ---- */
++static int
++sp_win_ok(uint32_t lo, uint32_t hi, uint32_t rel, uint32_t n)
++{
++	return n != 0 && rel >= lo && rel < hi && n <= hi - rel;
++}
++
++static int
++sp_wr(struct sp *sp, const struct sp_ops *o, uint32_t lo, uint32_t hi, uint32_t rel, uint32_t n)
++{
++	if (sp->failed) {
++		return SP_E_STATE;
++	}
++	if (hi > sp->area_blocks || n > o->chunk_blocks || !sp_win_ok(lo, hi, rel, n)) {
++		sp->errors++;
++		sp->failed = 1;
++		return SP_E_FENCE;
++	}
++	if (o->wr(o->ctx, rel, n) != 0) {
++		sp->errors++;
++		sp->failed = 1;
++		return SP_E_IO;
++	}
++	return SP_OK;
++}
++
++static int
++sp_sync(struct sp *sp, const struct sp_ops *o)
++{
++	if (sp->failed) {
++		return SP_E_STATE;
++	}
++	if (o->sync(o->ctx) != 0) {
++		sp->errors++;
++		sp->failed = 1;
++		return SP_E_IO;
++	}
++	return SP_OK;
++}
++
++static int
++sp_rd(const struct sp *sp, const struct sp_ops *o, uint32_t rel, uint32_t n)
++{
++	if (n > o->chunk_blocks || !sp_win_ok(0, sp->area_blocks, rel, n)) {
++		return SP_E_FENCE;
++	}
++	return o->rd(o->ctx, rel, n) ? SP_E_IO : SP_OK;
++}
++
++/* ---- headers ---- */
++static void
++sp_hdr_make(const struct sp *sp, uint8_t *b, uint32_t gen, uint32_t epoch, uint32_t region,
++    uint32_t first_seq, uint32_t last_seq, uint32_t tail, uint32_t chain)
++{
++	memset(b, 0, SP_BLK);
++	sp_put(b, 0, SP_MAGIC_H);
++	sp_put(b, 1, SP_VERSION);
++	sp_put(b, 2, gen);
++	sp_put(b, 3, epoch);
++	sp_put(b, 4, region);
++	sp_put(b, 5, first_seq);
++	sp_put(b, 6, last_seq);
++	sp_put(b, 7, tail);
++	sp_put(b, 8, chain);
++	sp_put(b, 9, sp->root_fp);
++	sp_put(b, 10, sp->seed_fp);
++	sp_put(b, 11, sp->area_blocks);
++	sp_put(b, 12, sp->root_limit);
++	sp_seal(b, 15);
++}
++
++/* 0 invalid, 1 valid for this root, 2 valid but made for another root or geometry */
++static int
++sp_hdr_check(const struct sp *sp, uint8_t *b)
++{
++	if (sp_get(b, 0) != SP_MAGIC_H || sp_get(b, 1) != SP_VERSION || !sp_sealed(b, 15)) {
++		return 0;
++	}
++	if (sp_get(b, 2) == 0 || sp_get(b, 4) > 1 || sp_get(b, 5) == 0 || sp_get(b, 7) > sp->region_blocks ||
++	    sp_get(b, 6) < sp_get(b, 5)) {
++		return 0;
++	}
++	if (sp_get(b, 9) != sp->root_fp || sp_get(b, 10) != sp->seed_fp || sp_get(b, 11) != sp->area_blocks ||
++	    sp_get(b, 12) != sp->root_limit) {
++		return 2;
++	}
++	return 1;
++}
++
++static int
++sp_hdr_write(struct sp *sp, const struct sp_ops *o, uint32_t epoch, uint32_t region,
++    uint32_t first_seq, uint32_t last_seq, uint32_t tail, uint32_t chain)
++{
++	sp_hdr_make(sp, o->buf, sp->gen + 1, epoch, region, first_seq, last_seq, tail, chain);
++	uint32_t want = sp_crc32c(0, o->buf, SP_BLK);
++	int r = sp_wr(sp, o, 0, SP_HDR_BLOCKS, sp->next_slot, 1);
++	if (r == SP_OK) {
++		r = sp_sync(sp, o);
++	}
++	if (r == SP_OK && !sp->dry) {
++		r = sp_rd(sp, o, sp->next_slot, 1);
++		if (r != SP_OK || sp_crc32c(0, o->buf, SP_BLK) != want) {
++			sp->verify_fails++;
++			sp->errors++;
++			sp->failed = 1;
++			r = SP_E_IO;
++		}
++	}
++	if (r != SP_OK) {
++		return r;
++	}
++	sp->gen++;
++	sp->next_slot ^= 1;
++	sp->headers++;
++	sp->hdr_valid = 1;
++	sp->epoch = epoch;
++	sp->region = region;
++	sp->first_seq = first_seq;
++	sp->last_seq = last_seq;
++	sp->tail = tail;
++	sp->chain = chain;
++	sp->hdr_last_seq = last_seq;
++	return SP_OK;
++}
++
++/* Read both headers. Fresh area: sets up an empty journal state in memory, writes nothing. */
++static int
++sp_open(struct sp *sp, const struct sp_ops *o)
++{
++	uint32_t best_gen = 0;
++	int best = -1, kind = 0, seen = 0;
++
++	for (uint32_t slot = 0; slot < SP_HDR_BLOCKS; slot++) {
++		int r = sp_rd(sp, o, slot, 1);
++		if (r != SP_OK) {
++			return r;
++		}
++		int k = sp_hdr_check(sp, o->buf);
++		if (!k) {
++			continue;
++		}
++		uint32_t g = sp_get(o->buf, 2);
++		if (!seen || (int32_t)(g - best_gen) > 0) {
++			seen = 1;
++			best_gen = g;
++			best = (int)slot;
++			kind = k;
++			if (k == 1) {
++				sp->gen = g;
++				sp->epoch = sp_get(o->buf, 3);
++				sp->region = sp_get(o->buf, 4);
++				sp->first_seq = sp_get(o->buf, 5);
++				sp->hdr_last_seq = sp_get(o->buf, 6);
++				sp->tail = sp_get(o->buf, 7);
++				sp->chain = sp_get(o->buf, 8);
++			}
++		}
++	}
++	if (!seen) {
++		uint32_t e = o->rand32(o->ctx) | 1u;
++		sp->gen = 0;
++		sp->epoch = e;
++		sp->region = 0;
++		sp->first_seq = 1;
++		sp->last_seq = 0;
++		sp->hdr_last_seq = 0;
++		sp->tail = 0;
++		sp->chain = sp_seed(sp, e);
++		sp->next_slot = 0;
++		sp->hdr_valid = 0;
++		return SP_OPEN_FRESH;
++	}
++	if (kind == 2) {
++		return SP_OPEN_FOREIGN;
++	}
++	sp->next_slot = (uint32_t)best ^ 1u;
++	sp->hdr_valid = 1;
++	return SP_OPEN_FOUND;
++}
++
++/* ---- batch walking: scan (apply = 0) and replay (apply = 1) ---- */
++static uint32_t
++sp_ndesc(uint32_t n)
++{
++	return (n + SP_DESC_MAX - 1) / SP_DESC_MAX;
++}
++
++/* 1 batch ok (total/chain set), 0 no valid batch here, <0 I/O error */
++static int
++sp_walk_batch(struct sp *sp, const struct sp_ops *o, int apply, uint32_t region, uint32_t epoch, uint32_t pos,
++    uint32_t seq, uint32_t chain_in, uint32_t *total, uint32_t *chain_out)
++{
++	uint8_t *b = o->buf;
++	uint32_t rs = sp_region_start(sp, region), D = 0, nrec = 0, bc = 0;
++	int r;
++
++	if (pos > sp->region_blocks || sp->region_blocks - pos < 3) {
++		return 0;
++	}
++	for (uint32_t d = 0; d == 0 || d < D; d++) {
++		r = sp_rd(sp, o, rs + pos + d, 1);
++		if (r != SP_OK) {
++			return r;
++		}
++		if (sp_get(b, 0) != SP_MAGIC_D || !sp_sealed(b, 8) || sp_get(b, 1) != epoch ||
++		    sp_get(b, 2) != seq || sp_get(b, 3) != chain_in || sp_get(b, 5) != d) {
++			return 0;
++		}
++		if (d == 0) {
++			nrec = sp_get(b, 4);
++			D = sp_get(b, 6);
++			if (nrec == 0 || nrec > sp->region_blocks || D != sp_ndesc(nrec) ||
++			    sp->region_blocks - pos < D + nrec + 1) {
++				return 0;
++			}
++		} else if (sp_get(b, 4) != nrec || sp_get(b, 6) != D) {
++			return 0;
++		}
++		uint32_t nent = sp_get(b, 7), want = (d + 1 < D) ? SP_DESC_MAX : nrec - SP_DESC_MAX * (D - 1);
++		if (nent != want) {
++			return 0;
++		}
++		bc = sp_crc32c(bc, b + 4 * 8, 4);
++		for (uint32_t i = 0; i < nent; i++) {
++			sp->ent[2 * i] = sp_get(b, 16 + 2 * i);
++			sp->ent[2 * i + 1] = sp_get(b, 17 + 2 * i);
++			if (sp->ent[2 * i] >= sp->root_limit) {
++				return 0;
++			}
++		}
++		uint32_t base = rs + pos + D + d * SP_DESC_MAX;
++		for (uint32_t i = 0; i < nent; i += o->chunk_blocks) {
++			uint32_t m = nent - i < o->chunk_blocks ? nent - i : o->chunk_blocks;
++			r = sp_rd(sp, o, base + i, m);
++			if (r != SP_OK) {
++				return r;
++			}
++			for (uint32_t j = 0; j < m; j++) {
++				const uint8_t *page = b + (size_t)j * SP_BLK;
++				if (sp_crc32c(0, page, SP_BLK) != sp->ent[2 * (i + j) + 1]) {
++					return 0;
++				}
++				if (apply == 1) {
++					if (o->apply(o->ctx, sp->ent[2 * (i + j)], page) != 0) {
++						return SP_E_BAD;
++					}
++				} else if (apply == 0 && o->unique && o->unique(o->ctx, sp->ent[2 * (i + j)])) {
++					sp->scan_unique++;
++				}
++			}
++		}
++	}
++	r = sp_rd(sp, o, rs + pos + D + nrec, 1);
++	if (r != SP_OK) {
++		return r;
++	}
++	if (sp_get(b, 0) != SP_MAGIC_C || !sp_sealed(b, 8) || sp_get(b, 1) != epoch || sp_get(b, 2) != seq ||
++	    sp_get(b, 3) != chain_in || sp_get(b, 4) != nrec || sp_get(b, 5) != D || sp_get(b, 6) != bc ||
++	    sp_get(b, 7) != D + nrec + 1) {
++		return 0;
++	}
++	*total = D + nrec + 1;
++	*chain_out = sp_get(b, 8);
++	return 1;
++}
++
++/*
++ * apply = 0: validate the whole journal, count unique blocks, remember where it ends.
++ * apply = 1: replay exactly the batches the scan found into the overlay.
++ * Returns 0, or <0 on an I/O error (SP_E_BAD: a batch that was good turned bad, or the overlay refused).
++ */
++static int
++sp_replay(struct sp *sp, const struct sp_ops *o, int apply)
++{
++	uint32_t pos = 0, seq = sp->first_seq, chain = sp_seed(sp, sp->epoch), nb = 0, total, out;
++
++	if (!apply) {
++		sp->scan_unique = 0;
++	}
++	for (;;) {
++		if (apply && nb == sp->scan_batches) {
++			break;
++		}
++		int r = sp_walk_batch(sp, o, apply, sp->region, sp->epoch, pos, seq, chain, &total, &out);
++		if (r < 0) {
++			return r;
++		}
++		if (r == 0) {
++			if (apply) {
++				return SP_E_BAD;
++			}
++			break;
++		}
++		pos += total;
++		seq++;
++		chain = out;
++		nb++;
++	}
++	if (!apply) {
++		sp->scan_batches = nb;
++		sp->scan_tail = pos;
++		sp->scan_last_seq = seq - 1;
++		sp->scan_chain = chain;
++		if (sp->hdr_valid && (int32_t)(sp->hdr_last_seq - sp->scan_last_seq) > 0) {
++			sp->short_replays++;    /* the header named newer batches than the device still holds */
++		}
++	}
++	return SP_OK;
++}
++
++/* Continue appending behind what the scan found (call after a successful scan). */
++static void
++sp_resume(struct sp *sp)
++{
++	sp->tail = sp->scan_tail;
++	sp->last_seq = sp->scan_last_seq;
++	sp->chain = sp->scan_chain;
++}
++
++/* ---- writing ---- */
++
++/* Drop blocks without an overlay copy or outside the root; returns the new count. */
++static uint32_t
++sp_filter(const struct sp *sp, const struct sp_ops *o, struct sp_batch *b)
++{
++	uint32_t k = 0;
++	for (uint32_t i = 0; i < b->n; i++) {
++		if (b->blk[i] < sp->root_limit && o->page(o->ctx, b->blk[i]) != NULL) {
++			b->blk[k++] = b->blk[i];
++		}
++	}
++	b->n = k;
++	return k;
++}
++
++static void
++sp_commit_block(const struct sp *sp, uint8_t *b, uint32_t epoch, uint32_t seq, uint32_t chain_in,
++    uint32_t n, uint32_t D, uint32_t bc)
++{
++	(void)sp;
++	memset(b, 0, SP_BLK);
++	sp_put(b, 0, SP_MAGIC_C);
++	sp_put(b, 1, epoch);
++	sp_put(b, 2, seq);
++	sp_put(b, 3, chain_in);
++	sp_put(b, 4, n);
++	sp_put(b, 5, D);
++	sp_put(b, 6, bc);
++	sp_put(b, 7, D + n + 1);
++	sp_seal(b, 8);
++}
++
++/*
++ * One batch at (region, pos): descriptors and data, SYNC, commit, SYNC.
++ * The batch is only a batch once the commit has reached the device.
++ */
++static int
++sp_write_batch(struct sp *sp, const struct sp_ops *o, uint32_t region, uint32_t pos, uint32_t epoch,
++    uint32_t seq, uint32_t chain_in, struct sp_batch *bt, uint32_t *total, uint32_t *chain_out)
++{
++	uint32_t n = bt->n, D = sp_ndesc(n), bc = 0, rs = sp_region_start(sp, region);
++	uint32_t lo = rs, hi = rs + sp->region_blocks;
++
++	if (sp->failed) {
++		return SP_E_STATE;
++	}
++	if (n == 0) {
++		return SP_E_STATE;
++	}
++	if (pos > sp->region_blocks || sp->region_blocks - pos < D + n + 1) {
++		return SP_E_FULL;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		const uint8_t *p = o->page(o->ctx, bt->blk[i]);
++		if (!p || bt->blk[i] >= sp->root_limit) {
++			return SP_E_BAD;
++		}
++		bt->crc[i] = sp_crc32c(0, p, SP_BLK);
++	}
++	for (uint32_t q = 0; q < D + n;) {
++		uint32_t m = D + n - q < o->chunk_blocks ? D + n - q : o->chunk_blocks;
++		for (uint32_t j = 0; j < m; j++, q++) {
++			uint8_t *b = o->buf + (size_t)j * SP_BLK;
++			if (q < D) {
++				uint32_t first = q * SP_DESC_MAX, nent = n - first < SP_DESC_MAX ? n - first : SP_DESC_MAX;
++				memset(b, 0, SP_BLK);
++				sp_put(b, 0, SP_MAGIC_D);
++				sp_put(b, 1, epoch);
++				sp_put(b, 2, seq);
++				sp_put(b, 3, chain_in);
++				sp_put(b, 4, n);
++				sp_put(b, 5, q);
++				sp_put(b, 6, D);
++				sp_put(b, 7, nent);
++				for (uint32_t e = 0; e < nent; e++) {
++					sp_put(b, 16 + 2 * e, bt->blk[first + e]);
++					sp_put(b, 17 + 2 * e, bt->crc[first + e]);
++				}
++				sp_seal(b, 8);
++				bc = sp_crc32c(bc, b + 4 * 8, 4);
++			} else {
++				const uint8_t *p = o->page(o->ctx, bt->blk[q - D]);
++				if (!p) {
++					return SP_E_BAD;
++				}
++				memcpy(b, p, SP_BLK);
++				if (sp_crc32c(0, b, SP_BLK) != bt->crc[q - D]) {
++					return SP_E_BAD;
++				}
++			}
++		}
++		int r = sp_wr(sp, o, lo, hi, rs + pos + (q - m), m);
++		if (r != SP_OK) {
++			return r;
++		}
++	}
++	int r = sp_sync(sp, o);
++	if (r != SP_OK) {
++		return r;
++	}
++	sp_commit_block(sp, o->buf, epoch, seq, chain_in, n, D, bc);
++	*chain_out = sp_get(o->buf, 8);
++	r = sp_wr(sp, o, lo, hi, rs + pos + D + n, 1);
++	if (r == SP_OK) {
++		r = sp_sync(sp, o);
++	}
++	*total = D + n + 1;
++	if (r == SP_OK && !sp->dry) {
++		/* Read the whole batch back the way replay will read it: every descriptor, every data block, the commit. */
++		uint32_t t2, c2;
++		int v = sp_walk_batch(sp, o, 2, region, epoch, pos, seq, chain_in, &t2, &c2);
++		if (v != 1 || t2 != *total || c2 != *chain_out) {
++			sp->verify_fails++;
++			sp->errors++;
++			sp->failed = 1;
++			return v < 0 ? v : SP_E_IO;
++		}
++	}
++	if (r == SP_OK) {
++		sp->blocks_written += D + n + 1;
++	}
++	return r;
++}
++
++/* Append one batch to the current region, then move the header. */
++static int
++sp_commit(struct sp *sp, const struct sp_ops *o, struct sp_batch *bt)
++{
++	uint32_t total, chain_out;
++
++	if (sp_filter(sp, o, bt) == 0) {
++		return SP_OK;
++	}
++	int r = sp_write_batch(sp, o, sp->region, sp->tail, sp->epoch, sp->last_seq + 1, sp->chain, bt, &total, &chain_out);
++	if (r != SP_OK) {
++		return r;
++	}
++	r = sp_hdr_write(sp, o, sp->epoch, sp->region, sp->first_seq, sp->last_seq + 1, sp->tail + total, chain_out);
++	if (r == SP_OK) {
++		sp->commits++;
++	}
++	return r;
++}
++
++/* Every live block into the other region, then flip. The old region stays valid until the header moves. */
++static int
++sp_compact(struct sp *sp, const struct sp_ops *o, struct sp_batch *all)
++{
++	uint32_t total, chain_out, e = o->rand32(o->ctx) | 1u;
++
++	if (sp_filter(sp, o, all) == 0) {
++		return SP_OK;
++	}
++	if (sp_ndesc(all->n) + all->n + 1 > sp->region_blocks) {
++		return SP_E_TOOBIG;
++	}
++	while (e == sp->epoch) {
++		e = (e + 0x9e3779b1u) | 1u;
++	}
++	uint32_t region = sp->region ^ 1u, seq = sp->last_seq + 1;
++	int r = sp_write_batch(sp, o, region, 0, e, seq, sp_seed(sp, e), all, &total, &chain_out);
++	if (r != SP_OK) {
++		return r;
++	}
++	r = sp_hdr_write(sp, o, e, region, seq, seq, total, chain_out);
++	if (r == SP_OK) {
++		sp->compactions++;
++	}
++	return r;
++}
++
++/* Where a batch of n blocks would stop being appended and start being compacted (80 % of a region). */
++static int
++sp_need_compact(const struct sp *sp, uint32_t n)
++{
++	uint64_t total = (uint64_t)sp->tail + sp_ndesc(n) + n + 1;
++	return total > (uint64_t)sp->region_blocks * 4 / 5;
++}
++
++
++/*
++ * One flush: the dirty blocks as a batch, or a compaction when the region is 80 % full or the batch does not fit.
++ * 0 written (or nothing to write); SP_E_TOOBIG neither fits (journal full: stop journaling, keep RAM);
++ * other negatives are I/O or fence errors and have set sp->failed.
++ */
++static int
++sp_flush(struct sp *sp, const struct sp_ops *o, struct sp_batch *dirty, struct sp_batch *all)
++{
++	int r;
++
++	if (sp->failed) {
++		return SP_E_STATE;
++	}
++	if (dirty->n == 0) {
++		return SP_OK;
++	}
++	if (sp->hdr_valid && sp_need_compact(sp, dirty->n)) {
++		all->n = 0;
++		r = o->collect_all(o->ctx, all);
++		if (r == SP_OK) {
++			r = sp_compact(sp, o, all);
++			if (r != SP_E_TOOBIG) {
++				return r;
++			}
++		}
++	}
++	r = sp_commit(sp, o, dirty);
++	if (r == SP_E_FULL) {
++		all->n = 0;
++		r = o->collect_all(o->ctx, all);
++		if (r == SP_OK) {
++			r = sp_compact(sp, o, all);
++		}
++	}
++	return r;
++}
++
++/* The only destructive step: zero both header blocks (the journal is then ignored). */
++static int
++sp_forget(struct sp *sp, const struct sp_ops *o)
++{
++	memset(o->buf, 0, 2 * SP_BLK);
++	int r = o->chunk_blocks >= 2 ? sp_wr(sp, o, 0, SP_HDR_BLOCKS, 0, 2) : SP_E_FENCE;
++	if (r == SP_OK) {
++		r = sp_sync(sp, o);
++	}
++	if (r == SP_OK) {
++		sp->hdr_valid = 0;
++	}
++	return r;
++}
++
++/*
++ * The device-side gate, as a pure function so the host fixtures can sweep it. cdb: the 10 command bytes of
++ * the COMMAND UPIU; dir: UTRD data direction (0 none, 1 to device, 2 from device); flags: UPIU flags byte;
++ * len: expected data length from the UPIU; first/end: the journal area in absolute 4 KiB blocks.
++ * Allows only WRITE(10) inside the area and SYNCHRONIZE CACHE(10) of the whole LUN, and only when armed.
++ */
++static int
++sp_gate_ok(const uint8_t *cdb, uint32_t dir, uint32_t flags, uint32_t len, uint64_t first, uint64_t end, int armed)
++{
++	if (!armed) {
++		return 0;
++	}
++	if (cdb[0] == 0x35) {
++		for (int i = 1; i < 10; i++) {
++			if (cdb[i]) {
++				return 0;
++			}
++		}
++		return flags == 0 && dir == 0 && len == 0;
++	}
++	if (cdb[0] == 0x2a) {
++		uint64_t lba = (uint64_t)cdb[2] << 24 | (uint64_t)cdb[3] << 16 | (uint64_t)cdb[4] << 8 | cdb[5];
++		uint32_t n = (uint32_t)cdb[7] << 8 | cdb[8];
++		if (cdb[1] || cdb[6] || cdb[9] || flags != 0x20 || dir != 1 || n == 0 || n > SP_CHUNK_MAX ||
++		    len != n * SP_BLK) {
++			return 0;
++		}
++		return lba >= first && lba < end && n <= end - lba;
++	}
++	return 0;
++}
++#endif /* SAGIT_PERSIST_CORE_H */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 04841ed..bcd3193 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -49,6 +49,10 @@
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
++#include "sagit_persist_config.h"
++#if SAGIT_PERSIST_JOURNAL
++#include "sagit_persist_core.h"
++#endif
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+@@ -137,7 +141,15 @@ static struct {
+ 	uint32_t *ram_free;                     /* slots given back by sagit_ufs_discard */
+ 	uint32_t ram_nfree, ram_shown;
+ 	uint64_t ram_dropped;
++#if SAGIT_PERSIST_JOURNAL
++	/* persist journal (sagit_persist.h): the only writable window, armed only after all checks passed */
++	bool jopen;
++	uint64_t jfirst, jend;                  /* absolute 4 KiB blocks, [jfirst, jend) */
++#endif
+ } su;
++#if SAGIT_PERSIST_JOURNAL
++static void sagit_persist_mark(uint64_t block);
++#endif
+ 
+ static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
+ static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
+@@ -185,6 +197,21 @@ sagit_ufs_gate(void)
+ 	    (flags != 0x00 && flags != 0x40) || (dir != 0 && dir != 2) ||
+ 	    (dw0 >> 28) != 1 || utrd->ucdba != (uint32_t)ucd_pa ||
+ 	    utrd->ucdbau != (uint32_t)(ucd_pa >> 32)) {
++#if SAGIT_PERSIST_JOURNAL
++		/* Persist kernel only: WRITE(10) inside the journal area and SYNCHRONIZE CACHE, while armed. */
++		if (su.jopen && type == 0x01 && (dw0 >> 28) == 1 && utrd->ucdba == (uint32_t)ucd_pa &&
++		    utrd->ucdbau == (uint32_t)(ucd_pa >> 32) && ucd->cmd[2] == 0 && su.lun == 0) {
++			uint8_t cdb[10];
++			for (int i = 0; i < 10; i++) {
++				cdb[i] = ucd->cmd[16 + i];
++			}
++			uint32_t len = (uint32_t)ucd->cmd[12] << 24 | (uint32_t)ucd->cmd[13] << 16 |
++			    (uint32_t)ucd->cmd[14] << 8 | ucd->cmd[15];
++			if (sp_gate_ok(cdb, dir, flags, len, su.jfirst, su.jend, 1)) {
++				return true;
++			}
++		}
++#endif
+ 		printf("SWEET UFS: WRITE BLOCK refused op 0x%02x type 0x%02x flags 0x%02x dir %u, not sent\n",
+ 		    op, type, flags, dir);
+ 		return false;
+@@ -370,6 +397,25 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
+ 	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, true);
+ }
+ 
++#if SAGIT_PERSIST_JOURNAL
++/* WRITE(10) of count blocks from the bounce buffer, journal area only (sagit_persist.h). Not for any other use. */
++static int
++ufs_journal_write(uint64_t lba, uint32_t count)
++{
++	if (!su.jopen || su.writable || su.lun != 0 || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
++	    lba < su.jfirst || lba >= su.jend || count > su.jend - lba || lba + count - 1 > UINT32_MAX) {
++		printf("SWEET UFS: refusing journal write of %u blocks at 0x%llx\n", count, lba);
++		return EPERM;
++	}
++	uint8_t cdb[10] = {
++		0x2a, 0,
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(count >> 8), (uint8_t)count, 0
++	};
++	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, true);
++}
++#endif
++
+ static int
+ ufs_sync_cache(void)
+ {
+@@ -709,6 +755,9 @@ sagit_ram_write(uint64_t off, const uint8_t *from, uint32_t count)
+ 			}
+ 		}
+ 		memcpy(page + skip, from, n);
++#if SAGIT_PERSIST_JOURNAL
++		sagit_persist_mark(block);
++#endif
+ 		off += n;
+ 		from += n;
+ 		count -= n;
+@@ -804,6 +853,17 @@ sagit_ram_init(void)
+ }
+ 
+ #include "sagit_state.h"
++#if SAGIT_PERSIST_JOURNAL
++#include "sagit_persist.h"
++#else
++/* Daily kernel: no journal. The overlay row asks for a line and gets an empty one. */
++void sagit_persist_line(char *out, uint64_t ms);
++void
++sagit_persist_line(char *out, __unused uint64_t ms)
++{
++	out[0] = 0;
++}
++#endif
+ 
+ static inline bool
+ sagit_ufs_accepts_writes(void)
+@@ -1139,6 +1199,9 @@ sweet_ufs_init(bool probe_only)
+ #endif
+ 	sagit_ram_init();
+ 	sagit_state_init();
++#if SAGIT_PERSIST_JOURNAL
++	sagit_persist_init(want);
++#endif
+ 	if (su.ram && ram_wired < su.ram_max) {
+ 		thread_t worker;
+ 		if (kernel_thread_start(ram_worker, NULL, &worker) == KERN_SUCCESS) {
+@@ -1325,6 +1388,9 @@ sagit_ufs_quiesce(void)
+ {
+ 	if (su.ready) {
+ 		lck_mtx_lock(&sweet_ufs_lock);          /* never unlocked */
++#if SAGIT_PERSIST_JOURNAL
++		sagit_persist_shutdown_locked();        /* the root is unmounted: one last, consistent commit */
++#endif
+ 	}
+ }
+ 
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 683425d..bbb2fc0 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -212,7 +212,7 @@ int sagit_safe_mode;
+ int sagit_cpu_only;
+ static const char *const sagit_safe_off[] = {
+ 	"sagit_vsync", "sagit_cpubw", "sagit_warm", "sagit_hapui",
+-	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest", "sagit_wifi", "sagit_wifidiag", "sagit_wifimode",
++	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest", "sagit_wifi", "sagit_wifidiag", "sagit_wifimode", "sagit_persist", "sagit_persist_forget",
+ 	"sagit_haptic", "sagit_haptic_ms", "sagit_wledtest", "sagit_burn",
+ 	"sagit_gpuui", "sagit_mtltest", "sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_gpuff", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
+ 	"sagit_cpuclk", "sagit_cputab", "sagit_cputest", "sagit_scan", "sagit_usb", "sagit_hwdiag", "sagit_dispdiag",
+-- 
+2.53.0
+
