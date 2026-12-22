@@ -1,0 +1,50 @@
+From ccf9925e2fd5534bfce4ceda2b7969cb896e4b40 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:03:48 +0100
+Subject: [PATCH] sagit: a real-time thread over its limit keeps an ordinary
+ priority (iOS's audio start)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h     |  2 +-
+ osfmk/kern/thread_policy.c | 10 ++++++++++
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 630b229..61a4089 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "au0356"
++#define SAGIT_BUILD_TAG "au0357"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+index 1073c7e..84a2045 100644
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -1145,7 +1145,17 @@ thread_recompute_priority(
+ 
+ 	if (thread->saved_mode == TH_MODE_REALTIME &&
+ 	    sched_thread_mode_has_demotion(thread, TH_SFLAG_FAILSAFE)) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		/*
++		 * SAGIT: an ordinary priority instead of the lowest. iOS's audio thread starts the device itself and touches
++		 * a lot of memory for the first time; on a busy system that takes longer than the limit (1 s). At priority 0
++		 * it then hardly ran at all, and mediaserverd gave up ("Mach message timeout ... Apparently deadlocked").
++		 * A thread that really spins still loses real time, and as a timeshare thread its priority decays.
++		 */
++		priority = BASEPRI_FOREGROUND;
++#else
+ 		priority = DEPRESSPRI;
++#endif
+ 	}
+ 
+ 	if (thread->effective_policy.thep_terminated == TRUE) {
+-- 
+2.53.0
+
