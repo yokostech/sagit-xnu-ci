@@ -1,0 +1,3993 @@
+From a5c7505826a7e8ab111803433ecab9a961ac5b37 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:47:50 +0100
+Subject: [PATCH] Audio: speaker output through the audio DSP and its amplifier
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/conf/files                  |    2 +
+ bsd/dev/sagit_file.c            |   84 ++
+ bsd/dev/sagit_status.h          |    2 +-
+ bsd/dev/sagit_tfa.c             |  625 ++++++++
+ bsd/dev/sweet_perf.c            |    5 +
+ bsd/dev/sweet_ufs.c             |    2 +
+ iokit/Kernel/arm/SagitAudio.cpp | 2519 +++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/SagitFat.h     |  314 ++++
+ iokit/Kernel/arm/SagitModem.cpp |  309 +---
+ iokit/conf/files.arm64          |    1 +
+ 10 files changed, 3554 insertions(+), 309 deletions(-)
+ create mode 100644 bsd/dev/sagit_file.c
+ create mode 100644 bsd/dev/sagit_tfa.c
+ create mode 100644 iokit/Kernel/arm/SagitAudio.cpp
+ create mode 100644 iokit/Kernel/arm/SagitFat.h
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index be36ad7..6d02402 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -120,6 +120,8 @@ bsd/dev/sagit_crash.c			standard
+ bsd/dev/sagit_status.c			standard
+ bsd/dev/sagit_power.c			standard
+ bsd/dev/sagit_haptic.c			standard
++bsd/dev/sagit_file.c			standard
++bsd/dev/sagit_tfa.c			standard
+ bsd/dev/sagit_warm.c			standard
+ bsd/dev/sweet_perf.c			standard
+ bsd/dev/sweet_gpu.c			standard
+diff --git a/bsd/dev/sagit_file.c b/bsd/dev/sagit_file.c
+new file mode 100644
+index 0000000..8cd1f39
+--- /dev/null
++++ b/bsd/dev/sagit_file.c
+@@ -0,0 +1,84 @@
++/*
++ * SAGIT: whole files from the root or data volume for drivers that need settings of this phone which cannot be part of the
++ * kernel (SagitAudio.cpp: the amplifier's settings). Plain vnode calls with the kernel's context, only once the root is
++ * mounted and only from a driver's own thread. After ios-taimen's taimen_fwfile.c (patch 0330).
++ *
++ *   sagit_file_load(path, max, &data, &len)   the whole file: 0, ENOENT, EFBIG (empty or over max), EIO, ENOMEM
++ *   sagit_file_free(data, len)
++ *   sagit_file_append(path, data, len, at)    writes at an offset, makes the file (the VM's sound test only)
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/kauth.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <kern/kalloc.h>
++
++int sagit_file_load(const char *path, uint32_t max, void **data, uint32_t *len);
++void sagit_file_free(void *data, uint32_t len);
++int sagit_file_append(const char *path, const void *data, uint32_t len, uint64_t at);
++
++int
++sagit_file_load(const char *path, uint32_t max, void **data, uint32_t *len)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	if (rootvnode == NULLVP || vnode_open(path, FREAD, 0, 0, &vp, ctx) != 0) {
++		return ENOENT;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	int resid = 0, err = vnode_getattr(vp, &va, ctx);
++	uint32_t n = 0;
++	void *buf = NULL;
++	if (err != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size)) {
++		err = EIO;
++	} else if (va.va_data_size == 0 || va.va_data_size > max) {
++		err = EFBIG;
++	} else {
++		n = (uint32_t)va.va_data_size;
++		buf = kalloc_data(n, Z_WAITOK);
++		err = buf == NULL ? ENOMEM : vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)n, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx),
++		    &resid, vfs_context_proc(ctx));
++	}
++	(void)vnode_close(vp, FREAD, ctx);
++	if (err != 0 || resid != 0) {
++		if (buf != NULL) {
++			kfree_data(buf, n);
++		}
++		return err != 0 ? err : EIO;
++	}
++	*data = buf;
++	*len = n;
++	return 0;
++}
++
++void
++sagit_file_free(void *data, uint32_t len)
++{
++	if (data != NULL) {
++		kfree_data(data, len);
++	}
++}
++
++int
++sagit_file_append(const char *path, const void *data, uint32_t len, uint64_t at)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int resid = 0, err = rootvnode == NULLVP ? ENOENT : vnode_open(path, O_CREAT | FWRITE | O_NOFOLLOW, 0600, 0, &vp, ctx);
++	if (err != 0) {
++		return err;
++	}
++	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, (off_t)at, UIO_SYSSPACE, 0, vfs_context_ucred(ctx),
++	    &resid, vfs_context_proc(ctx));
++	int closed = vnode_close(vp, FWRITE, ctx);
++	return err != 0 ? err : resid != 0 ? EIO : closed;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 05781ba..c481786 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "nt0349"
++#define SAGIT_BUILD_TAG "au0351"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sagit_tfa.c b/bsd/dev/sagit_tfa.c
+new file mode 100644
+index 0000000..4658d24
+--- /dev/null
++++ b/bsd/dev/sagit_tfa.c
+@@ -0,0 +1,625 @@
++/*
++ * SAGIT (Xiaomi Mi 6): the amplifier behind both speakers, one NXP TFA9888 (revision 0x2c88) at 0x34 on BLSP2 QUP4
++ * (0x0c1b8000, SDA/SCL GPIO 67/68 function 4), reset GPIO 41 (high = reset), speaker maker GPIO 100.
++ * Used only by SagitAudio.cpp (boot-arg sagit_audio), on its thread.
++ *
++ * What the chip has to be told comes as a script from the iOS root, made on the PC (audio-20261222/tools/ampscript.py)
++ * from a recording of NXP's own driver with this phone's settings file and compared with it. The script has three
++ * parts: up (cold start, the bit clock must run), warm (power on again) and down. This file is the I2C master and the
++ * player:
++ *   01 r v:2 write            04 r m:2 v:2 ms:2 poll (r & m) == v      07 r m:2 v:2 must read (r & m) == v
++ *   02 r m:2 v:2 field write  05 ms:2 wait                             08 r n data must read back these bytes
++ *   03 r n data block (<=30)  06 key 1 (A0 = FB ^ 005a)                09 boost coil trim from the factory's value
++ *
++ * The chip has a small non-volatile memory with the factory's speaker calibration. It is never written: its key
++ * (0xa1), its copy command (0xa3) and its registers (0xe0 and up) are not in the list of registers a script may
++ * write, whatever the script says. The script with speaker protection also needs that calibration to be there (MTPEX).
++ *
++ * I2C: polled QUP FIFO mode with v1 tags as in Linux i2c-qup.c; the same method runs the touch screen
++ * (sweet_touch.c) and, on the Pixel 2 XL, its amplifier (ios-taimen patch 0322).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/crc.h>
++#include <machine/machine_routines.h>
++#include <mach/mach_time.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++bool sagit_amp_init(void);
++int sagit_amp_maker(void);
++bool sagit_amp_script(const uint8_t *file, uint32_t len);
++bool sagit_amp_power(bool on);
++void sagit_amp_line(char *out, size_t size);
++bool sagit_amp_flags(uint16_t *status, uint16_t *temperature);
++
++#define AMP_QUP_PA      0x0c1b8000u     /* BLSP2 QUP4 */
++#define AMP_GCC_VOTE_PA 0x00152004u     /* APCS_CLOCK_BRANCH_ENA_VOTE: BLSP2 AHB is bit 15 */
++#define AMP_GCC_AHB_PA  0x00125004u     /* BLSP2_AHB_CBCR */
++#define AMP_GCC_QUP_PA  0x0012c000u     /* +8 BLSP2_QUP4_I2C_APPS_CBCR, +0x20 CMD_RCGR, +0x24 CFG_RCGR */
++#define TLMM_WEST       0x03500000u
++#define TLMM_EAST       0x03d00000u
++#define AMP_SDA_PA      (TLMM_WEST + 0x1000u * 67)
++#define AMP_SCL_PA      (TLMM_WEST + 0x1000u * 68)
++#define AMP_RST_PA      (TLMM_EAST + 0x1000u * 41)
++#define AMP_MAKER_PA    (TLMM_WEST + 0x1000u * 100)
++#define AMP_ADDR        0x34u
++#define AMP_REVISION    0x2c88u
++
++#define QUP_CONFIG        0x000u
++#define QUP_STATE         0x004u
++#define QUP_IO_MODE       0x008u
++#define QUP_SW_RESET      0x00cu
++#define QUP_OPERATIONAL   0x018u
++#define QUP_ERROR_FLAGS   0x01cu
++#define QUP_MX_OUTPUT_CNT 0x100u
++#define QUP_OUT_FIFO      0x110u
++#define QUP_MX_WRITE_CNT  0x150u
++#define QUP_MX_INPUT_CNT  0x200u
++#define QUP_MX_READ_CNT   0x208u
++#define QUP_IN_FIFO       0x218u
++#define QUP_I2C_CLK_CTL   0x400u
++#define QUP_I2C_STATUS    0x404u
++#define QUP_I2C_MASTER_GEN 0x408u
++#define QUP_STATE_RESET   0u
++#define QUP_STATE_RUN     1u
++#define QUP_STATE_PAUSE   3u
++#define QUP_STATE_VALID   (1u << 2)
++#define QUP_STATE_MASTER  (1u << 4)
++#define QUP_IN_NOT_EMPTY  (1u << 5)
++#define QUP_OUT_FULL      (1u << 6)
++#define QUP_OUT_SVC       (1u << 8)
++#define QUP_IN_SVC        (1u << 9)
++#define QUP_MX_OUTPUT_DONE (1u << 10)
++#define QUP_NO_INPUT      (1u << 7)
++#define QUP_MINI_CORE     (2u << 8)
++#define QUP_N_VAL         15u
++#define QUP_REPACK_EN     (3u << 14)
++#define QUP_TAG_START     (1u << 8)
++#define QUP_TAG_DATA      (2u << 8)
++#define QUP_TAG_STOP      (3u << 8)
++#define QUP_TAG_REC       (4u << 8)
++#define QUP_NACK          (1u << 3)
++#define QUP_BUS_ACTIVE    (1u << 8)
++#define QUP_BUS_ERRORS    0x38000fcu
++#define QUP_ERRORS        0x7cu
++#define QUP_CLK_400K      ((14u << 16) | (3u << 8) | 28u)       /* from 19.2 MHz, as sweet_touch.c */
++#define GCC_CLK_OFF       (1u << 31)
++#define AMP_BLOCK         30u             /* data bytes of one write; the tags of 32 fill the output FIFO */
++
++static struct {
++	vm_offset_t qup, vote, ahb, gcc, sda, scl, rst, maker;
++	uint8_t *script;                /* ours: the file's three sections */
++	const uint8_t *part[3];
++	uint32_t part_len[3], script_len;
++	bool chip, warm, on, needs_cal;
++	uint32_t errors, op_at;
++	const char *why;
++} amp;
++
++static uint32_t
++amp_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++amp_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++amp_sleep(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&amp, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* ---------------------------------------------------------------- the bus */
++
++static bool
++amp_qup_state(uint32_t state)
++{
++	for (unsigned i = 0; i < 100; i++) {
++		uint32_t s = amp_rd(amp.qup, QUP_STATE);
++		if ((s & QUP_STATE_VALID) && (s & 3u) == state) {
++			return true;
++		}
++		if (s & QUP_STATE_VALID) {
++			amp_wr(amp.qup, QUP_STATE, state);
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++amp_qup_reset(void)
++{
++	amp_wr(amp.qup, QUP_SW_RESET, 1);
++	delay(10);
++	if (!amp_qup_state(QUP_STATE_RESET)) {
++		return false;
++	}
++	amp_wr(amp.qup, QUP_CONFIG, QUP_MINI_CORE | QUP_N_VAL);
++	amp_wr(amp.qup, QUP_I2C_MASTER_GEN, 0);         /* v1 tags */
++	return true;
++}
++
++/* One run: nt tags out (two per FIFO word), then nin bytes in. 0, ENXIO (nobody answers) or EIO. */
++static int
++amp_qup_run(const uint16_t *tag, unsigned nt, uint8_t *in, unsigned nin)
++{
++	vm_offset_t q = amp.qup;
++	unsigned pos = 0;
++	int err = EIO;
++	if (!amp_qup_state(QUP_STATE_RESET) || !(amp_rd(q, QUP_STATE) & QUP_STATE_MASTER)) {
++		goto out;
++	}
++	amp_wr(q, QUP_MX_OUTPUT_CNT, 0);
++	amp_wr(q, QUP_MX_WRITE_CNT, nt);
++	if (nin) {
++		amp_wr(q, QUP_MX_INPUT_CNT, 0);
++		amp_wr(q, QUP_MX_READ_CNT, nin);
++	}
++	amp_wr(q, QUP_CONFIG, QUP_MINI_CORE | QUP_N_VAL | (nin ? 0u : QUP_NO_INPUT));
++	amp_wr(q, QUP_IO_MODE, QUP_REPACK_EN);
++	if (!amp_qup_state(QUP_STATE_RUN)) {
++		goto out;
++	}
++	amp_wr(q, QUP_I2C_CLK_CTL, QUP_CLK_400K);
++	if (!amp_qup_state(QUP_STATE_PAUSE)) {
++		goto out;
++	}
++	for (unsigned i = 0; i < nt; i += 2) {
++		if (amp_rd(q, QUP_OPERATIONAL) & QUP_OUT_FULL) {
++			goto out;
++		}
++		amp_wr(q, QUP_OUT_FIFO, tag[i] | (i + 1 < nt ? (uint32_t)tag[i + 1] << 16 : 0u));
++	}
++	if (!amp_qup_state(QUP_STATE_RUN)) {
++		goto out;
++	}
++	for (unsigned t = 0; t < 20000; t++) {
++		uint32_t bus = amp_rd(q, QUP_I2C_STATUS) & QUP_BUS_ERRORS;
++		uint32_t qerr = amp_rd(q, QUP_ERROR_FLAGS) & QUP_ERRORS;
++		uint32_t op = amp_rd(q, QUP_OPERATIONAL);
++		if (bus || qerr) {
++			amp_wr(q, QUP_ERROR_FLAGS, qerr);
++			amp_wr(q, QUP_I2C_STATUS, bus);
++			err = (bus & QUP_NACK) ? ENXIO : EIO;
++			break;
++		}
++		if (op & (QUP_OUT_SVC | QUP_IN_SVC)) {
++			amp_wr(q, QUP_OPERATIONAL, op & (QUP_OUT_SVC | QUP_IN_SVC));
++		}
++		if (nin) {
++			while (pos < nin && (amp_rd(q, QUP_OPERATIONAL) & QUP_IN_NOT_EMPTY)) {
++				uint32_t v = amp_rd(q, QUP_IN_FIFO);
++				in[pos++] = (uint8_t)v;
++				if (pos < nin) {
++					in[pos++] = (uint8_t)(v >> 16);
++				}
++			}
++			if (pos == nin) {
++				err = 0;
++				break;
++			}
++		} else if (op & QUP_MX_OUTPUT_DONE) {
++			err = 0;
++			break;
++		}
++		delay(1);
++	}
++	for (unsigned t = 0; t < 1000 && (amp_rd(q, QUP_I2C_STATUS) & QUP_BUS_ACTIVE); t++) {
++		delay(1);
++	}
++	if (err == 0) {                 /* a NACK of the last byte shows only once the bus is idle */
++		uint32_t bus = amp_rd(q, QUP_I2C_STATUS) & QUP_BUS_ERRORS;
++		if (bus) {
++			amp_wr(q, QUP_I2C_STATUS, bus);
++			err = (bus & QUP_NACK) ? ENXIO : EIO;
++		}
++	}
++out:
++	amp_wr(q, QUP_STATE, QUP_STATE_RESET);
++	if (err != 0) {
++		amp.errors++;
++		(void)amp_qup_reset();
++	}
++	return err;
++}
++
++static int
++amp_write(uint8_t reg, const uint8_t *data, unsigned n)
++{
++	uint16_t tag[AMP_BLOCK + 2];
++	if (n == 0 || n > AMP_BLOCK) {
++		return EINVAL;
++	}
++	tag[0] = QUP_TAG_START | (AMP_ADDR << 1);
++	tag[1] = (uint16_t)(QUP_TAG_DATA | reg);
++	for (unsigned i = 0; i < n; i++) {
++		tag[2 + i] = (uint16_t)((i == n - 1 ? QUP_TAG_STOP : QUP_TAG_DATA) | data[i]);
++	}
++	return amp_qup_run(tag, n + 2, NULL, 0);
++}
++
++static int
++amp_read(uint8_t reg, uint8_t *data, unsigned n)
++{
++	uint16_t tag[4] = { QUP_TAG_START | (AMP_ADDR << 1), (uint16_t)(QUP_TAG_DATA | reg),
++		            QUP_TAG_START | (AMP_ADDR << 1) | 1u, (uint16_t)(QUP_TAG_REC | n) };
++	return n == 0 || n > AMP_BLOCK ? EINVAL : amp_qup_run(tag, 4, data, n);
++}
++
++static int
++amp_get(uint8_t reg, uint16_t *v)
++{
++	uint8_t b[2] = { 0, 0 };
++	int err = amp_read(reg, b, 2);
++	*v = (uint16_t)(b[0] << 8 | b[1]);
++	return err;
++}
++
++static int
++amp_set(uint8_t reg, uint16_t v)
++{
++	uint8_t b[2] = { (uint8_t)(v >> 8), (uint8_t)v };
++	return amp_write(reg, b, 2);
++}
++
++/* ---------------------------------------------------------------- the player: plain logic, run by the host fixture too */
++
++/* The registers a script may write. Not here, on purpose: a0 (only by op 06), a1, a3 and everything from e0 up. */
++static bool
++amp_may_write(uint8_t reg, unsigned n)
++{
++	static const uint8_t ok[] = { 0x00, 0x01, 0x02, 0x04, 0x05, 0x0e, 0x0f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
++		                      0x51, 0x52, 0x5a, 0x70, 0x71, 0x83, 0x90, 0x91, 0x92, 0xb1, 0xc6 };
++	if (n != 2 && (reg < 0x90 || reg > 0x92 || (reg == 0x90 && n > 4))) {
++		return false;           /* only the memory port takes more than one register */
++	}
++	for (unsigned i = 0; i < sizeof(ok); i++) {
++		if (ok[i] == reg) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Bytes of the op at p (0: not one, or cut off). */
++static uint32_t
++amp_op_len(const uint8_t *p, uint32_t left)
++{
++	static const uint8_t len[10] = { 0, 4, 6, 0, 8, 3, 1, 6, 0, 1 };
++	uint32_t n = 0;
++	if (left != 0 && p[0] < sizeof(len)) {
++		n = (p[0] == 3 || p[0] == 8) ? (left >= 3 && p[2] != 0 && p[2] <= AMP_BLOCK ? 3u + p[2] : 0u) : len[p[0]];
++	}
++	return n <= left ? n : 0;
++}
++
++/* A whole section is checked before any of it is sent. */
++static bool
++amp_section_ok(const uint8_t *p, uint32_t len)
++{
++	while (len != 0) {
++		uint32_t n = amp_op_len(p, len);
++		if (n == 0 || ((p[0] == 1 || p[0] == 2) && !amp_may_write(p[1], 2)) || (p[0] == 3 && !amp_may_write(p[1], p[2]))) {
++			return false;
++		}
++		p += n;
++		len -= n;
++	}
++	return true;
++}
++
++static int
++amp_trim(void)
++{
++	uint16_t cal, reg;
++	int err = amp_get(0xf0, &cal);
++	if (err != 0 || !(cal & 4u)) {          /* DCMCCAPI: the factory left a correction */
++		return err;
++	}
++	int step = (cal >> 4) & 7, now;         /* USERDEF, sign in DCMCCSB */
++	if ((err = amp_get(0x70, &reg)) != 0) {
++		return err;
++	}
++	now = ((reg >> 3) & 15) + ((cal & 8u) ? -step : step);
++	now = now < 0 ? 0 : now > 15 ? 15 : now;
++	return amp_set(0x70, (uint16_t)((reg & ~0x78u) | (unsigned)now << 3));
++}
++
++/* 0, or the errno with amp.op_at = the op (from 1) that did not go through. */
++static int
++amp_play(const uint8_t *p, uint32_t len)
++{
++	uint8_t got[AMP_BLOCK];
++	uint16_t v = 0;
++	int err = 0;
++	for (amp.op_at = 1; len != 0; amp.op_at++) {
++		uint32_t n = amp_op_len(p, len);
++		uint16_t a = n >= 4 ? (uint16_t)(p[2] << 8 | p[3]) : 0, b = n >= 6 ? (uint16_t)(p[4] << 8 | p[5]) : 0;
++		if (n == 0) {
++			return EINVAL;
++		}
++		switch (p[0]) {
++		case 1:
++			err = amp_set(p[1], a);
++			break;
++		case 2:
++			err = amp_get(p[1], &v);
++			if (err == 0) {
++				err = amp_set(p[1], (uint16_t)((v & ~a) | (b & a)));
++			}
++			break;
++		case 3:
++			err = amp_write(p[1], p + 3, p[2]);
++			break;
++		case 4:
++		case 7:
++			for (uint32_t ms = p[0] == 4 ? (uint32_t)(p[6] << 8 | p[7]) : 0;; ms -= ms < 2 ? ms : 2) {
++				err = amp_get(p[1], &v);
++				if (err != 0 || (v & a) == b) {
++					break;
++				}
++				if (ms == 0) {
++					err = ETIMEDOUT;
++					break;
++				}
++				amp_sleep(2);
++			}
++			break;
++		case 5:
++			amp_sleep((uint32_t)(p[1] << 8 | p[2]));
++			break;
++		case 6:
++			err = amp_get(0xfb, &v);
++			if (err == 0) {
++				err = amp_set(0xa0, v ^ 0x005au);
++			}
++			break;
++		case 8:
++			err = amp_read(p[1], got, p[2]);
++			if (err == 0 && memcmp(got, p + 3, p[2]) != 0) {
++				err = EPROTO;
++			}
++			break;
++		case 9:
++			err = amp_trim();
++			break;
++		}
++		if (err != 0) {
++			return err;
++		}
++		p += n;
++		len -= n;
++	}
++	return 0;
++}
++
++/* ---------------------------------------------------------------- for SagitAudio.cpp */
++
++static vm_offset_t
++amp_map(uint32_t pa)
++{
++	vm_offset_t page = ml_io_map(pa & ~0xfffu, 0x1000);
++	return page ? page + (pa & 0xfffu) : 0;
++}
++
++/* Bus and pins, the chip out of reset, its revision and factory calibration. false: leave it alone. */
++bool
++sagit_amp_init(void)
++{
++	uint16_t rev = 0, cal = 0;
++	int err;
++	amp.why = "map";
++	amp.qup = amp_map(AMP_QUP_PA); amp.vote = amp_map(AMP_GCC_VOTE_PA); amp.ahb = amp_map(AMP_GCC_AHB_PA);
++	amp.gcc = amp_map(AMP_GCC_QUP_PA); amp.sda = amp_map(AMP_SDA_PA); amp.scl = amp_map(AMP_SCL_PA);
++	amp.rst = amp_map(AMP_RST_PA); amp.maker = amp_map(AMP_MAKER_PA);
++	if (!amp.qup || !amp.vote || !amp.ahb || !amp.gcc || !amp.sda || !amp.scl || !amp.rst || !amp.maker) {
++		printf("SAGIT AMP: mapping failed\n");
++		return false;
++	}
++	amp.why = "clock";
++	amp_wr(amp.vote, 0, amp_rd(amp.vote, 0) | 1u << 15);
++	for (unsigned i = 0; i < 1000 && (amp_rd(amp.ahb, 0) & GCC_CLK_OFF); i++) {
++		delay(1);
++	}
++	uint32_t cfg = amp_rd(amp.gcc, 0x24);
++	if (((cfg >> 8) & 7u) != 0 || (cfg & 0x1fu) != 1u) {
++		amp_wr(amp.gcc, 0x24, 1u);                              /* XO, divide by 1 */
++		amp_wr(amp.gcc, 0x20, amp_rd(amp.gcc, 0x20) | 1u);
++		for (unsigned i = 0; i < 1000 && (amp_rd(amp.gcc, 0x20) & 1u); i++) {
++			delay(1);
++		}
++	}
++	amp_wr(amp.gcc, 8, amp_rd(amp.gcc, 8) | 1u);
++	for (unsigned i = 0; i < 1000 && (amp_rd(amp.gcc, 8) & GCC_CLK_OFF); i++) {
++		delay(1);
++	}
++	if (amp_rd(amp.gcc, 8) & GCC_CLK_OFF) {
++		printf("SAGIT AMP: the bus clock stays off (cbcr %#x, vote %#x)\n", amp_rd(amp.gcc, 8), amp_rd(amp.vote, 0));
++		return false;
++	}
++	amp_wr(amp.sda, 0, 4u << 2);                    /* blsp_i2c10, 2 mA, no pull */
++	amp_wr(amp.scl, 0, 4u << 2);
++	amp.why = "bus";
++	if (!amp_qup_reset()) {
++		printf("SAGIT AMP: the bus master does not reset (state %#x)\n", amp_rd(amp.qup, QUP_STATE));
++		return false;
++	}
++	/* reset is active high (tfa98xx_ext_reset): 10 ms high, then low */
++	amp_wr(amp.rst, 4, 2u);
++	amp_wr(amp.rst, 0, 0x200u);
++	amp_sleep(10);
++	amp_wr(amp.rst, 4, 0);
++	amp_sleep(10);
++	amp.why = "chip";
++	err = amp_get(0x03, &rev);
++	if (err == 0) {
++		err = amp_get(0xf0, &cal);
++	}
++	printf("SAGIT AMP: chip %#x, calibration %#x (%s), bus %d\n", rev, cal, (cal & 2u) ? "factory" : "none", err);
++	if (err != 0 || rev != AMP_REVISION) {
++		return false;
++	}
++	amp.chip = true;
++	amp.why = NULL;
++	return true;
++}
++
++/* Which maker's speakers: 0 AAC (pin tied low), 1 SSI (pin open), -1 anything else (Linux spk-id.c). */
++int
++sagit_amp_maker(void)
++{
++	unsigned up, down;
++	if (!amp.maker) {
++		return -1;
++	}
++	uint32_t was = amp_rd(amp.maker, 0);
++	amp_wr(amp.maker, 0, 3u);                       /* input, pull up */
++	amp_sleep(5);
++	up = amp_rd(amp.maker, 4) & 1u;
++	amp_wr(amp.maker, 0, 1u);                       /* pull down */
++	amp_sleep(5);
++	down = amp_rd(amp.maker, 4) & 1u;
++	amp_wr(amp.maker, 0, was & ~0x200u);
++	printf("SAGIT AMP: speaker maker pin reads %u/%u: %s\n", up, down, !up ? "AAC" : !down ? "SSI" : "unknown");
++	return !up ? 0 : !down ? 1 : -1;
++}
++
++static uint32_t
++amp_be32(const uint8_t *p)
++{
++	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
++}
++
++/* Takes a copy of the script file after checking all of it. */
++bool
++sagit_amp_script(const uint8_t *file, uint32_t len)
++{
++	const uint8_t *part[3];
++	uint32_t part_len[3], body, at = 0;
++	if (amp.on || len < 16 || len > 65536 || memcmp(file, "SGTF", 4) != 0 || file[4] != 1 ||
++	    (file[6] << 8 | file[7]) != AMP_REVISION || (body = amp_be32(file + 8)) != len - 16 ||
++	    crc32(0, file + 16, body) != amp_be32(file + 12)) {
++		printf("SAGIT AMP: not a script for this chip (%u bytes)\n", len);
++		return false;
++	}
++	uint8_t *copy = kalloc_data(body, Z_WAITOK);
++	if (copy == NULL) {
++		return false;
++	}
++	memcpy(copy, file + 16, body);
++	for (unsigned i = 0; i < 3; i++) {
++		uint32_t n = body - at >= 4 ? amp_be32(copy + at) : 0;
++		at += 4;
++		if (n == 0 || n > body - at || !amp_section_ok(copy + at, n)) {
++			printf("SAGIT AMP: script part %u refused\n", i);
++			kfree_data(copy, body);
++			return false;
++		}
++		part[i] = copy + at;
++		part_len[i] = n;
++		at += n;
++	}
++	if (amp.script != NULL) {
++		kfree_data(amp.script, amp.script_len);
++	}
++	amp.needs_cal = file[5] & 1u;
++	amp.script = copy;
++	amp.script_len = body;
++	memcpy(amp.part, part, sizeof(part));
++	memcpy(amp.part_len, part_len, sizeof(part_len));
++	amp.warm = false;
++	return true;
++}
++
++/* On: the bit clock must already run; the first time (or after any failure) the whole cold start. */
++bool
++sagit_amp_power(bool on)
++{
++	int err = 0;
++	if (!amp.chip || amp.script == NULL) {
++		return false;
++	}
++	if (!on) {
++		if (amp.on) {
++			err = amp_play(amp.part[2], amp.part_len[2]);
++			if (err != 0) {
++				printf("SAGIT AMP: down, step %u: %d; into reset\n", amp.op_at, err);
++				amp_wr(amp.rst, 4, 2u);         /* never leave it on without a clock */
++				amp_sleep(10);
++				amp_wr(amp.rst, 4, 0);
++				amp_sleep(10);
++				amp.warm = false;
++			}
++		}
++		amp.on = false;
++		return err == 0;
++	}
++	if (amp.on) {
++		return true;
++	}
++	if (amp.warm) {
++		err = amp_play(amp.part[1], amp.part_len[1]);
++		if (err == 0) {
++			amp.on = true;
++			return true;
++		}
++		printf("SAGIT AMP: warm start, step %u: %d; cold start next\n", amp.op_at, err);
++	}
++	amp.warm = false;
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	err = amp_play(amp.part[0], amp.part_len[0]);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	uint16_t s0 = 0, s4 = 0, cal = 0;
++	(void)amp_get(0x10, &s0);
++	(void)amp_get(0x14, &s4);
++	(void)amp_get(0xf0, &cal);
++	if (err == 0 && amp.needs_cal && !(cal & 2u)) {
++		err = ENODEV;
++	}
++	printf("SAGIT AMP: cold start %s%d after %u steps, %llu ms (status %#x, state %#x, calibration %#x, bus errors %u)\n",
++	    err == 0 ? "ok " : "FAILED ", err, amp.op_at, ns / NSEC_PER_MSEC, s0, s4, cal, amp.errors);
++	if (err != 0) {
++		amp.why = err == ENODEV ? "calibration" : "start";
++		amp_wr(amp.rst, 4, 2u);
++		amp_sleep(10);
++		amp_wr(amp.rst, 4, 0);
++		amp_sleep(10);
++		return false;
++	}
++	amp.why = NULL;
++	amp.warm = amp.on = true;
++	return true;
++}
++
++/* While it plays: the status register and the chip's own temperature. */
++bool
++sagit_amp_flags(uint16_t *status, uint16_t *temperature)
++{
++	return amp.on && amp_get(0x10, status) == 0 && amp_get(0x16, temperature) == 0;
++}
++
++void
++sagit_amp_line(char *out, size_t size)
++{
++	snprintf(out, size, "AMP %s%s%s", !amp.chip ? "off" : amp.on ? "on" : amp.warm ? "ready" : "found", amp.why ? " " : "", amp.why ? amp.why : "");
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 9f04b13..e2c43d9 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -704,6 +704,7 @@ extern unsigned sagit_modem_rows(const char **rows, unsigned max);      /* Sagit
+ extern bool sagit_modem_state(char *out, size_t size);                  /* SagitModem.cpp */
+ bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
+ void sagit_haptic_line(char *out, size_t size);
++extern bool sagit_audio_line(char *out, size_t size);                   /* SagitAudio.cpp */
+ unsigned sagit_warm_line(char *out, size_t size);      /* sagit_warm.c: "WARM n/m MB t ms reason", 0 when off */
+ const char *sagit_inventory_line(unsigned i);
+ bool sagit_fpc_code(char *out, size_t size);                   /* sagit_fpc.c, strip row 1 */
+@@ -1029,6 +1030,10 @@ sagit_input_overlay_full(void)
+ 	char haptic[68], mtl[68];
+ 	sagit_haptic_line(haptic, sizeof(haptic));
+ 	rows[offset++] = haptic;
++	char sound[68];
++	if (sagit_audio_line(sound, sizeof(sound))) {   /* off without sagit_audio=N (SagitAudio.cpp) */
++		rows[offset++] = sound;
++	}
+ 	char warm[68];
+ 	if (sagit_warm_line(warm, sizeof(warm))) {      /* off without sagit_warm=MB (sagit_warm.c) */
+ 		rows[offset++] = warm;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 1ae7116..93d82fe 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -65,6 +65,7 @@ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_perf_init(void);
+ extern void sagit_modem_init(void);          /* SagitModem.cpp: off unless sagit_wifi=N */
++extern void sagit_audio_init(void);          /* SagitAudio.cpp: off unless sagit_audio=N */
+ extern void sagit_fpc_start(void);           /* sagit_fpc.c, Job 4: off unless sagit_fpc=1 */
+ extern void sweet_gpu_init(void);
+ extern void sweet_touch_init(void);
+@@ -1295,6 +1296,7 @@ sweet_ufs_init(bool probe_only)
+ 	sweet_gpu_init();
+ 	sailfish_wlan_init();
+ 	sagit_modem_init();
++	sagit_audio_init();
+ 	return 0;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SagitAudio.cpp b/iokit/Kernel/arm/SagitAudio.cpp
+new file mode 100644
+index 0000000..de239f4
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitAudio.cpp
+@@ -0,0 +1,2519 @@
++/*
++ * SAGIT (Xiaomi Mi 6): sound. iOS's samples (/dev/sweet-audio, written by our CoreAudio plug-in in mediaserverd) go
++ * through the phone's sound processor (the ADSP) to the amplifier of the two speakers (sagit_tfa.c). No modem and no
++ * radio is involved. Off without the boot-arg:
++ *
++ *   sagit_audio=1  the whole path below
++ *   sagit_audio=2  no hardware at all: the samples are taken at the speaker's pace and the first 60 s are kept in a file
++ *                  on the data volume (/private/var/tmp/sagit-sound.raw), for the VM test
++ *   sagit_soundcap=N  dB under the loudest that the volume slider's top stands for (default 12 with speaker protection,
++ *                  20 without; 0 to 60)
++ *
++ * The steps, each named on the status strip before it is tried:
++ *   1  the ADSP's firmware is on the phone's own "modem" partition (image/adsp.*, read only)
++ *   2  the ADSP boots: CX turbo vote, SMP2P, TrustZone's PAS calls with id 1 as Android makes them, READY
++ *   3  GLINK and QRTR on the lpass edge, then the APR channel; the ADSP's core says ready
++ *   4  the speaker port (quaternary MI2S, 48 kHz, 16 bit, 1.536 MHz) runs for the amplifier's first start
++ *   5  the ADSP's reads of our buffers (LPASS SMMU, stream 1) through an identity context bank
++ *   6  sessions: the port, the stream and the amplifier go up when iOS plays, down 5 s after it stopped
++ *
++ * Steps 1 to 5 were worked out and proven on a Pixel 2 XL (same MSM8998) by the ios-taimen project, whose patches 0317
++ * to 0330 this file is a port of: SMEM, GLINK, QRTR, APR and the message formats are theirs, unchanged. Different on
++ * the Mi 6 (from Xiaomi's device tree and sound settings): the ADSP's memory is 30 MB, the port sends data on SD0
++ * (the Pixel: SD1) with 16-bit samples, the firmware comes from the FAT partition, the amplifier is an NXP TFA9888.
++ */
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <libkern/OSAtomic.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <miscfs/devfs/devfs.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/ioccom.h>
++#include <sys/param.h>
++#include <sys/uio.h>
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" bool sagit_rpm_select(void);                                 /* sweet_rpm.c */
++extern "C" bool sweet_rpm_rail_level(uint32_t type, uint32_t level);
++extern "C" bool sweet_gpu_ready(void);
++extern "C" uint64_t sweet_fb_stat_swaps;                                /* iOS pictures, SweetFramebuffer.cpp */
++extern "C" void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
++extern "C" int sagit_file_load(const char *path, uint32_t max, void **data, uint32_t *len);     /* sagit_file.c */
++extern "C" void sagit_file_free(void *data, uint32_t len);
++extern "C" int sagit_file_append(const char *path, const void *data, uint32_t len, uint64_t at);
++extern "C" bool sagit_amp_init(void);                                   /* sagit_tfa.c */
++extern "C" int sagit_amp_maker(void);
++extern "C" bool sagit_amp_script(const uint8_t *file, uint32_t len);
++extern "C" bool sagit_amp_power(bool on);
++extern "C" bool sagit_amp_flags(uint16_t *status, uint16_t *temperature);
++extern "C" void sagit_amp_line(char *out, size_t size);
++extern "C" void sagit_audio_init(void);
++extern "C" bool sagit_audio_line(char *out, size_t size);
++
++#define LOG(fmt, ...)           IOLog("SAGIT AUDIO: " fmt "\n", ##__VA_ARGS__)
++
++#define SMEM_PA                 0x86000000ull
++#define SMEM_SIZE               0x00200000u
++#define TCSR_MUTEX_PA           0x01F40000ull
++#define SMEM_HWLOCK             3
++#define HOST_APPS               0
++#define HOST_ADSP               2
++#define ITEM_ADSP_CRASH         423
++#define ITEM_SMP2P_OUT          429             /* apps -> adsp */
++#define ITEM_SMP2P_IN           443             /* adsp -> apps */
++#define ITEM_GLINK              478
++#define ITEM_GLINK_RX           480
++
++#define APCS_GLB_PA             0x17911000ull
++#define APCS_IPC                0x008
++#define ADSP_SMP2P_BIT          10
++#define ADSP_GLINK_BIT          9
++
++#define POOL_PA                 0x8A000000ull   /* free RAM below SPSS (0x8ab00000), after the modem driver's pool; not XNU's */
++#define POOL_SIZE               0x00100000ull
++#define ADSP_PA                 0x8B200000ull   /* pil_adsp_region in Xiaomi's device tree */
++#define ADSP_SIZE               0x01E00000ull
++#define ADSP_PAS_ID             1
++
++#define SCM_FN(svc, cmd)        (0x42000000u | ((uint32_t)(svc) << 8) | (uint32_t)(cmd))
++
++#define PT_LOAD                 1
++#define MDT_TYPE_MASK           (7u << 24)
++#define MDT_TYPE_HASH           (2u << 24)
++#define MDT_RELOCATABLE         (1u << 27)
++
++#define SMP2P_MAGIC             0x504D5324u     /* "$SMP" */
++#define SMP2P_MAX_ENTRY         16
++#define SLAVE_ERR_FATAL         (1u << 0)
++#define SLAVE_READY             (1u << 1)
++
++struct elf32_ehdr {
++	uint8_t  e_ident[16];
++	uint16_t e_type, e_machine;
++	uint32_t e_version, e_entry, e_phoff, e_shoff, e_flags;
++	uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
++} __attribute__((packed));
++struct elf32_phdr {
++	uint32_t p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align;
++} __attribute__((packed));
++
++struct smem_global_entry { uint32_t allocated, offset, size, aux_base; } __attribute__((packed));
++struct smem_header {
++	uint32_t proc_comm[16];
++	uint32_t version[32];
++	uint32_t initialized, free_offset, available, reserved;
++	struct smem_global_entry toc[512];
++} __attribute__((packed));
++struct smem_pt_entry { uint32_t offset, size, flags; uint16_t host0, host1; uint32_t cacheline, rsvd[7]; } __attribute__((packed));
++struct smem_pt { uint8_t magic[4]; uint32_t version, num_entries, rsvd[5]; } __attribute__((packed));
++struct smem_part_hdr { uint8_t magic[4]; uint16_t host0, host1; uint32_t size, free_uncached, free_cached, rsvd[3]; } __attribute__((packed));
++struct smem_priv_entry { uint16_t canary, item; uint32_t size; uint16_t pad_data, pad_hdr; uint32_t rsvd; } __attribute__((packed));
++struct smp2p_hdr { uint32_t magic; uint8_t version, features[3]; uint16_t local_pid, remote_pid, total, valid; uint32_t flags; } __attribute__((packed));
++struct smp2p_entry { char name[16]; uint32_t value; } __attribute__((packed));
++
++static inline void mb(void) { __asm__ volatile ("dsb sy" ::: "memory"); }
++
++static uint64_t t0;                     /* the ADSP's reset, for the GLINK/QRTR/APR log */
++static unsigned
++ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return (unsigned)(ns / 1000000);
++}
++#define T   ms() / 1000, ms() % 1000
++
++static uint64_t
++now_ms(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000;
++}
++
++/* ---------------------------------------------------------------- the audio pool */
++
++static IOMemoryMap *pool_map;
++static uint8_t *pool;                   /* write-combined */
++static uint64_t pool_used;
++
++static bool
++pool_init(void)
++{
++	if (pool != NULL) {
++		return true;
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(POOL_PA, POOL_SIZE, kIODirectionInOut);
++	pool_map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++	OSSafeReleaseNULL(md);
++	if (pool_map == NULL) {
++		return false;
++	}
++	pool = (uint8_t *)pool_map->getVirtualAddress();
++	return true;
++}
++
++static void *
++pool_alloc(uint64_t size, uint64_t *pa)
++{
++	size = (size + 0xfff) & ~0xfffull;
++	if (pool == NULL || pool_used + size > POOL_SIZE) {
++		return NULL;
++	}
++	*pa = POOL_PA + pool_used;
++	void *va = pool + pool_used;
++	pool_used += size;
++	bzero(va, size);
++	return va;
++}
++
++/* ---------------------------------------------------------------- TrustZone */
++
++static uint64_t
++smc(uint64_t a[8])
++{
++	register uint64_t x0 __asm__("x0") = a[0], x1 __asm__("x1") = a[1], x2 __asm__("x2") = a[2],
++	    x3 __asm__("x3") = a[3], x4 __asm__("x4") = a[4], x5 __asm__("x5") = a[5], x6 __asm__("x6") = a[6],
++	    x7 __asm__("x7") = a[7];
++	__asm__ volatile ("smc #0"
++            : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++            :
++            : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	a[0] = x0; a[1] = x1; a[2] = x2; a[3] = x3; a[4] = x4; a[5] = x5; a[6] = x6; a[7] = x7;
++	return x0;
++}
++
++/* A standard SCM call; long calls return INTERRUPTED (1): resume with x0 = 1 and x6. */
++static uint64_t
++scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *res1)
++{
++	uint64_t args[8] = { fn, arginfo, a, b, c, 0, 0, 0 };
++
++	smc(args);
++	for (unsigned n = 0; args[0] == 1 && n < 100000; n++) {
++		uint64_t again[8] = { 1, arginfo, a, b, c, 0, args[6], 0 };
++		memcpy(args, again, sizeof(args));
++		smc(args);
++	}
++	if (res1 != NULL) {
++		*res1 = args[1];
++	}
++	return args[0];
++}
++
++/* ---------------------------------------------------------------- SMEM and SMP2P */
++
++static IOMemoryMap *smem_map;
++static uint8_t *smem;
++static volatile uint32_t *smem_mutex, *apcs;
++
++static bool
++smem_init(void)
++{
++	if (smem != NULL) {
++		return true;
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(SMEM_PA, SMEM_SIZE, kIODirectionInOut);
++	smem_map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++	OSSafeReleaseNULL(md);
++	smem_mutex = (volatile uint32_t *)ml_io_map(TCSR_MUTEX_PA + SMEM_HWLOCK * 0x1000, 0x1000);
++	apcs = (volatile uint32_t *)ml_io_map(APCS_GLB_PA, 0x1000);
++	if (smem_map == NULL || smem_mutex == NULL || apcs == NULL) {
++		LOG("SMEM map failed (smem %p, mutex %p, apcs %p)", smem_map, smem_mutex, apcs);
++		return false;
++	}
++	smem = (uint8_t *)smem_map->getVirtualAddress();
++	return true;
++}
++
++static struct smem_part_hdr *
++smem_partition(uint16_t a, uint16_t b)
++{
++	struct smem_pt *pt = (struct smem_pt *)(smem + SMEM_SIZE - 0x1000);
++	struct smem_pt_entry *e = (struct smem_pt_entry *)(pt + 1);
++
++	if (memcmp(pt->magic, "$TOC", 4) != 0 || pt->num_entries > 64) {
++		return NULL;
++	}
++	for (uint32_t i = 0; i < pt->num_entries; i++) {
++		if (e[i].offset != 0 && e[i].size != 0 && e[i].offset < SMEM_SIZE &&
++		    ((e[i].host0 == a && e[i].host1 == b) || (e[i].host0 == b && e[i].host1 == a))) {
++			return (struct smem_part_hdr *)(smem + e[i].offset);
++		}
++	}
++	return NULL;
++}
++
++static uint32_t
++smem_part_cacheline(const struct smem_part_hdr *p)
++{
++	struct smem_pt *pt = (struct smem_pt *)(smem + SMEM_SIZE - 0x1000);
++	struct smem_pt_entry *e = (struct smem_pt_entry *)(pt + 1);
++	uint32_t off = (uint32_t)((const uint8_t *)p - smem);
++	for (uint32_t i = 0; i < pt->num_entries && i < 64; i++) {
++		if (e[i].offset == off) {
++			return e[i].cacheline != 0 ? e[i].cacheline : 8;
++		}
++	}
++	return 8;
++}
++
++/* An item of a private partition, uncached list then cached list (SagitModem.cpp). */
++static void *
++smem_part_get(struct smem_part_hdr *p, uint16_t item, uint32_t *size)
++{
++	uint8_t *e, *end;
++
++	if (p == NULL || memcmp(p->magic, "$PRT", 4) != 0 || p->free_uncached > p->size ||
++	    p->free_cached > p->size || p->free_uncached > p->free_cached) {
++		return NULL;
++	}
++	e = (uint8_t *)p + sizeof(*p);
++	end = (uint8_t *)p + p->free_uncached;
++	while (e + sizeof(struct smem_priv_entry) <= end) {
++		struct smem_priv_entry *h = (struct smem_priv_entry *)e;
++		if (h->canary != 0xA5A5) {
++			return NULL;
++		}
++		if (h->item == item) {
++			if (size != NULL) {
++				*size = h->size - h->pad_data;
++			}
++			return e + sizeof(*h) + h->pad_hdr;
++		}
++		e += sizeof(*h) + h->pad_hdr + h->size;
++	}
++	uint32_t cl = smem_part_cacheline(p);
++	uint32_t hdr = (uint32_t)((sizeof(struct smem_priv_entry) + cl - 1) / cl * cl);
++	e = (uint8_t *)p + p->size - hdr;
++	end = (uint8_t *)p + p->free_cached;
++	while (e > end && e >= (uint8_t *)p + sizeof(*p)) {
++		struct smem_priv_entry *h = (struct smem_priv_entry *)e;
++		if (h->canary != 0xA5A5 || h->size > p->size) {
++			return NULL;
++		}
++		if (h->item == item) {
++			if (size != NULL) {
++				*size = h->size - h->pad_data;
++			}
++			return e - h->size;
++		}
++		e -= h->size + hdr;
++	}
++	return NULL;
++}
++
++static void *
++smem_global_get(uint16_t item, uint32_t *size)
++{
++	struct smem_header *h = (struct smem_header *)smem;
++	if (item >= 512 || !h->toc[item].allocated || h->toc[item].offset >= SMEM_SIZE) {
++		return NULL;
++	}
++	if (size != NULL) {
++		*size = h->toc[item].size;
++	}
++	return smem + h->toc[item].offset;
++}
++
++/* The TCSR hwlock: write the APPS id 1, ours if it reads back (shared with the modem thread). */
++static bool
++smem_lock(void)
++{
++	for (unsigned i = 0; i < 100000; i++) {
++		*smem_mutex = 1;
++		mb();
++		if (*smem_mutex == 1) {
++			return true;
++		}
++		IODelay(1);
++	}
++	return false;
++}
++
++static void
++smem_unlock(void)
++{
++	mb();
++	*smem_mutex = 0;
++	mb();
++}
++
++static void *
++smem_alloc(struct smem_part_hdr *p, uint16_t item, uint32_t size)
++{
++	uint32_t aligned = (size + 7) & ~7u, need = sizeof(struct smem_priv_entry) + aligned;
++	void *v = smem_part_get(p, item, NULL);
++	if (v != NULL || p == NULL || !smem_lock()) {
++		return v;
++	}
++	v = smem_part_get(p, item, NULL);
++	if (v == NULL && p->free_uncached + need <= p->free_cached) {
++		struct smem_priv_entry *h = (struct smem_priv_entry *)((uint8_t *)p + p->free_uncached);
++		h->canary = 0xA5A5;
++		h->item = item;
++		h->size = aligned;
++		h->pad_data = (uint16_t)(aligned - size);
++		h->pad_hdr = 0;
++		h->rsvd = 0;
++		v = h + 1;
++		bzero(v, aligned);
++		mb();
++		p->free_uncached += need;
++		mb();
++	} else if (v == NULL) {
++		LOG("SMEM partition full: %#x..%#x, need %#x", p->free_uncached, p->free_cached, need);
++	}
++	smem_unlock();
++	return v;
++}
++
++static void
++apcs_kick(unsigned bit)
++{
++	mb();
++	apcs[APCS_IPC / 4] = 1u << bit;
++	mb();
++}
++
++static volatile uint32_t *
++smp2p_find(struct smp2p_hdr *h, const char *name)
++{
++	struct smp2p_entry *e = (struct smp2p_entry *)(h + 1);
++	char want[16] = {};
++	memcpy(want, name, strlen(name) < 16 ? strlen(name) : 15);
++	for (uint32_t i = 0; i < h->valid && i < SMP2P_MAX_ENTRY; i++) {
++		if (memcmp(e[i].name, want, 16) == 0) {
++			return &e[i].value;
++		}
++	}
++	return NULL;
++}
++
++static volatile uint32_t *
++smp2p_add(struct smp2p_hdr *o, const char *name, uint32_t value)
++{
++	struct smp2p_entry *e = (struct smp2p_entry *)(o + 1);
++	volatile uint32_t *v = smp2p_find(o, name);
++	if (v != NULL || o->valid >= o->total || o->valid >= SMP2P_MAX_ENTRY) {
++		return v;
++	}
++	bzero(e[o->valid].name, sizeof(e[o->valid].name));
++	memcpy(e[o->valid].name, name, strlen(name) < 16 ? strlen(name) : 15);
++	e[o->valid].value = value;
++	mb();
++	o->valid++;
++	apcs_kick(ADSP_SMP2P_BIT);
++	return &e[o->valid - 1].value;
++}
++
++static struct smp2p_hdr *
++smp2p_create_out(struct smem_part_hdr *p)
++{
++	struct smp2p_hdr *o = (struct smp2p_hdr *)smem_alloc(p, ITEM_SMP2P_OUT,
++	    sizeof(struct smp2p_hdr) + SMP2P_MAX_ENTRY * sizeof(struct smp2p_entry));
++	if (o == NULL || o->version != 0) {
++		return o;
++	}
++	o->magic = SMP2P_MAGIC;
++	o->local_pid = HOST_APPS;
++	o->remote_pid = HOST_ADSP;
++	o->total = SMP2P_MAX_ENTRY;
++	o->valid = 0;
++	o->features[0] = 1;                         /* SSR_ACK */
++	mb();
++	o->version = 1;                             /* validates the item */
++	apcs_kick(ADSP_SMP2P_BIT);
++	return o;
++}
++
++/* The ADSP's crash text (item 423, global heap, else the partition). */
++static void
++adsp_crash_reason(struct smem_part_hdr *part)
++{
++	uint32_t n = 0;
++	const char *r = (const char *)smem_global_get(ITEM_ADSP_CRASH, &n);
++	if (r == NULL) {
++		r = (const char *)smem_part_get(part, ITEM_ADSP_CRASH, &n);
++	}
++	if (r == NULL || n == 0) {
++		LOG("no crash reason (item %u)", ITEM_ADSP_CRASH);
++		return;
++	}
++	char buf[160];
++	uint32_t k = 0;
++	for (uint32_t i = 0; i < n && k + 1 < sizeof(buf); i++) {
++		buf[k++] = (r[i] >= 0x20 && r[i] < 0x7f) ? r[i] : (r[i] == 0 ? '\0' : '.');
++		if (r[i] == 0) {
++			break;
++		}
++	}
++	buf[k] = 0;
++	LOG("crash reason (item %u, %u bytes): %s", ITEM_ADSP_CRASH, n, buf);
++}
++
++/* ---------------------------------------------------------------- 1: the firmware on the phone's own partition */
++
++#include "SagitFat.h"
++
++#define MDT_MAX                 0x10000u
++static struct fat *fw_fat;
++static uint8_t *fw_mdt;
++static uint32_t fw_mdt_len;
++
++static bool
++fw_find(void)
++{
++	struct fat_file ff;
++	fw_fat = (struct fat *)IOMallocZeroData(sizeof(struct fat));
++	fw_mdt = (uint8_t *)IOMallocZeroData(MDT_MAX);
++	if (fw_fat == NULL || fw_mdt == NULL || !fat_mount(fw_fat, "modem") || !fat_open_path(fw_fat, "image/adsp.mdt", &ff) ||
++	    ff.size < sizeof(struct elf32_ehdr) || ff.size > MDT_MAX || fat_read(fw_fat, &ff, 0, fw_mdt, ff.size) != 0) {
++		LOG("1: no image/adsp.mdt on the modem partition");
++		return false;
++	}
++	fw_mdt_len = ff.size;
++	const struct elf32_ehdr *eh = (const struct elf32_ehdr *)fw_mdt;
++	if (memcmp(eh->e_ident, "\177ELF", 4) != 0 || eh->e_ident[4] != 1 || eh->e_phentsize != sizeof(struct elf32_phdr) ||
++	    eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(struct elf32_phdr) > fw_mdt_len) {
++		LOG("1: adsp.mdt (%u bytes) is not a 32-bit ELF with its program headers", fw_mdt_len);
++		return false;
++	}
++	LOG("1: adsp.mdt %u bytes, %u program headers", fw_mdt_len, eh->e_phnum);
++	return true;
++}
++
++/* ---------------------------------------------------------------- 2: the ADSP by PAS */
++
++static struct smem_part_hdr *adsp_part;
++static struct smp2p_hdr *smp2p_out;
++
++static bool
++pas_loads(const struct elf32_phdr *p)
++{
++	return p->p_type == PT_LOAD && (p->p_flags & MDT_TYPE_MASK) != MDT_TYPE_HASH && p->p_memsz != 0;
++}
++
++/* Linux qcom_mdt_load + qcom_scm_pas_auth_and_reset for the split adsp.*: TrustZone checks every byte before it runs */
++static bool
++pas_boot(void)
++{
++	const struct elf32_ehdr *eh = (const struct elf32_ehdr *)fw_mdt;
++	const struct elf32_phdr *ph = (const struct elf32_phdr *)(fw_mdt + eh->e_phoff);
++	uint32_t lo = ~0u, hi = 0;
++	bool reloc = false;
++	for (unsigned i = 0; i < eh->e_phnum; i++) {
++		if (pas_loads(&ph[i])) {
++			reloc |= (ph[i].p_flags & MDT_RELOCATABLE) != 0;
++			lo = MIN(lo, ph[i].p_paddr);
++			hi = MAX(hi, (ph[i].p_paddr + ph[i].p_memsz + 0xfff) & ~0xfffu);
++		}
++	}
++	uint64_t base = reloc ? lo : ADSP_PA;
++	for (unsigned i = 0; i < eh->e_phnum; i++) {
++		if (pas_loads(&ph[i]) && (ph[i].p_paddr < base || ph[i].p_paddr - base + (uint64_t)ph[i].p_memsz > ADSP_SIZE ||
++		    ph[i].p_filesz > ph[i].p_memsz)) {
++			LOG("2: segment %u (%#x, %#x bytes) does not fit the ADSP's memory", i, ph[i].p_paddr, ph[i].p_memsz);
++			return false;
++		}
++	}
++	if (hi <= lo) {
++		return false;
++	}
++
++	uint64_t meta_pa = 0, r1 = 0, r = scm(SCM_FN(2, 7), 1, ADSP_PAS_ID, 0, 0, &r1);
++	LOG("2: PAS_IS_SUPPORTED -> %lld/%llu", (int64_t)r, r1);
++	uint8_t *meta = (uint8_t *)pool_alloc(fw_mdt_len, &meta_pa);    /* contiguous for TrustZone */
++	if (meta == NULL) {
++		return false;
++	}
++	memcpy(meta, fw_mdt, fw_mdt_len);
++	mb();
++	r = scm(SCM_FN(2, 1), 2u | (2u << 6), ADSP_PAS_ID, meta_pa, 0, &r1);
++	LOG("2: PAS_INIT_IMAGE(%u bytes) -> %lld/%llu", fw_mdt_len, (int64_t)r, r1);
++	if (r != 0 || r1 != 0) {
++		return false;
++	}
++	if (reloc) {
++		r = scm(SCM_FN(2, 2), 3, ADSP_PAS_ID, ADSP_PA, hi - lo, &r1);
++		LOG("2: PAS_MEM_SETUP(%#llx + %#x) -> %lld/%llu", ADSP_PA, hi - lo, (int64_t)r, r1);
++		if (r != 0 || r1 != 0) {
++			return false;
++		}
++	}
++
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(ADSP_PA, ADSP_SIZE, kIODirectionInOut);
++	IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++	OSSafeReleaseNULL(md);
++	if (map == NULL) {
++		LOG("2: the ADSP's memory does not map");
++		return false;
++	}
++	uint8_t *region = (uint8_t *)map->getVirtualAddress();
++	uint64_t copied = 0, t = now_ms();
++	bool ok = true;
++	for (unsigned i = 0; i < eh->e_phnum && ok; i++) {
++		if (!pas_loads(&ph[i])) {
++			continue;
++		}
++		uint8_t *to = region + (ph[i].p_paddr - base);
++		if (ph[i].p_filesz != 0) {
++			char path[24];
++			struct fat_file ff;
++			snprintf(path, sizeof(path), "image/adsp.b%02u", i);
++			ok = fat_open_path(fw_fat, path, &ff) && ff.size == ph[i].p_filesz && fat_read(fw_fat, &ff, 0, to, ff.size) == 0;
++			if (!ok) {
++				LOG("2: %s: missing, the wrong size or not readable", path);
++				break;
++			}
++			copied += ff.size;
++		}
++		bzero(to + ph[i].p_filesz, ph[i].p_memsz - ph[i].p_filesz);
++	}
++	mb();
++	map->release();
++	if (!ok) {
++		return false;
++	}
++	LOG("2: %llu bytes of firmware into the ADSP's memory in %llu ms", copied, now_ms() - t);
++	r = scm(SCM_FN(2, 5), 1, ADSP_PAS_ID, 0, 0, &r1);
++	LOG("2: PAS_AUTH_AND_RESET -> %lld/%llu", (int64_t)r, r1);
++	return r == 0 && r1 == 0;
++}
++
++static bool
++adsp_start(void)
++{
++	if (!pool_init() || !smem_init()) {
++		LOG("2: pool or SMEM map failed");
++		return false;
++	}
++	adsp_part = smem_partition(HOST_APPS, HOST_ADSP);
++	if (adsp_part == NULL || memcmp(adsp_part->magic, "$PRT", 4) != 0) {
++		LOG("2: no APPS<->ADSP SMEM partition");
++		return false;
++	}
++	/* never over a DSP that already ran: its items would be stale */
++	uint32_t n = 0;
++	if (smem_part_get(adsp_part, ITEM_SMP2P_IN, &n) != NULL || smem_part_get(adsp_part, ITEM_GLINK_RX, &n) != NULL) {
++		LOG("2: the ADSP ran before in this power cycle (SMEM items %u/%u): not starting it", ITEM_SMP2P_IN, ITEM_GLINK_RX);
++		return false;
++	}
++	/* Android's proxy vote, kept for the run: CX at turbo ("rwcx" level 384) */
++	bool cx = sagit_rpm_select() && sweet_rpm_rail_level(0x78637772u, 0x180);
++	LOG("2: SMEM partition %u bytes, free %#x..%#x; CX turbo vote %s", adsp_part->size, adsp_part->free_uncached,
++	    adsp_part->free_cached, cx ? "ok" : "FAILED");
++	if (!cx) {
++		return false;
++	}
++	smp2p_out = smp2p_create_out(adsp_part);
++	if (smp2p_out == NULL || smp2p_add(smp2p_out, "master-kernel", 0) == NULL) {
++		LOG("2: SMP2P out (item %u) failed", ITEM_SMP2P_OUT);
++		return false;
++	}
++	if (!pas_boot()) {
++		return false;
++	}
++	t0 = mach_absolute_time();
++	uint64_t t1 = now_ms();
++	struct smp2p_hdr *in = NULL;
++	volatile uint32_t *slave = NULL;
++	while (now_ms() - t1 < 5000) {
++		if (in == NULL) {
++			in = (struct smp2p_hdr *)smem_part_get(adsp_part, ITEM_SMP2P_IN, &n);
++		}
++		if (in != NULL && in->magic == SMP2P_MAGIC && slave == NULL) {
++			slave = smp2p_find(in, "slave-kernel");
++		}
++		if (slave != NULL && (*slave & (SLAVE_READY | SLAVE_ERR_FATAL)) != 0) {
++			break;
++		}
++		IOSleep(1);
++	}
++	if (slave == NULL || (*slave & SLAVE_ERR_FATAL) != 0 || (*slave & SLAVE_READY) == 0) {
++		LOG("2: the ADSP is not ready: SMP2P %s, slave-kernel %#x", in != NULL ? "there" : "absent", slave != NULL ? *slave : 0);
++		adsp_crash_reason(adsp_part);
++		return false;
++	}
++	LOG("2: the ADSP is READY %llu ms after its reset", now_ms() - t1);
++	return true;
++}
++
++/* ---------------------------------------------------------------- GLINK (lpass edge) */
++
++/*
++ * Stage 3 (0318): GLINK over SMEM in the APPS<->ADSP partition (descriptor 478, our TX FIFO 479,
++ * the ADSP's RX FIFO 480; doorbell APCS IPC bit 9), QRTR on IPCRTR with a pd-mapper that answers
++ * no domains, and APR on apr_audio_svc. Multi-channel GLINK and QRTR from ios-topaz 0144
++ * TopazAudio.cpp (a port of topaz-woa's Glink.c/Qrtr.c), with this file's SMEM and doorbell.
++ */
++
++#define ITEM_GLINK_DESC     478
++#define ITEM_GLINK_FIFO_TX  479
++#define ITEM_GLINK_FIFO_RX  480
++#define GLINK_TX_SIZE       0x4000
++
++enum {
++	CMD_VERSION = 0, CMD_VERSION_ACK = 1, CMD_OPEN = 2, CMD_CLOSE = 3, CMD_OPEN_ACK = 4, CMD_INTENT = 5,
++	CMD_RX_DONE = 6, CMD_RX_INTENT_REQ = 7, CMD_RX_INTENT_REQ_ACK = 8, CMD_TX_DATA = 9, CMD_CLOSE_ACK = 11,
++	CMD_TX_DATA_CONT = 12, CMD_READ_NOTIF = 13, CMD_RX_DONE_W_REUSE = 14, CMD_SIGNALS = 15,
++};
++
++#define MAX_CHANS           8
++#define OUR_INTENTS         8
++#define OUR_INTENT_SIZE     0x4400
++#define MAX_RINTENTS        256
++#define TXQ_LEN             32
++
++struct glink_msg { uint16_t cmd, p1; uint32_t p2; } __attribute__((packed));
++struct glink_data_hdr { struct glink_msg m; uint32_t chunk, left; } __attribute__((packed));
++
++typedef void (*glink_rx_t)(const uint8_t *data, uint32_t len);
++
++struct rintent { uint32_t id, size; bool used; };
++struct chan {
++	char       name[32];
++	glink_rx_t rx;                          /* NULL: not ours, only acked */
++	uint16_t   lcid;
++	uint32_t   rcid;
++	bool       remote_open, open_sent, open_acked, intents_sent, intent_req_sent;
++	struct rintent ri[MAX_RINTENTS];
++	uint32_t   ri_count;
++	uint8_t   *asm_buf;                     /* reassembly, OUR_INTENT_SIZE */
++	uint32_t   asm_len;
++	void      *txq[TXQ_LEN];
++	uint32_t   txq_len[TXQ_LEN];
++	uint32_t   txq_head, txq_tail, txq_drops;
++	uint32_t   rx_pkts, tx_pkts, ri_lost, intent_reqs;
++};
++
++static volatile uint32_t *g_desc;               /* [0] tx tail [1] tx head [2] rx tail [3] rx head */
++static uint8_t *g_tx, *g_rx;
++static uint32_t g_rx_len, g_features = 1, g_next_intent = 1, g_chans;
++static struct chan *g_ch;                       /* MAX_CHANS */
++static uint32_t g_rx_msgs, g_tx_msgs;
++static bool g_dead;
++
++static uint32_t
++rx_avail(void)
++{
++	uint32_t h = g_desc[3], t = g_desc[2];
++	return h >= t ? h - t : g_rx_len - t + h;
++}
++
++static void
++rx_peek(uint32_t off, void *dst, uint32_t n)
++{
++	uint32_t t = g_desc[2] + off;
++	if (t >= g_rx_len) {
++		t -= g_rx_len;
++	}
++	uint32_t n1 = MIN(n, g_rx_len - t);
++	memcpy(dst, g_rx + t, n1);
++	if (n > n1) {
++		memcpy((uint8_t *)dst + n1, g_rx, n - n1);
++	}
++}
++
++static void
++rx_advance(uint32_t n)
++{
++	uint32_t t = g_desc[2] + n;
++	if (t >= g_rx_len) {
++		t -= g_rx_len;
++	}
++	mb();
++	g_desc[2] = t;
++}
++
++static uint32_t
++tx_put(uint32_t head, const void *src, uint32_t n)
++{
++	uint32_t n1 = MIN(n, GLINK_TX_SIZE - head);
++	memcpy(g_tx + head, src, n1);
++	if (n > n1) {
++		memcpy(g_tx, (const uint8_t *)src + n1, n - n1);
++	}
++	head += n;
++	return head >= GLINK_TX_SIZE ? head - GLINK_TX_SIZE : head;
++}
++
++static bool
++tx_write(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
++{
++	uint32_t head = 0, tail, avail, n;
++
++	for (n = 0; n < 1000; n++) {
++		head = g_desc[1];
++		tail = g_desc[0];
++		avail = tail <= head ? GLINK_TX_SIZE - head + tail : tail - head;
++		avail = avail < 8 ? 0 : avail - 8;
++		if (avail >= ((hlen + dlen + 7) & ~7u)) {
++			break;
++		}
++		IODelay(100);
++	}
++	if (n == 1000) {
++		LOG("glink TX FIFO full");
++		return false;
++	}
++	head = tx_put(head, hdr, hlen);
++	if (dlen != 0) {
++		head = tx_put(head, data, dlen);
++	}
++	head = (head + 7) & ~7u;
++	if (head >= GLINK_TX_SIZE) {
++		head -= GLINK_TX_SIZE;
++	}
++	mb();
++	g_desc[1] = head;
++	mb();
++	apcs_kick(ADSP_GLINK_BIT);
++	g_tx_msgs++;
++	return true;
++}
++
++static void
++send_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
++{
++	struct glink_msg m = { cmd, p1, p2 };
++	tx_write(&m, sizeof(m), NULL, 0);
++}
++
++static struct chan *
++by_name(const char *name)
++{
++	for (uint32_t i = 0; i < g_chans; i++) {
++		if (strcmp(g_ch[i].name, name) == 0) {
++			return &g_ch[i];
++		}
++	}
++	return NULL;
++}
++
++static struct chan *
++by_rcid(uint32_t rcid)
++{
++	for (uint32_t i = 0; i < g_chans; i++) {
++		if (g_ch[i].remote_open && g_ch[i].rcid == rcid) {
++			return &g_ch[i];
++		}
++	}
++	return NULL;
++}
++
++static struct chan *
++add_chan(const char *name)
++{
++	if (g_chans == MAX_CHANS) {
++		return NULL;
++	}
++	struct chan *c = &g_ch[g_chans];
++	bzero(c, sizeof(*c));
++	strlcpy(c->name, name, sizeof(c->name));
++	c->lcid = (uint16_t)(g_chans + 1);
++	g_chans++;
++	return c;
++}
++
++static void
++glink_register(const char *name, glink_rx_t rx)
++{
++	struct chan *c = by_name(name);
++	if (c == NULL) {
++		c = add_chan(name);
++	}
++	if (c != NULL) {
++		c->rx = rx;
++		c->asm_buf = (uint8_t *)IOMallocZero(OUR_INTENT_SIZE);
++	}
++}
++
++static void
++send_open(struct chan *c)
++{
++	struct { struct glink_msg m; char name[32]; } req;
++	uint32_t len = (uint32_t)strlen(c->name) + 1;
++
++	bzero(&req, sizeof(req));
++	req.m.cmd = CMD_OPEN;
++	req.m.p1 = c->lcid;
++	req.m.p2 = len;
++	memcpy(req.name, c->name, len);
++	tx_write(&req, (8 + len + 7) & ~7u, NULL, 0);
++	c->open_sent = true;
++	LOG("t=%u.%03u glink OPEN \"%s\" lcid %u", T, c->name, c->lcid);
++}
++
++static void
++advertise_intents(struct chan *c, uint32_t count, uint32_t size)
++{
++	struct { struct glink_msg m; uint32_t pair[2 * OUR_INTENTS]; } m;
++
++	count = MIN(count, (uint32_t)OUR_INTENTS);
++	m.m.cmd = CMD_INTENT;
++	m.m.p1 = c->lcid;
++	m.m.p2 = count;
++	for (uint32_t i = 0; i < count; i++) {
++		m.pair[2 * i] = size;
++		m.pair[2 * i + 1] = g_next_intent++;
++	}
++	tx_write(&m, sizeof(struct glink_msg) + 8 * count, NULL, 0);
++}
++
++static bool
++chan_up(const struct chan *c)
++{
++	return c->remote_open && c->open_acked;
++}
++
++static bool
++glink_chan_up(const char *name)
++{
++	struct chan *c = by_name(name);
++	return c != NULL && chan_up(c);
++}
++
++static bool
++try_send(struct chan *c, const void *data, uint32_t len)
++{
++	uint32_t i;
++
++	for (i = 0; i < c->ri_count; i++) {
++		if (!c->ri[i].used && c->ri[i].size >= len) {
++			break;
++		}
++	}
++	if (i == c->ri_count) {
++		if (!c->intent_req_sent) {
++			send_cmd(CMD_RX_INTENT_REQ, c->lcid, len);
++			c->intent_req_sent = true;
++			c->intent_reqs++;
++		}
++		return false;
++	}
++	struct glink_data_hdr h = { { CMD_TX_DATA, c->lcid, c->ri[i].id }, len, 0 };
++	c->ri[i].used = true;
++	c->tx_pkts++;
++	return tx_write(&h, sizeof(h), data, len);
++}
++
++static void
++pump(struct chan *c)
++{
++	while (chan_up(c) && c->txq_head != c->txq_tail &&
++	    try_send(c, c->txq[c->txq_head % TXQ_LEN], c->txq_len[c->txq_head % TXQ_LEN])) {
++		IOFree(c->txq[c->txq_head % TXQ_LEN], c->txq_len[c->txq_head % TXQ_LEN]);
++		c->txq_head++;
++	}
++}
++
++/* queue a packet: it goes out when the channel is up and the ADSP has an intent for it */
++static bool
++glink_send(const char *name, const void *data, uint32_t len)
++{
++	struct chan *c = by_name(name);
++	void *copy;
++
++	if (c == NULL || c->txq_tail - c->txq_head >= TXQ_LEN || len == 0 || (copy = IOMalloc(len)) == NULL) {
++		if (c != NULL) {
++			c->txq_drops++;
++		}
++		return false;
++	}
++	memcpy(copy, data, len);
++	c->txq[c->txq_tail % TXQ_LEN] = copy;
++	c->txq_len[c->txq_tail % TXQ_LEN] = len;
++	c->txq_tail++;
++	pump(c);
++	return true;
++}
++
++static bool
++rx_one(void)
++{
++	struct glink_msg m;
++	uint32_t avail = rx_avail(), n;
++	struct chan *c;
++
++	if (avail < sizeof(m)) {
++		return false;
++	}
++	rx_peek(0, &m, sizeof(m));
++	g_rx_msgs++;
++
++	switch (m.cmd) {
++	case CMD_VERSION:
++		LOG("t=%u.%03u glink VERSION %u features %x", T, m.p1, m.p2);
++		rx_advance(8);
++		if (m.p1 != 0) {
++			g_features &= m.p2;
++			send_cmd(CMD_VERSION_ACK, 1, g_features);
++		}
++		break;
++	case CMD_VERSION_ACK:
++		LOG("t=%u.%03u glink VERSION_ACK %u features %x", T, m.p1, m.p2);
++		rx_advance(8);
++		if (m.p1 != 0 && m.p2 != g_features) {
++			g_features &= m.p2;
++			send_cmd(CMD_VERSION, 1, g_features);
++		}
++		break;
++	case CMD_OPEN: {
++		char name[33];
++		n = (8 + m.p2 + 7) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		bzero(name, sizeof(name));
++		rx_peek(8, name, MIN(m.p2, 32u));
++		rx_advance(n);
++		c = by_name(name);
++		if (c == NULL) {
++			c = add_chan(name);
++		}
++		LOG("t=%u.%03u glink ADSP OPEN \"%s\" rcid %u%s", T, name, m.p1, (c != NULL && c->rx != NULL) ? "" : " (no client)");
++		if (c != NULL) {
++			c->rcid = m.p1;
++			c->remote_open = true;
++			send_cmd(CMD_OPEN_ACK, (uint16_t)c->rcid, 0);
++			if (c->rx != NULL && !c->open_sent) {
++				send_open(c);
++			}
++		}
++		break;
++	}
++	case CMD_OPEN_ACK:
++		rx_advance(8);
++		for (uint32_t i = 0; i < g_chans; i++) {
++			if (g_ch[i].lcid == m.p1) {
++				g_ch[i].open_acked = true;
++				LOG("t=%u.%03u glink OPEN_ACK \"%s\"", T, g_ch[i].name);
++			}
++		}
++		break;
++	case CMD_CLOSE:
++		rx_advance(8);
++		c = by_rcid(m.p1);
++		LOG("t=%u.%03u glink ADSP CLOSE rcid %u \"%s\"", T, m.p1, c != NULL ? c->name : "?");
++		send_cmd(CMD_CLOSE_ACK, (uint16_t)m.p1, 0);
++		if (c != NULL) {
++			c->remote_open = false;
++			c->ri_count = 0;
++		}
++		break;
++	case CMD_INTENT:
++		n = (8 + 8 * m.p2 + 7) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		c = by_rcid(m.p1);
++		for (uint32_t i = 0; c != NULL && i < m.p2; i++) {
++			uint32_t pair[2];
++			rx_peek(8 + 8 * i, pair, 8);
++			if (c->ri_count < MAX_RINTENTS) {
++				c->ri[c->ri_count].size = pair[0];
++				c->ri[c->ri_count].id = pair[1];
++				c->ri[c->ri_count].used = false;
++				c->ri_count++;
++			} else {
++				c->ri_lost++;
++			}
++		}
++		rx_advance(n);
++		if (c != NULL) {
++			c->intent_req_sent = false;
++			pump(c);
++		}
++		break;
++	case CMD_RX_DONE:
++	case CMD_RX_DONE_W_REUSE:
++		rx_advance(8);
++		c = by_rcid(m.p1);
++		for (uint32_t i = 0; c != NULL && i < c->ri_count; i++) {
++			if (c->ri[i].id == m.p2) {
++				if (m.cmd == CMD_RX_DONE_W_REUSE) {
++					c->ri[i].used = false;
++				} else {
++					c->ri[i] = c->ri[--c->ri_count];
++				}
++				break;
++			}
++		}
++		if (c != NULL) {
++			pump(c);
++		}
++		break;
++	case CMD_RX_INTENT_REQ:
++		rx_advance(8);
++		c = by_rcid(m.p1);
++		LOG("t=%u.%03u glink \"%s\" wants an intent of %u bytes", T, c != NULL ? c->name : "?", m.p2);
++		if (c != NULL) {
++			advertise_intents(c, 1, MAX(m.p2, (uint32_t)OUR_INTENT_SIZE));
++			send_cmd(CMD_RX_INTENT_REQ_ACK, c->lcid, 1);
++		}
++		break;
++	case CMD_RX_INTENT_REQ_ACK:
++		rx_advance(8);
++		c = by_rcid(m.p1);
++		if (c != NULL && m.p2 == 0) {
++			c->intent_req_sent = false;
++		}
++		break;
++	case CMD_CLOSE_ACK:
++	case CMD_SIGNALS:
++		rx_advance(8);
++		break;
++	case CMD_READ_NOTIF:
++		rx_advance(8);
++		apcs_kick(ADSP_GLINK_BIT);
++		break;
++	case CMD_TX_DATA:
++	case CMD_TX_DATA_CONT: {
++		uint32_t hdr[2];
++		if (avail < 16) {
++			return false;
++		}
++		rx_peek(8, hdr, 8);                     /* chunk_size, left_size */
++		n = (16 + hdr[0] + 7) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		c = by_rcid(m.p1);
++		if (c != NULL && c->asm_buf != NULL) {
++			if (m.cmd == CMD_TX_DATA) {
++				c->asm_len = 0;
++			}
++			if (c->asm_len + hdr[0] <= OUR_INTENT_SIZE) {
++				rx_peek(16, c->asm_buf + c->asm_len, hdr[0]);
++				c->asm_len += hdr[0];
++			}
++		}
++		rx_advance(n);
++		if (hdr[1] == 0 && c != NULL) {
++			c->rx_pkts++;
++			if (c->rx != NULL) {
++				c->rx(c->asm_buf, c->asm_len);
++			}
++			if (g_features & 1) {
++				send_cmd(CMD_RX_DONE_W_REUSE, c->lcid, m.p2);
++			} else {
++				send_cmd(CMD_RX_DONE, c->lcid, m.p2);
++				advertise_intents(c, 1, OUR_INTENT_SIZE);
++			}
++		}
++		break;
++	}
++	default:
++		LOG("t=%u.%03u glink unknown cmd %u (%x %x), RX stopped", T, m.cmd, m.p1, m.p2);
++		g_dead = true;
++		return false;
++	}
++	return true;
++}
++
++static bool
++glink_init(void)
++{
++	bool existed = smem_part_get(adsp_part, ITEM_GLINK_DESC, NULL) != NULL;
++
++	g_ch = (struct chan *)IOMallocZero(MAX_CHANS * sizeof(struct chan));
++	g_desc = (volatile uint32_t *)smem_alloc(adsp_part, ITEM_GLINK_DESC, 32);
++	g_tx = (uint8_t *)smem_alloc(adsp_part, ITEM_GLINK_FIFO_TX, GLINK_TX_SIZE);
++	if (g_ch == NULL || g_desc == NULL || g_tx == NULL) {
++		LOG("glink: no memory (desc %p tx %p)", g_desc, g_tx);
++		g_dead = true;
++		return false;
++	}
++	LOG("glink desc %s", existed ? "existed" : "ours");
++	g_desc[2] = 0;                              /* rx tail */
++	g_desc[1] = 0;                              /* tx head */
++	mb();
++	send_cmd(CMD_VERSION, 1, g_features);
++	return true;
++}
++
++static bool
++glink_poll(void)
++{
++	uint32_t rx0 = g_rx_msgs, tx0 = g_tx_msgs, sz = 0, i;
++
++	if (g_dead || g_desc == NULL) {
++		return false;
++	}
++	if (g_rx == NULL) {
++		g_rx = (uint8_t *)smem_part_get(adsp_part, ITEM_GLINK_FIFO_RX, &sz);
++		if (g_rx == NULL) {
++			return false;
++		}
++		g_rx_len = sz;
++		LOG("t=%u.%03u ADSP RX FIFO, %u bytes", T, sz);
++	}
++	for (i = 0; i < 64 && !g_dead && rx_one(); i++) {
++	}
++	for (i = 0; i < g_chans; i++) {
++		struct chan *c = &g_ch[i];
++		if (c->rx == NULL) {
++			continue;
++		}
++		/* the ADSP opens its channels first; if it has not after 8 s, open from our side */
++		if (!c->open_sent && ms() >= 8000) {
++			send_open(c);
++		}
++		if (chan_up(c) && !c->intents_sent) {
++			advertise_intents(c, OUR_INTENTS, OUR_INTENT_SIZE);
++			c->intents_sent = true;
++			LOG("t=%u.%03u \"%s\" open both ways", T, c->name);
++		}
++		pump(c);
++	}
++	return g_rx_msgs != rx0 || g_tx_msgs != tx0;
++}
++
++static void
++glink_summary(void)
++{
++	LOG("glink: rx %u msgs, tx %u%s", g_rx_msgs, g_tx_msgs, g_dead ? " (DEAD)" : "");
++	for (uint32_t i = 0; i < g_chans; i++) {
++		struct chan *c = &g_ch[i];
++		LOG(" chan \"%s\" lcid %u rcid %u %s%s rx %u tx %u, remote intents %u, txq %u drops %u", c->name, c->lcid, c->rcid,
++		    chan_up(c) ? "UP" : "down", c->rx == NULL ? " (no client)" : "", c->rx_pkts, c->tx_pkts, c->ri_count,
++		    c->txq_tail - c->txq_head, c->txq_drops);
++	}
++}
++
++/* ---------------------------------------------------------------- QRTR + pd-mapper */
++
++#define QCHAN               "IPCRTR"
++#define QRTR_NODE_APPS      1
++#define QRTR_PORT_CTRL      0xFFFFFFFEu
++enum {
++	QRTR_TYPE_DATA = 1, QRTR_TYPE_HELLO = 2, QRTR_TYPE_BYE = 3, QRTR_TYPE_NEW_SERVER = 4, QRTR_TYPE_DEL_SERVER = 5,
++	QRTR_TYPE_DEL_CLIENT = 6, QRTR_TYPE_RESUME_TX = 7, QRTR_TYPE_EXIT = 8, QRTR_TYPE_PING = 9,
++	QRTR_TYPE_NEW_LOOKUP = 10, QRTR_TYPE_DEL_LOOKUP = 11,
++};
++#define SVC_PDM             0x40
++#define PORT_PDM            0x4001
++#define QMI_REQ             0
++#define QMI_RESP            2
++
++struct qrtr_v1 { uint32_t version, type, src_node, src_port, confirm_rx, size, dst_node, dst_port; } __attribute__((packed));
++struct qrtr_v2 { uint8_t version, type, flags, optlen; uint32_t size; uint16_t src_node, src_port, dst_node, dst_port; } __attribute__((packed));
++struct qrtr_ctrl { uint32_t cmd, a, b, c, d; } __attribute__((packed));
++
++static uint32_t q_ver = 1, q_node = 0xFFFFFFFFu;
++static bool q_hello_rx, q_hello_sent, q_announced;
++static uint32_t q_services, q_lookups, q_pdreqs, q_other, q_resumes;
++
++static void
++qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port, const void *payload, uint32_t len)
++{
++	uint8_t buf[sizeof(struct qrtr_v1) + 512];
++	uint32_t n;
++
++	if (len > 512) {
++		return;
++	}
++	bzero(buf, sizeof(buf));
++	if (q_ver == 2) {
++		struct qrtr_v2 *h = (struct qrtr_v2 *)buf;
++		h->version = 2;
++		h->type = (uint8_t)type;
++		h->flags = type == QRTR_TYPE_DATA ? 1 : 0;
++		h->size = len;
++		h->src_node = QRTR_NODE_APPS;
++		h->src_port = (uint16_t)src_port;
++		h->dst_node = (uint16_t)dst_node;
++		h->dst_port = (uint16_t)dst_port;
++		n = sizeof(*h);
++	} else {
++		struct qrtr_v1 *h = (struct qrtr_v1 *)buf;
++		h->version = 1;
++		h->type = type;
++		h->src_node = QRTR_NODE_APPS;
++		h->src_port = src_port;
++		h->confirm_rx = type == QRTR_TYPE_DATA ? 1 : 0;
++		h->size = len;
++		h->dst_node = dst_node;
++		h->dst_port = dst_port;
++		n = sizeof(*h);
++	}
++	memcpy(buf + n, payload, len);
++	glink_send(QCHAN, buf, (n + len + 3) & ~3u);
++}
++
++static void
++send_ctrl(uint32_t type, uint32_t dst_node, uint32_t dst_port, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
++{
++	struct qrtr_ctrl m = { type, a, b, c, d };
++	qrtr_send(type, QRTR_PORT_CTRL, dst_node, dst_port, &m, sizeof(m));
++}
++
++/*
++ * MSM8998: the audio service lives in the ADSP's root PD; Android's PDR lookup of avs/audio on this
++ * phone found no domains (docs/taimen-audio-plan.md section 2), so every lookup answers 0.
++ */
++static const struct { const char *svc, *domain; } pd_map[1] = { { NULL, NULL } };
++
++static const uint8_t *
++qm_find(const uint8_t *d, uint32_t len, uint8_t type, uint16_t *tlen)
++{
++	uint32_t o = 7;
++
++	while (o + 3 <= len) {
++		uint16_t l = *(const uint16_t *)(d + o + 1);
++		if (o + 3 + l > len) {
++			break;
++		}
++		if (d[o] == type) {
++			*tlen = l;
++			return d + o + 3;
++		}
++		o += 3 + l;
++	}
++	return NULL;
++}
++
++static uint32_t
++qm_tlv(uint8_t *m, uint32_t n, uint8_t type, const void *v, uint16_t len)
++{
++	m[n] = type;
++	*(uint16_t *)(m + n + 1) = len;
++	memcpy(m + n + 3, v, len);
++	return n + 3 + len;
++}
++
++static void
++pdm_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t *d, uint32_t len)
++{
++	uint8_t m[400], list[300];
++	char name[80];
++	uint16_t r[2] = { 0, 0 }, v, l = 0;
++	const uint8_t *s;
++	uint32_t n = 7, ln = 1, cnt = 0, inst = 74, zero = 0;
++
++	m[0] = QMI_RESP;
++	*(uint16_t *)(m + 1) = txn;
++	*(uint16_t *)(m + 3) = msg;
++	name[0] = 0;
++	s = qm_find(d, len, 1, &l);
++	if (s != NULL) {
++		l = (uint16_t)MIN((size_t)l, sizeof(name) - 1);
++		memcpy(name, s, l);
++		name[l] = 0;
++	}
++	n = qm_tlv(m, n, 2, r, 4);
++	if (msg == 0x21) {                          /* GET_DOMAIN_LIST */
++		for (unsigned i = 0; i < sizeof(pd_map) / sizeof(pd_map[0]); i++) {
++			if (pd_map[i].svc == NULL || strcmp(pd_map[i].svc, name) != 0) {
++				continue;
++			}
++			uint32_t dl = (uint32_t)strlen(pd_map[i].domain);
++			list[ln++] = (uint8_t)dl;
++			memcpy(list + ln, pd_map[i].domain, dl);
++			ln += dl;
++			memcpy(list + ln, &inst, 4);
++			ln += 4;
++			list[ln++] = 0;                 /* service_data_valid */
++			memcpy(list + ln, &zero, 4);
++			ln += 4;
++			cnt++;
++		}
++		list[0] = (uint8_t)cnt;
++		v = (uint16_t)cnt;
++		n = qm_tlv(m, n, 0x10, &v, 2);          /* total_domains */
++		v = 1;
++		n = qm_tlv(m, n, 0x11, &v, 2);          /* db_rev_count */
++		if (cnt != 0) {
++			n = qm_tlv(m, n, 0x12, list, (uint16_t)ln);
++		}
++	}
++	*(uint16_t *)(m + 5) = (uint16_t)(n - 7);
++	qrtr_send(QRTR_TYPE_DATA, PORT_PDM, node, port, m, n);
++	q_pdreqs++;
++	LOG("t=%u.%03u pd-mapper: msg %x \"%s\" -> %u domain(s)", T, msg, name, cnt);
++}
++
++static void
++qrtr_rx(const uint8_t *p, uint32_t len)
++{
++	uint32_t type, src_node, src_port, dst_port, size, hlen, confirm;
++
++	if (len >= sizeof(struct qrtr_v1) && *(const uint32_t *)p == 1) {
++		const struct qrtr_v1 *h = (const struct qrtr_v1 *)p;
++		type = h->type; src_node = h->src_node; src_port = h->src_port; dst_port = h->dst_port;
++		size = h->size; hlen = sizeof(*h); confirm = h->confirm_rx;
++		q_ver = 1;
++	} else if (len >= sizeof(struct qrtr_v2) && p[0] == 2) {
++		const struct qrtr_v2 *h = (const struct qrtr_v2 *)p;
++		type = h->type; src_node = h->src_node; src_port = h->src_port; dst_port = h->dst_port;
++		size = h->size; hlen = sizeof(*h) + h->optlen * 4; confirm = h->flags & 1;
++		src_port = src_port == 0xFFFE ? QRTR_PORT_CTRL : src_port;
++		dst_port = dst_port == 0xFFFE ? QRTR_PORT_CTRL : dst_port;
++		q_ver = 2;
++	} else {
++		LOG("t=%u.%03u qrtr: bad packet, %u bytes", T, len);
++		return;
++	}
++	if (hlen + size > len) {
++		LOG("t=%u.%03u qrtr: truncated (%u + %u > %u)", T, hlen, size, len);
++		return;
++	}
++	struct qrtr_ctrl c;
++	bzero(&c, sizeof(c));
++	memcpy(&c, p + hlen, MIN((uint32_t)sizeof(c), size));
++
++	switch (type) {
++	case QRTR_TYPE_HELLO:
++		q_node = src_node;
++		q_hello_rx = true;
++		q_hello_sent = false;                   /* (re)answer with our HELLO */
++		LOG("t=%u.%03u qrtr v%u HELLO from node %u", T, q_ver, src_node);
++		break;
++	case QRTR_TYPE_NEW_SERVER:
++		if (c.a == 0 && c.b == 0) {
++			break;
++		}
++		q_services++;
++		LOG("t=%u.%03u ADSP service %x v%u inst %x node %u port %x", T, c.a, c.b & 0xFF, c.b >> 8, c.c, c.d);
++		break;
++	case QRTR_TYPE_NEW_LOOKUP:
++		q_lookups++;
++		if (c.a == 0 || c.a == SVC_PDM) {
++			send_ctrl(QRTR_TYPE_NEW_SERVER, src_node, src_port, SVC_PDM, 0x101, QRTR_NODE_APPS, PORT_PDM);
++		}
++		send_ctrl(QRTR_TYPE_NEW_SERVER, src_node, src_port, 0, 0, 0, 0);
++		break;
++	case QRTR_TYPE_DATA:
++		if (confirm) {
++			struct qrtr_ctrl r = { QRTR_TYPE_RESUME_TX, QRTR_NODE_APPS, dst_port, 0, 0 };
++			qrtr_send(QRTR_TYPE_RESUME_TX, dst_port, src_node, src_port, &r, sizeof(r));
++		}
++		if (dst_port == PORT_PDM && size >= 7 && p[hlen] == QMI_REQ) {
++			pdm_rx(src_node, src_port, *(const uint16_t *)(p + hlen + 1), *(const uint16_t *)(p + hlen + 3), p + hlen, size);
++		} else if (q_other++ < 16) {
++			LOG("t=%u.%03u qrtr DATA %u:%x -> port %x, %u B", T, src_node, src_port, dst_port, size);
++		}
++		break;
++	case QRTR_TYPE_RESUME_TX:
++		q_resumes++;
++		break;
++	default:
++		if (q_other++ < 16) {
++			LOG("t=%u.%03u qrtr type %u from %u:%x", T, type, src_node, src_port);
++		}
++		break;
++	}
++}
++
++static void
++qrtr_poll(void)
++{
++	if (!glink_chan_up(QCHAN)) {
++		return;
++	}
++	if (!q_hello_sent) {
++		send_ctrl(QRTR_TYPE_HELLO, q_node, QRTR_PORT_CTRL, 0, 0, 0, 0);
++		q_hello_sent = true;
++		LOG("t=%u.%03u sent qrtr HELLO to node %x", T, q_node);
++	}
++	if (q_hello_rx && !q_announced) {
++		send_ctrl(QRTR_TYPE_NEW_SERVER, q_node, QRTR_PORT_CTRL, SVC_PDM, 0x101, QRTR_NODE_APPS, PORT_PDM);
++		q_announced = true;
++		LOG("t=%u.%03u announced pd-mapper 0x40", T);
++	}
++}
++
++/* ---------------------------------------------------------------- APR (Elite) */
++
++/*
++ * APR rides GLINK channel "apr_audio_svc" on the lpass edge, one packet per message (WH
++ * apr_tal_glink.c). Header 20 bytes; replies are APR_BASIC_RSP_RESULT {opcode, status} or a
++ * command's own response. IDs as Linux dt-bindings qcom,apr.h / HackiOS redwood_audio.h.
++ */
++#define ACHAN                   "apr_audio_svc"
++#define APR_DOMAIN_ADSP         4
++#define APR_DOMAIN_APPS         5
++#define APR_SVC_CORE            3
++#define APR_SVC_AFE             4
++#define APR_SVC_ASM             7
++#define APR_SVC_ADM             8
++#define APR_HDR_SEQ_CMD         ((2u << 8) | (5u << 4))         /* SEQ_CMD, 5 words, version 0 */
++#define APR_BASIC_RSP_RESULT    0x000110E8u
++#define AVCS_GET_VERSIONS       0x00012905u
++#define AVCS_GET_VERSIONS_RSP   0x00012906u
++#define AVCS_GET_STATE          0x0001290Cu     /* AVCS_CMD_ADSP_EVENT_GET_STATE */
++#define AVCS_GET_STATE_RSP      0x0001290Du
++
++struct apr_hdr {
++	uint16_t hdr_field, pkt_size;
++	uint8_t  src_svc, src_domain;
++	uint16_t src_port;
++	uint8_t  dest_svc, dest_domain;
++	uint16_t dest_port;
++	uint32_t token, opcode;
++} __attribute__((packed));
++
++static uint32_t apr_token = 1, apr_rx_pkts, apr_tx_pkts;
++static int apr_next_dst = -1;           /* the next packet's destination port, if not its source */
++static int audio_level;                 /* sagit_audio=N, default 9 (0326) */
++static bool amps;                       /* stage 7 loaded the TAS2557 firmware */
++static int adsp_core_state = -1;        /* AVCS state: 1 = ready */
++static bool apr_versions_done;
++static unsigned apr_last_ask, apr_asks;
++
++static bool
++apr_send(uint8_t svc, uint16_t port, uint32_t opcode, const void *payload, uint32_t len)
++{
++	uint8_t buf[sizeof(struct apr_hdr) + 256];
++	if (len > 256) {
++		return false;
++	}
++	struct apr_hdr *h = (struct apr_hdr *)buf;
++	h->hdr_field = APR_HDR_SEQ_CMD;
++	h->pkt_size = (uint16_t)(sizeof(*h) + len);
++	h->src_svc = svc;                       /* the client mirrors the service it talks to */
++	h->src_domain = APR_DOMAIN_APPS;
++	h->src_port = port;
++	h->dest_svc = svc;
++	h->dest_domain = APR_DOMAIN_ADSP;
++	h->dest_port = apr_next_dst >= 0 ? (uint16_t)apr_next_dst : port;
++	apr_next_dst = -1;
++	h->token = apr_token++;
++	h->opcode = opcode;
++	if (len != 0) {
++		memcpy(buf + sizeof(*h), payload, len);
++	}
++	apr_tx_pkts++;
++	return glink_send(ACHAN, buf, sizeof(*h) + len);
++}
++
++static void apr_answer(const struct apr_hdr *h, const uint32_t *p, uint32_t plen);
++static bool asm_event(const struct apr_hdr *h, const uint32_t *p, uint32_t plen);
++
++static void
++apr_rx(const uint8_t *d, uint32_t len)
++{
++	if (len < sizeof(struct apr_hdr)) {
++		LOG("t=%u.%03u apr: short packet, %u bytes", T, len);
++		return;
++	}
++	const struct apr_hdr *h = (const struct apr_hdr *)d;
++	uint32_t hlen = ((h->hdr_field >> 4) & 0xF) * 4;
++	const uint32_t *p = (const uint32_t *)(d + (hlen >= sizeof(*h) && hlen <= len ? hlen : sizeof(*h)));
++	uint32_t plen = len > hlen ? len - hlen : 0;
++	apr_rx_pkts++;
++	apr_answer(h, p, plen);
++	switch (h->opcode) {
++	case AVCS_GET_STATE_RSP:
++		adsp_core_state = plen >= 4 ? (int)p[0] : -2;
++		LOG("t=%u.%03u apr: ADSP core state %d", T, adsp_core_state);
++		break;
++	case AVCS_GET_VERSIONS_RSP: {
++		uint32_t n = plen >= 8 ? p[1] : 0;
++		LOG("t=%u.%03u apr: AVCS build %#x, %u services", T, plen >= 4 ? p[0] : 0, n);
++		for (uint32_t i = 0; i < n && 8 + 8 * (i + 1) <= plen && i < 40; i++) {
++			LOG("t=%u.%03u apr:   service %#x version %#x", T, p[2 + 2 * i], p[3 + 2 * i]);
++		}
++		apr_versions_done = true;
++		break;
++	}
++	case APR_BASIC_RSP_RESULT:
++		LOG("t=%u.%03u apr: svc %u port %u: result of %#x = %#x", T, h->src_svc, h->src_port,
++		    plen >= 4 ? p[0] : 0, plen >= 8 ? p[1] : 0);
++		break;
++	default:
++		if (asm_event(h, p, plen)) {
++			break;
++		}
++		LOG("t=%u.%03u apr: svc %u port %u opcode %#x token %u, %u payload bytes: %08x %08x %08x", T, h->src_svc,
++		    h->src_port, h->opcode, h->token, plen, plen >= 4 ? p[0] : 0, plen >= 8 ? p[1] : 0, plen >= 12 ? p[2] : 0);
++		break;
++	}
++}
++
++/* Stage 4: ask the AVCS core until it says ready (1), then for the service versions. */
++static void
++apr_poll(void)
++{
++	if (!glink_chan_up(ACHAN)) {
++		return;
++	}
++	if (adsp_core_state != 1) {
++		if (apr_asks < 200 && (apr_asks == 0 || ms() - apr_last_ask >= 50)) {
++			apr_last_ask = ms();
++			apr_asks++;
++			apr_send(APR_SVC_CORE, 0, AVCS_GET_STATE, NULL, 0);
++		}
++		return;
++	}
++	if (!apr_versions_done && (apr_last_ask == 0 || ms() - apr_last_ask >= 1000) && apr_asks < 210) {
++		apr_last_ask = ms();
++		apr_asks++;
++		apr_send(APR_SVC_CORE, 0, AVCS_GET_VERSIONS, NULL, 0);
++	}
++}
++
++/* ---------------------------------------------------------------- APR calls */
++
++static uint32_t apr_wait_token, apr_wait_status, apr_wait_opcode, apr_wait_len;
++static bool apr_wait_done;
++static uint32_t apr_wait_payload[32];
++
++/* Record the answer to the call in flight (from apr_rx). */
++static void
++apr_answer(const struct apr_hdr *h, const uint32_t *p, uint32_t plen)
++{
++	if (apr_wait_token == 0 || h->token != apr_wait_token) {
++		return;
++	}
++	apr_wait_opcode = h->opcode;
++	apr_wait_status = h->opcode == APR_BASIC_RSP_RESULT && plen >= 8 ? p[1] : 0;
++	apr_wait_len = MIN(plen, (uint32_t)sizeof(apr_wait_payload));
++	memcpy(apr_wait_payload, p, apr_wait_len);
++	apr_wait_done = true;
++}
++
++/* Send and wait for the answer with the same token: its status (0 = ok), -1 not sent, -2 no answer. */
++static int
++apr_call(const char *what, uint8_t svc, uint16_t port, uint32_t opcode, const void *payload, uint32_t len, unsigned wait_ms)
++{
++	apr_wait_token = apr_token;             /* the token apr_send uses */
++	apr_wait_done = false;
++	if (!apr_send(svc, port, opcode, payload, len)) {
++		LOG("t=%u.%03u apr: %s (%#x) not sent", T, what, opcode);
++		apr_wait_token = 0;
++		return -1;
++	}
++	uint64_t t = now_ms();
++	while (!apr_wait_done && now_ms() - t < wait_ms) {
++		if (!glink_poll()) {
++			IOSleep(1);
++		}
++		qrtr_poll();
++	}
++	apr_wait_token = 0;
++	if (!apr_wait_done) {
++		LOG("t=%u.%03u apr: %s (%#x): no answer in %u ms", T, what, opcode, wait_ms);
++		return -2;
++	}
++	LOG("t=%u.%03u apr: %s (%#x) -> %s %#x in %llu ms", T, what, opcode,
++	    apr_wait_opcode == APR_BASIC_RSP_RESULT ? "status" : "answer",
++	    apr_wait_opcode == APR_BASIC_RSP_RESULT ? apr_wait_status : apr_wait_opcode, now_ms() - t);
++	return (int)apr_wait_status;
++}
++
++/* ---------------------------------------------------------------- 4: the speaker port, AFE quaternary MI2S RX */
++
++static inline uint32_t r32(volatile uint8_t *b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
++static inline void w32(volatile uint8_t *b, uint32_t o, uint32_t v) { mb(); *(volatile uint32_t *)(b + o) = v; mb(); }
++
++#define TLMM_WEST_PA            0x03500000ull
++#define MI2S_SCK                58              /* 58 SCK, 59 WS, 60 SD0 (to the amplifier), 61 SD1 (from it) */
++#define LPAIF_QUAD_MUXSEL_PA    0x1711D000ull   /* lpaif_quat_mode_muxsel: 0 = I2S */
++
++#define APR_PORT_QUAT_MI2S_RX   0x1006
++#define AFE_PORT_CMD_DEVICE_START   0x000100E5u
++#define AFE_PORT_CMD_DEVICE_STOP    0x000100E6u
++#define AFE_PORT_CMD_SET_PARAM_V2   0x000100EFu
++#define AFE_SVC_CMD_SET_PARAM       0x000100F3u
++#define AFE_MODULE_AUDIO_DEV_INTERFACE 0x0001020Cu
++#define AFE_PARAM_ID_I2S_CONFIG     0x0001020Du
++#define AFE_PORT_I2S_SD0            1
++#define AFE_MODULE_CLOCK_SET        0x0001028Fu
++#define AFE_PARAM_ID_CLOCK_SET      0x00010290u
++#define CLK_ID_QUAD_MI2S_IBIT       0x106
++#define CLK_ATTR_COUPLE_NO          1
++#define RATE                        48000u
++#define BITS                        16u         /* Xiaomi's mixer: QUAT_MI2S_RX Format S16_LE; the amplifier's TDM settings agree */
++
++struct afe_param_hdr { uint32_t module_id, param_id; uint16_t param_size, reserved; } __attribute__((packed));
++struct afe_clk_set {
++	uint32_t minor, clk_id, freq;
++	uint16_t attri, root;
++	uint32_t enable;
++} __attribute__((packed));
++struct afe_svc_set_clk {
++	uint32_t payload_size, lsw, msw, handle;
++	struct afe_param_hdr p;
++	struct afe_clk_set clk;
++} __attribute__((packed));
++struct afe_i2s_cfg {
++	uint32_t minor;
++	uint16_t bit_width, channel_mode, mono_stereo, ws_src;
++	uint32_t sample_rate;
++	uint16_t data_format, reserved;
++} __attribute__((packed));
++struct afe_port_set_i2s {
++	uint16_t port_id, payload_size;
++	uint32_t lsw, msw, handle;
++	struct afe_param_hdr p;
++	struct afe_i2s_cfg cfg;
++} __attribute__((packed));
++
++static volatile uint32_t *tlmm_pin[4];
++static uint32_t tlmm_saved[4];
++
++static bool
++pins_mi2s(bool on)
++{
++	for (unsigned i = 0; i < 4; i++) {
++		if (tlmm_pin[i] == NULL) {
++			tlmm_pin[i] = (volatile uint32_t *)ml_io_map(TLMM_WEST_PA + 0x1000ull * (MI2S_SCK + i), 0x1000);
++			if (tlmm_pin[i] == NULL) {
++				return false;
++			}
++			tlmm_saved[i] = tlmm_pin[i][0];
++		}
++		tlmm_pin[i][0] = on ? ((1u << 2) | (3u << 6)) : tlmm_saved[i];  /* no pull, function 1 (qua_mi2s), 8 mA */
++		mb();
++	}
++	return true;
++}
++
++/* The ADSP drives the clock pins: do SCK and WS change in their TLMM input bits? */
++static bool
++pins_toggle(unsigned *sck, unsigned *ws)
++{
++	uint32_t a = tlmm_pin[0][1] & 1, b = tlmm_pin[1][1] & 1;
++	*sck = *ws = 0;
++	for (unsigned i = 0; i < 20000; i++) {
++		uint32_t x = tlmm_pin[0][1] & 1, y = tlmm_pin[1][1] & 1;
++		*sck += x != a;
++		*ws += y != b;
++		a = x;
++		b = y;
++	}
++	return *sck > 100 && *ws > 4;
++}
++
++static int
++afe_clock(bool on)
++{
++	struct afe_svc_set_clk m;
++	bzero(&m, sizeof(m));
++	m.payload_size = sizeof(m.p) + sizeof(m.clk);
++	m.p.module_id = AFE_MODULE_CLOCK_SET;
++	m.p.param_id = AFE_PARAM_ID_CLOCK_SET;
++	m.p.param_size = sizeof(m.clk);
++	m.clk.minor = 1;
++	m.clk.clk_id = CLK_ID_QUAD_MI2S_IBIT;
++	m.clk.freq = RATE * 2 * BITS;           /* 1.536 MHz */
++	m.clk.attri = CLK_ATTR_COUPLE_NO;
++	m.clk.enable = on;
++	return apr_call(on ? "bit clock on" : "bit clock off", APR_SVC_AFE, 0, AFE_SVC_CMD_SET_PARAM, &m, sizeof(m), 1000);
++}
++
++/* Pins, muxsel, bit clock, I2S config, DEVICE_START. */
++static bool
++afe_start(void)
++{
++	static volatile uint32_t *mux;
++	if (mux == NULL) {
++		mux = (volatile uint32_t *)ml_io_map(LPAIF_QUAD_MUXSEL_PA, 0x1000);
++	}
++	if (mux == NULL || !pins_mi2s(true)) {
++		return false;
++	}
++	*mux = 0;                               /* write only: a read can abort */
++	mb();
++	struct afe_port_set_i2s c;
++	bzero(&c, sizeof(c));
++	c.port_id = APR_PORT_QUAT_MI2S_RX;
++	c.payload_size = sizeof(c.p) + sizeof(c.cfg);
++	c.p.module_id = AFE_MODULE_AUDIO_DEV_INTERFACE;
++	c.p.param_id = AFE_PARAM_ID_I2S_CONFIG;
++	c.p.param_size = sizeof(c.cfg);
++	c.cfg.minor = 1;
++	c.cfg.bit_width = BITS;
++	c.cfg.channel_mode = AFE_PORT_I2S_SD0;
++	c.cfg.mono_stereo = 1;                  /* stereo */
++	c.cfg.ws_src = 1;                       /* internal */
++	c.cfg.sample_rate = RATE;
++	uint16_t start[2] = { APR_PORT_QUAT_MI2S_RX, 0 };
++	return afe_clock(true) == 0 &&
++	       apr_call("port config", APR_SVC_AFE, 0, AFE_PORT_CMD_SET_PARAM_V2, &c, sizeof(c), 1000) == 0 &&
++	       apr_call("port start", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 1000) == 0;
++}
++
++static void
++afe_stop(void)
++{
++	uint16_t stop[2] = { APR_PORT_QUAT_MI2S_RX, 0 };
++	(void)apr_call("port stop", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 1000);
++	(void)afe_clock(false);
++	(void)pins_mi2s(false);
++}
++
++/* ---------------------------------------------------------------- 5: the LPASS SMMU, stream 1 */
++
++#define GCC_LPASS_PA            0x0017D000ull
++#define GCC_LPASS_ADSP_GDSC     0x034           /* gdsc_hlos1_vote_lpass_adsp (votable) */
++#define GCC_LPASS_SMMU_CBCR     0x014           /* hlos1_vote_lpass_adsp_smmu_clk (voted branch) */
++#define LPASS_SMMU_PA           0x05100000ull   /* lpass_q6_smmu, qcom,skip-init */
++#define LPASS_SMMU_SIZE         0x00040000u
++#define LPASS_SID               1               /* msm-audio-ion: iommus = <&lpass_q6_smmu 1> */
++#define LPASS_CB_CBAR           0x0001f000u     /* S1 translate, S2 bypass, memory attributes WB */
++#define LPASS_CB_CBA2R          0x00000001u     /* VA64 */
++#define LPASS_CB_SCTLR          0x000000e0u     /* CFCFG|CFIE|CFRE, M=0: no translation */
++
++static volatile uint8_t *lpass_cb;      /* the bank we gave stream 1, for its fault status */
++
++/*
++ * The ADSP reads our buffers with stream id 1 (msm_audio_ion's iova | 1 << 32). Unmatched streams fault, so stream 1
++ * gets a free match register and the lowest free context bank with translation off. On the Pixel 2 XL that bank works;
++ * its top bank is secure and hung the bus. Only memory this driver allocated is ever given to the ADSP.
++ */
++static bool
++lpass_smmu_identity(void)
++{
++	volatile uint8_t *gcc = (volatile uint8_t *)ml_io_map(GCC_LPASS_PA, 0x1000);
++	volatile uint8_t *s = (volatile uint8_t *)ml_io_map(LPASS_SMMU_PA, LPASS_SMMU_SIZE);
++	if (gcc == NULL || s == NULL) {
++		return false;
++	}
++	w32(gcc, GCC_LPASS_ADSP_GDSC, r32(gcc, GCC_LPASS_ADSP_GDSC) & ~1u);     /* SW_COLLAPSE off: our vote */
++	IODelay(100);
++	w32(gcc, GCC_LPASS_SMMU_CBCR, r32(gcc, GCC_LPASS_SMMU_CBCR) | 1u);      /* the clock vote */
++	IODelay(100);
++	uint32_t id0 = r32(s, 0x20), id1 = r32(s, 0x24), nsmr = id0 & 0xFF, ncb = id1 & 0xFF;
++	uint32_t psize = (id1 & (1u << 31)) ? 0x10000 : 0x1000, npage = 1u << (((id1 >> 28) & 7) + 1);
++	uint32_t slot = ~0u, cb = ~0u, smr, s2cr;
++	uint64_t used = 0;
++	LOG("5: LPASS SMMU sCR0 %08x ID0 %08x ID1 %08x", r32(s, 0x0), id0, id1);
++	for (uint32_t i = 0; i < nsmr && i < 128; i++) {
++		smr = r32(s, 0x800 + 4 * i);
++		s2cr = r32(s, 0xC00 + 4 * i);
++		bool valid = (smr >> 31) != 0;
++		uint32_t id = smr & 0x7FFF, m = (smr >> 16) & 0x7FFF;
++		if (valid && ((id ^ LPASS_SID) & ~m) == 0) {
++			slot = i;
++		} else if (!valid && slot == ~0u) {
++			slot = i;
++		}
++		if (valid && ((s2cr >> 16) & 3) == 0) {
++			used |= 1ull << (s2cr & 0x3F);
++		}
++	}
++	for (uint32_t i = 1; i < ncb && i < 64; i++) {
++		if ((used & (1ull << i)) == 0) {
++			cb = i;
++			break;
++		}
++	}
++	if (slot == ~0u || cb == ~0u || (uint64_t)(npage + cb + 1) * psize > LPASS_SMMU_SIZE) {
++		LOG("5: no free match register or bank (%u/%u)", slot, cb);
++		return false;
++	}
++	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
++	LOG("5: stream 1: match register %u, bank %u", slot, cb);
++	IOSleep(30);                                /* the line gets out before the first access to the bank */
++	w32(cbp, 0x58, 0xFFFFFFFF);                 /* FSR: clear */
++	w32(cbp, 0x20, 0);                          /* TTBR0 */
++	w32(cbp, 0x24, 0);
++	w32(cbp, 0x30, 0);                          /* TCR */
++	w32(cbp, 0x10, 0);                          /* TCR2 */
++	w32(cbp, 0x38, 0);                          /* MAIR */
++	w32(cbp, 0x3C, 0);
++	w32(gr1, 0x800 + 4 * cb, LPASS_CB_CBA2R);
++	w32(gr1, 0x000 + 4 * cb, LPASS_CB_CBAR);
++	w32(cbp, 0x0, LPASS_CB_SCTLR);              /* SCTLR last */
++	w32(s, 0xC00 + 4 * slot, cb);               /* S2CR: translate, this bank */
++	w32(s, 0x800 + 4 * slot, (1u << 31) | LPASS_SID);   /* SMR: stream 1 exactly, valid last */
++	w32(s, 0x70, 0);                            /* sTLBGSYNC */
++	for (uint32_t n = 0; n < 100000 && (r32(s, 0x74) & 1) != 0; n++) {
++		IODelay(1);
++	}
++	smr = r32(s, 0x800 + 4 * slot);
++	s2cr = r32(s, 0xC00 + 4 * slot);
++	bool ok = (smr >> 31) != 0 && (smr & 0x7FFF) == LPASS_SID && ((s2cr >> 16) & 3) == 0 && (s2cr & 0xFF) == cb;
++	lpass_cb = cbp;
++	LOG("5: SMR %08x S2CR %08x SCTLR %08x: %s", smr, s2cr, r32(cbp, 0x0), ok ? "ok" : "NOT as written");
++	return ok;
++}
++
++/* ---------------------------------------------------------------- /dev/sweet-audio */
++
++/*
++ * The plug-in's side (the HackiOS/ios-taimen ABI): write() whole frames of 48 kHz 16-bit stereo, never waits;
++ * ioctl _IOW('r', 1, {below, muted}): the volume in eighths of a dB under the loudest.
++ */
++#define RING_FRAMES             32768u          /* a power of two: 0.68 s */
++struct sweet_audio_volume { uint32_t below, muted; };
++#define SWEET_AUDIO_SET_VOLUME  _IOW('r', 1, struct sweet_audio_volume)
++
++static int16_t *ring;                           /* RING_FRAMES x 2 */
++static volatile uint32_t ring_w, ring_r;        /* frames, free-running */
++static IOLock *ring_lock;                       /* writers only; the audio thread is the one reader */
++static volatile uint64_t last_frames_ms;
++static uint64_t frames_in, frames_dropped, frames_skipped;
++static volatile uint32_t vol_below, vol_muted, vol_gen;
++static uint32_t gain_q16, gain_gen = ~0u, cap_below = 160, cap_arg = ~0u;
++
++static int
++sa_open(dev_t, int, int, struct proc *)
++{
++	return 0;
++}
++
++static int
++sa_write(dev_t, struct uio *uio, int)
++{
++	int16_t buf[512 * 2];
++	while (uio_resid(uio) >= 4) {
++		user_ssize_t n = MIN(uio_resid(uio), (user_ssize_t)sizeof(buf)) & ~3;
++		int err = uiomove((char *)buf, (int)n, uio);
++		if (err != 0) {
++			return err;
++		}
++		uint32_t frames = (uint32_t)(n / 4);
++		IOLockLock(ring_lock);
++		uint32_t took = MIN(frames, RING_FRAMES - (ring_w - ring_r));
++		for (uint32_t i = 0; i < took; i++) {
++			uint32_t at = (ring_w + i) & (RING_FRAMES - 1);
++			ring[2 * at] = buf[2 * i];
++			ring[2 * at + 1] = buf[2 * i + 1];
++		}
++		mb();
++		ring_w += took;
++		frames_in += took;
++		frames_dropped += frames - took;
++		last_frames_ms = now_ms();
++		IOLockUnlock(ring_lock);
++	}
++	return 0;
++}
++
++static int
++sa_ioctl(dev_t, u_long cmd, caddr_t data, int, struct proc *)
++{
++	if (cmd != SWEET_AUDIO_SET_VOLUME) {
++		return ENOTTY;
++	}
++	const struct sweet_audio_volume *v = (const struct sweet_audio_volume *)data;
++	vol_below = MIN(v->below, 8u * 120u);
++	vol_muted = v->muted != 0;
++	vol_gen++;
++	return 0;
++}
++
++static const struct cdevsw sa_cdevsw = {
++	.d_open = sa_open, .d_close = sa_open, .d_read = eno_rdwrt, .d_write = sa_write, .d_ioctl = sa_ioctl,
++	.d_stop = eno_stop, .d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select, .d_mmap = eno_mmap,
++	.d_strategy = eno_strat, .d_reserved_1 = eno_getc, .d_reserved_2 = eno_putc, .d_type = 0,
++};
++
++/* devfs may not be mounted yet: tried for a while. */
++static bool
++audio_dev_init(void)
++{
++	ring = (int16_t *)IOMallocZeroData(RING_FRAMES * 4);
++	ring_lock = IOLockAlloc();
++	int major = ring != NULL && ring_lock != NULL ? cdevsw_add(-1, &sa_cdevsw) : -1;
++	for (unsigned i = 0; major >= 0 && i < 20; i++) {
++		if (devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "sweet-audio") != NULL) {
++			LOG("/dev/sweet-audio ready");
++			return true;
++		}
++		IOSleep(500);
++	}
++	LOG("/dev/sweet-audio: not made");
++	return false;
++}
++
++/* Q16 gain for the cap plus iOS's volume: 10^(-below/160), an eighth of a dB at a time. */
++static void
++gain_update(void)
++{
++	uint32_t gen = vol_gen;
++	if (gain_gen == gen) {
++		return;
++	}
++	gain_gen = gen;
++	uint32_t below = cap_below + vol_below;
++	uint64_t g = 65536;
++	for (uint32_t i = 0; i < below && g != 0; i++) {
++		g = (g * 64601u + 32768) >> 16;         /* 10^(-1/160) = 0.985712 */
++	}
++	gain_q16 = vol_muted ? 0 : (uint32_t)g;
++	LOG("volume %u.%u dB under the top%s: gain %u/65536", vol_below / 8, vol_below % 8 * 10 / 8, vol_muted ? ", muted" : "", gain_q16);
++}
++
++#define PERIODS                 5               /* 50 ms wait in the ADSP: keyboard clicks must not lag */
++#define PERIOD_FRAMES           480u            /* 10 ms */
++#define PERIOD_BYTES            (PERIOD_FRAMES * 4)
++#define PERIOD_ROOM             0x1000u         /* one page each */
++#define RING_LAG                1440u           /* 30 ms. More than this waits: silence is left out, the rest plays 1.7 percent faster */
++#define RING_EXTRA              8u
++#define RING_START              960u            /* after it ran empty: this much first, so that iOS may be late by 10 ms */
++static bool ring_dry = true;
++static uint64_t ring_dry_ms;
++static uint32_t ring_gaps;                      /* it ran empty and iOS played on: a hole that can be heard */
++
++static inline int16_t
++gained(int32_t s)
++{
++	return (int16_t)(((int64_t)s * gain_q16) >> 16);
++}
++
++/* One period from the ring into dst, silence for what is missing: how many of its frames are iOS's. */
++static uint32_t
++ring_take(int16_t *dst)
++{
++	uint32_t r = ring_r, avail = ring_w - r;
++	mb();
++	while (avail > RING_LAG) {
++		uint32_t at = (r & (RING_FRAMES - 1)) * 2;
++		if (ring[at] != 0 || ring[at + 1] != 0) {
++			break;
++		}
++		r++;
++		avail--;
++		frames_skipped++;
++	}
++	uint64_t now = now_ms();
++	if (ring_dry && avail < RING_START && now - last_frames_ms < 20) {
++		bzero(dst, PERIOD_BYTES);
++		return 0;
++	}
++	if (ring_dry && avail >= PERIOD_FRAMES) {
++		ring_gaps += now - ring_dry_ms < 100;
++	} else if (!ring_dry && avail < PERIOD_FRAMES) {
++		ring_dry_ms = now;
++	}
++	ring_dry = avail < PERIOD_FRAMES;
++	if (avail > RING_LAG + PERIOD_FRAMES) {         /* a little more than a period in the time of one, interpolated */
++		const uint32_t n = PERIOD_FRAMES + RING_EXTRA;
++		for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
++			uint32_t pos = i * ((n << 16) / PERIOD_FRAMES), at = r + (pos >> 16);
++			int32_t part = (int32_t)(pos & 0xffff);
++			for (uint32_t c = 0; c < 2; c++) {
++				int32_t x = ring[(at & (RING_FRAMES - 1)) * 2 + c], y = ring[((at + 1) & (RING_FRAMES - 1)) * 2 + c];
++				dst[2 * i + c] = gained(x + (int32_t)(((int64_t)(y - x) * part) >> 16));
++			}
++		}
++		mb();
++		ring_r = r + n;
++		return PERIOD_FRAMES;
++	}
++	uint32_t n = MIN(avail, PERIOD_FRAMES);
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t at = ((r + i) & (RING_FRAMES - 1)) * 2;
++		dst[2 * i] = gained(ring[at]);
++		dst[2 * i + 1] = gained(ring[at + 1]);
++	}
++	for (uint32_t i = n; i < PERIOD_FRAMES; i++) {
++		dst[2 * i] = dst[2 * i + 1] = 0;
++	}
++	mb();
++	ring_r = r + n;
++	return n;
++}
++
++/* ---------------------------------------------------------------- 6: the stream (ADM COPP + ASM) */
++
++#define ASM_CMD_SHARED_MEM_MAP_REGIONS      0x00010D92u
++#define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS   0x00010D93u
++#define ASM_CMD_SHARED_MEM_UNMAP_REGIONS    0x00010D94u
++#define ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2    0x00010D98u
++#define ASM_DATA_EVENT_WRITE_DONE_V2        0x00010D99u
++#define ASM_SESSION_CMD_RUN_V2              0x00010DAAu
++#define ASM_DATA_CMD_WRITE_V2               0x00010DABu
++#define ASM_STREAM_CMD_OPEN_WRITE_V3        0x00010DB3u
++#define ASM_STREAM_CMD_CLOSE                0x00010BCDu
++#define ASM_SESSION_EVENT_RX_UNDERFLOW      0x00010C17u
++#define ASM_NULL_POPP_TOPOLOGY              0x00010C68u
++#define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2  0x00010DA5u
++#define ADM_CMD_MATRIX_MAP_ROUTINGS_V5      0x00010325u
++#define ADM_CMD_DEVICE_OPEN_V5              0x00010326u
++#define ADM_CMD_DEVICE_CLOSE_V5             0x00010327u
++#define ADM_CMDRSP_DEVICE_OPEN_V5           0x00010329u
++#define ADM_NULL_COPP_TOPOLOGY              0x00010312u
++#define SHMEM8_4K_POOL                      3
++#define PCM_CHANNEL_FL                      1
++#define PCM_CHANNEL_FR                      2
++#define ASM_PORT                            0x0101  /* session 1 << 8 | stream 1 */
++
++struct asm_map_regions {
++	uint16_t pool, nregions;
++	uint32_t property;
++	struct { uint32_t lsw, msw, size; } r;
++} __attribute__((packed));
++struct adm_open_v5 {
++	uint16_t flags, mode, endpoint1, endpoint2;
++	uint32_t topology;
++	uint16_t channels, bit_width;
++	uint32_t rate;
++	uint8_t  map[8];
++} __attribute__((packed));
++struct asm_open_write_v3 {
++	uint32_t mode_flags;
++	uint16_t sink, bits;
++	uint32_t popp, fmt;
++} __attribute__((packed));
++struct adm_routing_v5 {
++	uint32_t matrix, nsessions;
++	uint16_t session, ncopps, copp, pad;
++} __attribute__((packed));
++struct asm_fmt_update_v2 {
++	uint32_t blk_size;
++	uint16_t channels, bits;
++	uint32_t rate;
++	uint16_t is_signed, reserved;
++	uint8_t  map[8];
++} __attribute__((packed));
++struct asm_write_v2 {
++	uint32_t lsw, msw, handle, size, seq, ts_lsw, ts_msw, flags;
++} __attribute__((packed));
++
++static uint8_t *periods;
++static uint64_t periods_pa;
++static uint32_t asm_handle, writes_done, underflows;
++static uint16_t copp_id;
++static bool asm_mapped, adm_opened, asm_opened;
++
++static uint64_t
++dsp_addr(uint64_t pa)
++{
++	return pa | (1ull << 32);               /* stream 1 */
++}
++
++static bool
++period_send(unsigned i)
++{
++	struct asm_write_v2 w;
++	uint64_t a = dsp_addr(periods_pa + (uint64_t)i * PERIOD_ROOM);
++	bzero(&w, sizeof(w));
++	w.lsw = (uint32_t)a;
++	w.msw = (uint32_t)(a >> 32);
++	w.handle = asm_handle;
++	w.size = PERIOD_BYTES;
++	w.seq = i;
++	return apr_send(APR_SVC_ASM, ASM_PORT, ASM_DATA_CMD_WRITE_V2, &w, sizeof(w));
++}
++
++/* ASM events outside a call: a period came back, underflow. From apr_rx's default case. */
++static bool
++asm_event(const struct apr_hdr *h, const uint32_t *, uint32_t)
++{
++	if (h->opcode == ASM_DATA_EVENT_WRITE_DONE_V2) {
++		writes_done++;
++		return true;
++	}
++	if (h->opcode == ASM_SESSION_EVENT_RX_UNDERFLOW) {
++		underflows++;
++		return true;
++	}
++	return false;
++}
++
++static void
++stream_close(void)
++{
++	if (asm_opened) {
++		(void)apr_call("stream close", APR_SVC_ASM, ASM_PORT, ASM_STREAM_CMD_CLOSE, NULL, 0, 1000);
++	}
++	if (adm_opened) {
++		apr_next_dst = copp_id;         /* q6adm: src the AFE port, dest the COPP */
++		(void)apr_call("mixer close", APR_SVC_ADM, APR_PORT_QUAT_MI2S_RX, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, 1000);
++	}
++	if (asm_mapped) {
++		uint32_t um = asm_handle;
++		(void)apr_call("buffers unmap", APR_SVC_ASM, 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &um, sizeof(um), 1000);
++	}
++	asm_opened = adm_opened = asm_mapped = false;
++}
++
++/* Map the periods, open the mixer (COPP) on the port and a write stream, route, format, run. */
++static bool
++stream_open(void)
++{
++	if (periods == NULL) {
++		periods = (uint8_t *)pool_alloc((uint64_t)PERIODS * PERIOD_ROOM, &periods_pa);
++		if (periods == NULL) {
++			return false;
++		}
++	}
++	uint64_t a = dsp_addr(periods_pa);
++	struct asm_map_regions mr = { SHMEM8_4K_POOL, 1, 0, { (uint32_t)a, (uint32_t)(a >> 32), PERIODS * PERIOD_ROOM } };
++	if (apr_call("buffers map", APR_SVC_ASM, 0, ASM_CMD_SHARED_MEM_MAP_REGIONS, &mr, sizeof(mr), 1000) != 0 ||
++	    apr_wait_opcode != ASM_CMDRSP_SHARED_MEM_MAP_REGIONS || apr_wait_len < 4) {
++		return false;
++	}
++	asm_handle = apr_wait_payload[0];
++	asm_mapped = true;
++	struct adm_open_v5 ao;
++	bzero(&ao, sizeof(ao));
++	ao.mode = 1;                            /* RX */
++	ao.endpoint1 = APR_PORT_QUAT_MI2S_RX;
++	ao.endpoint2 = 0xFFFF;
++	ao.topology = ADM_NULL_COPP_TOPOLOGY;
++	ao.channels = 2;
++	ao.bit_width = BITS;
++	ao.rate = RATE;
++	ao.map[0] = PCM_CHANNEL_FL;
++	ao.map[1] = PCM_CHANNEL_FR;
++	if (apr_call("mixer open", APR_SVC_ADM, APR_PORT_QUAT_MI2S_RX, ADM_CMD_DEVICE_OPEN_V5, &ao, sizeof(ao), 1000) != 0 ||
++	    apr_wait_opcode != ADM_CMDRSP_DEVICE_OPEN_V5 || apr_wait_len < 8 || apr_wait_payload[0] != 0) {
++		return false;
++	}
++	copp_id = (uint16_t)apr_wait_payload[1];
++	adm_opened = true;
++	struct asm_open_write_v3 ow = { 0, 0, BITS, ASM_NULL_POPP_TOPOLOGY, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2 };
++	if (apr_call("stream open", APR_SVC_ASM, ASM_PORT, ASM_STREAM_CMD_OPEN_WRITE_V3, &ow, sizeof(ow), 1000) != 0) {
++		return false;
++	}
++	asm_opened = true;
++	struct adm_routing_v5 rt = { 0, 1, 1, 1, copp_id, 0 };
++	struct asm_fmt_update_v2 fu;
++	bzero(&fu, sizeof(fu));
++	fu.blk_size = sizeof(fu) - 4;
++	fu.channels = 2;
++	fu.bits = BITS;
++	fu.rate = RATE;
++	fu.is_signed = 1;
++	fu.map[0] = PCM_CHANNEL_FL;
++	fu.map[1] = PCM_CHANNEL_FR;
++	uint32_t run[3] = { 0, 0, 0 };
++	return apr_call("route", APR_SVC_ADM, 0, ADM_CMD_MATRIX_MAP_ROUTINGS_V5, &rt, sizeof(rt), 1000) == 0 &&
++	       apr_call("format", APR_SVC_ASM, ASM_PORT, ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2, &fu, sizeof(fu), 1000) == 0 &&
++	       apr_call("run", APR_SVC_ASM, ASM_PORT, ASM_SESSION_CMD_RUN_V2, run, sizeof(run), 1000) == 0;
++}
++
++/* ---------------------------------------------------------------- 6: sessions */
++
++#define QUIET_MS                5000u           /* the next start takes about 60 ms: not between two sounds */
++
++static const char *au_step = "off";     /* a string constant: what the strip and the page say */
++static bool au_ok, sess_on;
++static unsigned sess_fails;
++static uint32_t sess_seen_done, sess_next, sess_count;
++static uint64_t sess_frames, sess_moved_ms, amp_looked_ms;
++static uint16_t amp_status, amp_temp;
++static uint8_t *amp_file[2];            /* with speaker protection, plain */
++static uint32_t amp_file_len[2];
++static unsigned amp_which;
++
++static void
++session_close(const char *why)
++{
++	(void)sagit_amp_power(false);           /* down before its clock stops */
++	stream_close();
++	afe_stop();
++	sess_on = false;
++	LOG("t=%u.%03u session %u closed (%s): %llu frames played, %u gaps, %u underflows; in %llu, dropped %llu, silence left out %llu",
++	    T, sess_count, why, sess_frames, ring_gaps, underflows, frames_in, frames_dropped, frames_skipped);
++}
++
++/* The amplifier's settings: the ones with speaker protection first; after a failure the plain ones, 8 dB lower. */
++static bool
++amp_choose(unsigned which)
++{
++	for (; which < 2; which++) {
++		if (amp_file[which] != NULL && sagit_amp_script(amp_file[which], amp_file_len[which])) {
++			amp_which = which;
++			cap_below = cap_arg <= 60 ? cap_arg * 8 : which == 0 ? 12 * 8 : 20 * 8;
++			gain_gen = vol_gen - 1;
++			return true;
++		}
++	}
++	return false;
++}
++
++/* On, once its bit clock runs. The long first start happens in step 4, before iOS plays anything. */
++static bool
++amp_up(void)
++{
++	if (sagit_amp_power(true)) {
++		return true;
++	}
++	if (amp_which == 0 && amp_choose(1)) {
++		sagit_input_note("SOUND amplifier: plain settings");
++		return sagit_amp_power(true);
++	}
++	return false;
++}
++
++static bool
++session_open(void)
++{
++	sess_count++;
++	LOG("t=%u.%03u session %u opens (%u frames waiting)", T, sess_count, ring_w - ring_r);
++	if (!afe_start()) {
++		au_step = "session failed (port)";
++		return false;
++	}
++	if (!amp_up()) {
++		au_step = "amplifier failed";
++		return false;
++	}
++	if (!stream_open()) {
++		au_step = "session failed (stream)";
++		return false;
++	}
++	gain_update();
++	sess_seen_done = writes_done;
++	sess_next = 0;
++	/* what waits already, but not the reserve; silence before it, not in the middle of it */
++	uint32_t waiting = ring_w - ring_r, real = waiting > RING_START ? MIN((waiting - RING_START) / PERIOD_FRAMES, PERIODS) : 0;
++	for (unsigned i = 0; i < PERIODS; i++) {
++		int16_t *to = (int16_t *)(periods + (uint64_t)i * PERIOD_ROOM);
++		if (i < PERIODS - real) {
++			bzero(to, PERIOD_BYTES);
++			mb();
++		} else {
++			sess_frames += ring_take(to);
++		}
++		if (!period_send(i)) {
++			au_step = "session failed (samples)";
++			return false;
++		}
++	}
++	au_step = amp_which == 0 ? "ready" : "ready (plain)";
++	sess_moved_ms = now_ms();
++	sess_on = true;
++	return true;
++}
++
++/* Open when frames come, refill what the ADSP gives back, close when iOS stopped. */
++static void
++session_poll(void)
++{
++	gain_update();
++	uint64_t now = now_ms();
++	if (!sess_on) {
++		if (ring_w - ring_r < PERIOD_FRAMES || sess_fails >= 3) {
++			return;
++		}
++		if (!session_open()) {
++			sess_fails++;
++			session_close("did not open");
++			sagit_input_note("SOUND! %s (%u)", au_step, sess_fails);
++			ring_r = ring_w;
++		}
++		return;
++	}
++	while (writes_done != sess_seen_done) {
++		sess_seen_done++;
++		sess_moved_ms = now;
++		uint32_t got = ring_take((int16_t *)(periods + (uint64_t)sess_next * PERIOD_ROOM));
++		sess_frames += got;
++		(void)period_send(sess_next);
++		sess_next = (sess_next + 1) % PERIODS;
++	}
++	if (now - amp_looked_ms > 5000) {
++		amp_looked_ms = now;
++		(void)sagit_amp_flags(&amp_status, &amp_temp);
++	}
++	if (now - sess_moved_ms > 2000) {
++		sess_fails++;
++		session_close("the ADSP stopped taking samples");
++	} else if (now - last_frames_ms > QUIET_MS && ring_w == ring_r) {
++		sess_fails = 0;
++		session_close("quiet");
++	}
++}
++
++/* ---------------------------------------------------------------- the status line */
++
++bool
++sagit_audio_line(char *out, size_t size)
++{
++	char amp[40];
++	if (au_step[0] == 'o' && au_step[1] == 'f') {
++		return false;
++	}
++	sagit_amp_line(amp, sizeof(amp));
++	snprintf(out, size, "SOUND %s%s  %s %x %uC  in %llu lost %llu gaps %u", au_step, sess_on ? " PLAYING" : "", amp, amp_status, amp_temp & 0x1ff,
++	    frames_in, frames_dropped, ring_gaps);
++	return true;
++}
++
++/* A step's name on the strip and in the log before it is tried. */
++static void
++au_say(const char *step)
++{
++	au_step = step;
++	sagit_input_note("SOUND %s", step);
++	LOG("t=%llu %s", now_ms(), step);
++	IOSleep(60);
++}
++
++/* ---------------------------------------------------------------- the threads */
++
++/* sagit_audio=2, the VM test: no hardware; the speaker's pace, the first minute into a file. */
++static void
++sink_run(void)
++{
++	static int16_t out[PERIOD_FRAMES * 2 * 50];     /* half a second */
++	uint64_t at = 0;
++	uint32_t fill = 0, kept = 0, loud = 0;
++	cap_below = 0;
++	au_step = "test sink";
++	for (;;) {
++		gain_update();
++		if (ring_w - ring_r < PERIOD_FRAMES && fill == 0) {
++			IOSleep(5);
++			continue;
++		}
++		uint32_t got = ring_take(&out[fill * 2]);
++		sess_frames += got;
++		for (uint32_t i = 0; i < got * 2; i++) {
++			loud = MAX(loud, (uint32_t)(out[fill * 2 + i] < 0 ? -out[fill * 2 + i] : out[fill * 2 + i]));
++		}
++		fill += got;
++		IOSleep(got == PERIOD_FRAMES ? 9 : 20);
++		if (fill + PERIOD_FRAMES > PERIOD_FRAMES * 50 || (fill != 0 && got == 0)) {
++			if (kept < 60 * RATE && loud != 0) {
++				int err = sagit_file_append("/private/var/tmp/sagit-sound.raw", out, fill * 4, at);
++				at += err == 0 ? fill * 4 : 0;
++				kept += fill;
++				LOG("test sink: %u frames, peak %u, file %llu bytes (%d)", fill, loud, at, err);
++			}
++			fill = loud = 0;
++		}
++	}
++}
++
++static void
++audio_thread(void *arg, wait_result_t)
++{
++	int level = (int)(intptr_t)arg;
++	if (!audio_dev_init()) {                /* early: mediaserverd's plug-in opens it when the first sound plays */
++		return;
++	}
++	if (level == 2) {
++		sink_run();
++	}
++	/* iOS first: nothing here may hold up the start or be the reason that it fails */
++	while (__atomic_load_n(&sweet_fb_stat_swaps, __ATOMIC_RELAXED) < 60) {
++		IOSleep(500);
++	}
++	uint64_t t = now_ms();
++	while (!sweet_gpu_ready() && now_ms() - t < 20000) {
++		IOSleep(100);
++	}
++	au_say("1 firmware");
++	if (!fw_find()) {
++		au_say("no firmware");
++		return;
++	}
++	for (unsigned i = 0; i < 2; i++) {
++		static const char *const names[2][2] = { { "protect-aac.bin", "protect-ssi.bin" }, { "plain.bin", "plain.bin" } };
++		static int maker = -2;
++		char path[80];
++		if (maker == -2) {
++			au_say("amplifier");
++			if (!sagit_amp_init()) {
++				au_say("no amplifier");
++				return;
++			}
++			maker = sagit_amp_maker();
++		}
++		if (i == 0 && maker < 0) {
++			continue;               /* unknown speakers: no protection settings that fit */
++		}
++		snprintf(path, sizeof(path), "/usr/standalone/firmware/sagit-audio/%s", names[i][maker == 1]);
++		int err = sagit_file_load(path, 65536, (void **)&amp_file[i], &amp_file_len[i]);
++		LOG("%s: %u bytes (%d)", path, amp_file_len[i], err);
++	}
++	if (!amp_choose(0)) {
++		au_say("no amplifier settings");
++		return;
++	}
++	au_say("2 ADSP start");
++	if (!adsp_start()) {
++		au_say("ADSP did not start");
++		return;
++	}
++	IOFreeData(fw_mdt, MDT_MAX);
++	IOFreeData(fw_fat, sizeof(*fw_fat));
++	au_say("3 ADSP services");
++	if (!glink_init()) {
++		au_say("no GLINK");
++		return;
++	}
++	glink_register(QCHAN, qrtr_rx);
++	glink_register(ACHAN, apr_rx);
++	volatile uint32_t *slave = smp2p_find((struct smp2p_hdr *)smem_part_get(adsp_part, ITEM_SMP2P_IN, NULL), "slave-kernel");
++	bool tried = false;
++	unsigned starts = 0;
++	uint64_t t3 = now_ms(), t4 = 0;
++	for (;;) {
++		bool busy = glink_poll();
++		qrtr_poll();
++		apr_poll();
++		if (au_ok) {
++			session_poll();
++		} else if (starts < 3 && adsp_core_state == 1 && apr_versions_done && now_ms() >= t4) {
++			unsigned sck = 0, ws = 0;
++			starts++;
++			tried = true;
++			au_say("4 speaker port");
++			bool port = afe_start(), amp = false;
++			if (port) {
++				IOSleep(20);
++				bool runs = pins_toggle(&sck, &ws);     /* only for the log: the amplifier's PLL is the judge */
++				LOG("4: SCK changed %u times, WS %u times in 20000 looks%s", sck, ws, runs ? "" : ": NOT as expected");
++				au_say("4 amplifier start");
++				amp = amp_up();
++				(void)sagit_amp_flags(&amp_status, &amp_temp);
++				(void)sagit_amp_power(false);
++			}
++			afe_stop();
++			t4 = now_ms() + 3000;
++			if (amp) {
++				starts = 3;                     /* the next step is tried once, whatever comes */
++				au_say("5 ADSP memory access");
++				au_ok = lpass_smmu_identity();
++			}
++			au_say(au_ok ? (amp_which == 0 ? "ready" : "ready (plain)") : amp ? "no memory access" : port ? "amplifier does not start" :
++			    "the port does not start");
++			ring_r = ring_w;        /* what iOS played before there was sound */
++		} else if (!tried && now_ms() - t3 > 20000) {
++			tried = true;
++			LOG("3: APR %s, core state %d", glink_chan_up(ACHAN) ? "up" : "down", adsp_core_state);
++			glink_summary();
++			au_say("ADSP services silent");
++		}
++		if (slave != NULL && (*slave & SLAVE_ERR_FATAL) != 0) {
++			LOG("the ADSP crashed (slave-kernel %#x)", *slave);
++			adsp_crash_reason(adsp_part);
++			(void)sagit_amp_power(false);
++			au_ok = sess_on = false;
++			au_say("ADSP crashed");
++			return;
++		}
++		if (busy) {
++			IODelay(50);
++		} else {
++			IOSleep(sess_on || !tried ? 2 : 10);
++		}
++	}
++}
++
++void
++sagit_audio_init(void)
++{
++	int level = 0;
++	thread_t t;
++	(void)PE_parse_boot_argn("sagit_audio", &level, sizeof(level));
++	if (level != 1 && level != 2) {
++		return;
++	}
++	(void)PE_parse_boot_argn("sagit_soundcap", &cap_arg, sizeof(cap_arg));
++	au_step = "waiting for iOS";
++	if (kernel_thread_start(audio_thread, (void *)(intptr_t)level, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SagitFat.h b/iokit/Kernel/arm/SagitFat.h
+new file mode 100644
+index 0000000..51ebe9e
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitFat.h
+@@ -0,0 +1,314 @@
++/*
++ * SagitFat.h: read-only access to the firmware partitions for the drivers that start the phone's other processors
++ * (SagitModem.cpp, SagitAudio.cpp). FAT16/32 with short and long names, one FAT block cached, over sweet_ufs.c's
++ * read-only partition calls. Everything is static: each driver that includes it has its own block buffer, so a
++ * driver may use it from its own thread only.
++ */
++extern "C" int sweet_ufs_part_read(uint8_t lun, const char *part, uint64_t block, uint32_t count, void *out,
++    uint64_t *nblocks);
++
++struct part {
++	uint8_t lun;
++	const char *name;                       /* a string constant */
++	uint64_t first, nblocks;                /* first: unknown here, always 0 */
++};
++
++static uint8_t part_blk[4096] __attribute__((aligned(16)));     /* the including driver's thread only */
++
++static bool
++part_open(const char *name, struct part *p)
++{
++	static const char *const allowed[] = { "modem", "modemst1", "modemst2", "fsg", "fsc" };
++	for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
++		if (strcmp(name, allowed[i]) != 0) {
++			continue;
++		}
++		for (uint8_t lun = 0; lun < 6; lun++) {
++			uint64_t n = 0;
++			if (sweet_ufs_part_read(lun, allowed[i], 0, 1, part_blk, &n) == 0 && n != 0) {
++				*p = (struct part){ .lun = lun, .name = allowed[i], .first = 0, .nblocks = n };
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++static int
++part_read(const struct part *p, uint64_t off, void *dst, uint32_t len)
++{
++	uint8_t *d = (uint8_t *)dst;
++	if (off > p->nblocks * 4096 || len > p->nblocks * 4096 - off) {
++		return EINVAL;
++	}
++	while (len != 0) {
++		uint32_t in = (uint32_t)(off & 4095), n = MIN(len, 4096 - in), blocks = MIN(len / 4096, 128u);
++		int error;
++		if (in == 0 && blocks != 0) {
++			n = blocks * 4096;
++			error = sweet_ufs_part_read(p->lun, p->name, off / 4096, blocks, d, NULL);
++		} else {
++			error = sweet_ufs_part_read(p->lun, p->name, off / 4096, 1, part_blk, NULL);
++			if (error == 0) {
++				memcpy(d, part_blk + in, n);
++			}
++		}
++		if (error != 0) {
++			return error;
++		}
++		d += n; off += n; len -= n;
++	}
++	return 0;
++}
++
++struct fat {
++	struct part p;
++	uint32_t bps, spc, rsvd, nfats, fatsz, root_ents, root_clus, cluster_bytes;
++	uint64_t fat_off, root_off, data_off;
++	int bits;                               /* 16 or 32 */
++	uint8_t cache[4096];
++	uint64_t cache_off;                     /* ~0: empty */
++};
++
++struct fat_file {
++	uint32_t clus, size;
++	bool dir;
++};
++
++#define FAT_EOC(f, c)   ((f)->bits == 16 ? (c) >= 0xFFF8u : (c) >= 0x0FFFFFF8u)
++
++static bool
++fat_mount(struct fat *f, const char *name)
++{
++	uint8_t bs[512];
++	if (!part_open(name, &f->p) || part_read(&f->p, 0, bs, sizeof(bs)) != 0 || bs[510] != 0x55 || bs[511] != 0xAA) {
++		return false;
++	}
++	f->bps = bs[11] | bs[12] << 8;
++	f->spc = bs[13];
++	f->rsvd = bs[14] | bs[15] << 8;
++	f->nfats = bs[16];
++	f->root_ents = bs[17] | bs[18] << 8;
++	uint32_t fatsz16 = bs[22] | bs[23] << 8;
++	uint32_t fatsz32 = bs[36] | bs[37] << 8 | bs[38] << 16 | (uint32_t)bs[39] << 24;
++	f->fatsz = fatsz16 != 0 ? fatsz16 : fatsz32;
++	f->bits = f->root_ents != 0 ? 16 : 32;  /* FAT12 does not hold a modem image */
++	f->root_clus = bs[44] | bs[45] << 8 | bs[46] << 16 | (uint32_t)bs[47] << 24;
++	if (f->bps == 0 || f->spc == 0 || f->nfats == 0 || f->fatsz == 0) {
++		return false;
++	}
++	f->cluster_bytes = f->bps * f->spc;
++	f->fat_off = (uint64_t)f->rsvd * f->bps;
++	f->root_off = f->fat_off + (uint64_t)f->nfats * f->fatsz * f->bps;
++	f->data_off = f->root_off + (((uint64_t)f->root_ents * 32 + f->bps - 1) / f->bps) * f->bps;
++	f->cache_off = ~0ull;
++	return true;
++}
++
++static uint32_t
++fat_next(struct fat *f, uint32_t clus)
++{
++	uint64_t off = f->fat_off + (uint64_t)clus * (f->bits / 8);
++	uint64_t blk = off & ~(uint64_t)(sizeof(f->cache) - 1);
++	if (f->cache_off != blk) {
++		if (part_read(&f->p, blk, f->cache, sizeof(f->cache)) != 0) {
++			return 0x0FFFFFFFu;
++		}
++		f->cache_off = blk;
++	}
++	const uint8_t *e = f->cache + (off - blk);
++	return f->bits == 16 ? (uint32_t)(e[0] | e[1] << 8) :
++	       (e[0] | e[1] << 8 | e[2] << 16 | (uint32_t)e[3] << 24) & 0x0FFFFFFFu;
++}
++
++/* Bytes [off, off + len) of a file or directory (clus 0 with bits 16: the fixed root). */
++static int
++fat_read(struct fat *f, const struct fat_file *ff, uint64_t off, void *dst, uint32_t len)
++{
++	if (ff->clus == 0 && f->bits == 16) {
++		return part_read(&f->p, f->root_off + off, dst, len);
++	}
++	uint32_t clus = ff->clus;
++	for (uint64_t skip = off / f->cluster_bytes; skip > 0; skip--) {
++		clus = fat_next(f, clus);
++		if (clus < 2 || FAT_EOC(f, clus)) {
++			return EIO;
++		}
++	}
++	uint32_t done = 0, in = (uint32_t)(off % f->cluster_bytes);
++	while (done < len) {
++		if (clus < 2 || FAT_EOC(f, clus)) {
++			return EIO;
++		}
++		uint32_t first = clus;
++		uint64_t run = f->cluster_bytes - in;
++		while (done + run < len && run < 0x40000 && fat_next(f, clus) == clus + 1) {
++			clus++;
++			run += f->cluster_bytes;
++		}
++		uint32_t n = (uint32_t)MIN(run, (uint64_t)(len - done));
++		int err = part_read(&f->p, f->data_off + (uint64_t)(first - 2) * f->cluster_bytes + in,
++		    (uint8_t *)dst + done, n);
++		if (err != 0) {
++			return err;
++		}
++		done += n;
++		in = 0;
++		if (done < len) {
++			clus = fat_next(f, clus);
++		}
++	}
++	return 0;
++}
++
++static void
++fat_83(const char *name, char out[11])
++{
++	memset(out, ' ', 11);
++	const char *dot = strchr(name, '.');
++	for (int i = 0; i < 8 && name[i] != 0 && &name[i] != dot; i++) {
++		out[i] = (char)(name[i] >= 'a' && name[i] <= 'z' ? name[i] - 32 : name[i]);
++	}
++	for (int i = 0; dot != NULL && i < 3 && dot[1 + i] != 0; i++) {
++		char c = dot[1 + i];
++		out[8 + i] = (char)(c >= 'a' && c <= 'z' ? c - 32 : c);
++	}
++}
++
++/*
++ * Entry idx of a directory (dir NULL: the root) into e: 1 a live short entry, 0 one to skip
++ * (deleted, long-name part, volume label), -1 the end.
++ */
++static int
++fat_dir_entry(struct fat *f, const struct fat_file *dir, uint32_t idx, uint8_t e[32])
++{
++	struct fat_file root = { f->bits == 16 ? 0 : f->root_clus, f->bits == 16 ? f->root_ents * 32u : 0, true };
++	const struct fat_file *d = dir != NULL ? dir : &root;
++	uint64_t off = (uint64_t)idx * 32;
++	if (off >= (d->size != 0 ? d->size : 0x100000u) || fat_read(f, d, off, e, 32) != 0 || e[0] == 0) {
++		return -1;
++	}
++	return e[0] == 0xE5 || (e[11] & 0x0F) == 0x0F || (e[11] & 0x08) ? 0 : 1;
++}
++
++static void
++fat_entry_file(const struct fat *f, const uint8_t *e, struct fat_file *out)
++{
++	out->clus = (uint32_t)(e[26] | e[27] << 8) | (f->bits == 32 ? (uint32_t)(e[20] | e[21] << 8) << 16 : 0);
++	out->size = e[28] | e[29] << 8 | e[30] << 16 | (uint32_t)e[31] << 24;
++	out->dir = (e[11] & 0x10) != 0;
++}
++
++/* name as a short name: at most 8 + 3 characters and one dot */
++static bool
++fat_is_83(const char *name)
++{
++	const char *dot = strchr(name, '.');
++	size_t n = strlen(name);
++	return dot == NULL ? n <= 8 : (size_t)(dot - name) <= 8 && n - (size_t)(dot - name) - 1 <= 3 &&
++	       strchr(dot + 1, '.') == NULL;
++}
++
++static bool
++fat_name_eq(const char *a, const char *b)
++{
++	for (; *a != 0 && *b != 0; a++, b++) {
++		char x = *a >= 'a' && *a <= 'z' ? (char)(*a - 32) : *a, y = *b >= 'a' && *b <= 'z' ? (char)(*b - 32) : *b;
++		if (x != y) {
++			return false;
++		}
++	}
++	return *a == *b;
++}
++
++/*
++ * name in dir (NULL: the root), case-insensitive: the VFAT long name collected from the entries
++ * before each short entry (13 UCS-2 characters each, ASCII kept), else the 8.3 name.
++ */
++static bool
++fat_lookup(struct fat *f, const struct fat_file *dir, const char *name, struct fat_file *out)
++{
++	static const uint8_t pos[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
++	struct fat_file root = { f->bits == 16 ? 0 : f->root_clus, f->bits == 16 ? f->root_ents * 32u : 0, true };
++	const struct fat_file *d = dir != NULL ? dir : &root;
++	char want[11], lfn[256];
++	uint8_t e[32];
++	bool short_ok = fat_is_83(name), lfn_ok = false;
++	fat_83(name, want);
++	for (uint32_t i = 0;; i++) {
++		uint64_t off = (uint64_t)i * 32;
++		if (off >= (d->size != 0 ? d->size : 0x100000u) || fat_read(f, d, off, e, 32) != 0 || e[0] == 0) {
++			return false;
++		}
++		if (e[0] == 0xE5) {
++			lfn_ok = false;
++			continue;
++		}
++		if ((e[11] & 0x3F) == 0x0F) {
++			unsigned seq = e[0] & 0x1F;
++			if (e[0] & 0x40) {
++				bzero(lfn, sizeof(lfn));
++				lfn_ok = true;
++			}
++			if (seq == 0 || seq > 19) {
++				lfn_ok = false;
++				continue;
++			}
++			for (unsigned k = 0; k < 13; k++) {
++				uint16_t c = (uint16_t)(e[pos[k]] | e[pos[k] + 1] << 8);
++				if (c == 0 || c == 0xFFFF) {
++					break;
++				}
++				lfn[(seq - 1) * 13 + k] = c < 0x80 ? (char)c : '?';
++			}
++			continue;
++		}
++		if (e[11] & 0x08) {                     /* volume label */
++			lfn_ok = false;
++			continue;
++		}
++		bool match = (short_ok && memcmp(e, want, 11) == 0) || (lfn_ok && fat_name_eq(lfn, name));
++		lfn_ok = false;
++		if (match) {
++			fat_entry_file(f, e, out);
++			return true;
++		}
++	}
++}
++
++/* a/b/c from the root */
++static bool
++fat_open_path(struct fat *f, const char *path, struct fat_file *out)
++{
++	struct fat_file cur = {}, next = {};
++	bool at_root = true;
++	char comp[128];
++	while (*path == '/') {
++		path++;
++	}
++	while (*path != 0) {
++		size_t n = 0;
++		while (path[n] != 0 && path[n] != '/') {
++			n++;
++		}
++		if (n == 0 || n >= sizeof(comp) || (!at_root && !cur.dir)) {
++			return false;
++		}
++		memcpy(comp, path, n);
++		comp[n] = 0;
++		if (!fat_lookup(f, at_root ? NULL : &cur, comp, &next)) {
++			return false;
++		}
++		cur = next;
++		at_root = false;
++		path += n;
++		while (*path == '/') {
++			path++;
++		}
++	}
++	if (at_root) {
++		return false;
++	}
++	*out = cur;
++	return true;
++}
+diff --git a/iokit/Kernel/arm/SagitModem.cpp b/iokit/Kernel/arm/SagitModem.cpp
+index dd27753..dcacfeb 100644
+--- a/iokit/Kernel/arm/SagitModem.cpp
++++ b/iokit/Kernel/arm/SagitModem.cpp
+@@ -370,314 +370,7 @@ smem_global_get(uint16_t item, uint32_t *size)
+  * 8.3 names (the firmware names fit, VFAT keeps a short entry next to each long one), one FAT
+  * block cached.
+  */
+-extern "C" int sweet_ufs_part_read(uint8_t lun, const char *part, uint64_t block, uint32_t count, void *out,
+-    uint64_t *nblocks);
+-
+-struct part {
+-	uint8_t lun;
+-	const char *name;                       /* a string constant */
+-	uint64_t first, nblocks;                /* first: unknown here, always 0 */
+-};
+-
+-static uint8_t part_blk[4096] __attribute__((aligned(16)));     /* the modem thread only */
+-
+-static bool
+-part_open(const char *name, struct part *p)
+-{
+-	static const char *const allowed[] = { "modem", "modemst1", "modemst2", "fsg", "fsc" };
+-	for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+-		if (strcmp(name, allowed[i]) != 0) {
+-			continue;
+-		}
+-		for (uint8_t lun = 0; lun < 6; lun++) {
+-			uint64_t n = 0;
+-			if (sweet_ufs_part_read(lun, allowed[i], 0, 1, part_blk, &n) == 0 && n != 0) {
+-				*p = (struct part){ .lun = lun, .name = allowed[i], .first = 0, .nblocks = n };
+-				return true;
+-			}
+-		}
+-	}
+-	return false;
+-}
+-
+-static int
+-part_read(const struct part *p, uint64_t off, void *dst, uint32_t len)
+-{
+-	uint8_t *d = (uint8_t *)dst;
+-	if (off > p->nblocks * 4096 || len > p->nblocks * 4096 - off) {
+-		return EINVAL;
+-	}
+-	while (len != 0) {
+-		uint32_t in = (uint32_t)(off & 4095), n = MIN(len, 4096 - in), blocks = MIN(len / 4096, 128u);
+-		int error;
+-		if (in == 0 && blocks != 0) {
+-			n = blocks * 4096;
+-			error = sweet_ufs_part_read(p->lun, p->name, off / 4096, blocks, d, NULL);
+-		} else {
+-			error = sweet_ufs_part_read(p->lun, p->name, off / 4096, 1, part_blk, NULL);
+-			if (error == 0) {
+-				memcpy(d, part_blk + in, n);
+-			}
+-		}
+-		if (error != 0) {
+-			return error;
+-		}
+-		d += n; off += n; len -= n;
+-	}
+-	return 0;
+-}
+-
+-struct fat {
+-	struct part p;
+-	uint32_t bps, spc, rsvd, nfats, fatsz, root_ents, root_clus, cluster_bytes;
+-	uint64_t fat_off, root_off, data_off;
+-	int bits;                               /* 16 or 32 */
+-	uint8_t cache[4096];
+-	uint64_t cache_off;                     /* ~0: empty */
+-};
+-
+-struct fat_file {
+-	uint32_t clus, size;
+-	bool dir;
+-};
+-
+-#define FAT_EOC(f, c)   ((f)->bits == 16 ? (c) >= 0xFFF8u : (c) >= 0x0FFFFFF8u)
+-
+-static bool
+-fat_mount(struct fat *f, const char *name)
+-{
+-	uint8_t bs[512];
+-	if (!part_open(name, &f->p) || part_read(&f->p, 0, bs, sizeof(bs)) != 0 || bs[510] != 0x55 || bs[511] != 0xAA) {
+-		return false;
+-	}
+-	f->bps = bs[11] | bs[12] << 8;
+-	f->spc = bs[13];
+-	f->rsvd = bs[14] | bs[15] << 8;
+-	f->nfats = bs[16];
+-	f->root_ents = bs[17] | bs[18] << 8;
+-	uint32_t fatsz16 = bs[22] | bs[23] << 8;
+-	uint32_t fatsz32 = bs[36] | bs[37] << 8 | bs[38] << 16 | (uint32_t)bs[39] << 24;
+-	f->fatsz = fatsz16 != 0 ? fatsz16 : fatsz32;
+-	f->bits = f->root_ents != 0 ? 16 : 32;  /* FAT12 does not hold a modem image */
+-	f->root_clus = bs[44] | bs[45] << 8 | bs[46] << 16 | (uint32_t)bs[47] << 24;
+-	if (f->bps == 0 || f->spc == 0 || f->nfats == 0 || f->fatsz == 0) {
+-		return false;
+-	}
+-	f->cluster_bytes = f->bps * f->spc;
+-	f->fat_off = (uint64_t)f->rsvd * f->bps;
+-	f->root_off = f->fat_off + (uint64_t)f->nfats * f->fatsz * f->bps;
+-	f->data_off = f->root_off + (((uint64_t)f->root_ents * 32 + f->bps - 1) / f->bps) * f->bps;
+-	f->cache_off = ~0ull;
+-	return true;
+-}
+-
+-static uint32_t
+-fat_next(struct fat *f, uint32_t clus)
+-{
+-	uint64_t off = f->fat_off + (uint64_t)clus * (f->bits / 8);
+-	uint64_t blk = off & ~(uint64_t)(sizeof(f->cache) - 1);
+-	if (f->cache_off != blk) {
+-		if (part_read(&f->p, blk, f->cache, sizeof(f->cache)) != 0) {
+-			return 0x0FFFFFFFu;
+-		}
+-		f->cache_off = blk;
+-	}
+-	const uint8_t *e = f->cache + (off - blk);
+-	return f->bits == 16 ? (uint32_t)(e[0] | e[1] << 8) :
+-	       (e[0] | e[1] << 8 | e[2] << 16 | (uint32_t)e[3] << 24) & 0x0FFFFFFFu;
+-}
+-
+-/* Bytes [off, off + len) of a file or directory (clus 0 with bits 16: the fixed root). */
+-static int
+-fat_read(struct fat *f, const struct fat_file *ff, uint64_t off, void *dst, uint32_t len)
+-{
+-	if (ff->clus == 0 && f->bits == 16) {
+-		return part_read(&f->p, f->root_off + off, dst, len);
+-	}
+-	uint32_t clus = ff->clus;
+-	for (uint64_t skip = off / f->cluster_bytes; skip > 0; skip--) {
+-		clus = fat_next(f, clus);
+-		if (clus < 2 || FAT_EOC(f, clus)) {
+-			return EIO;
+-		}
+-	}
+-	uint32_t done = 0, in = (uint32_t)(off % f->cluster_bytes);
+-	while (done < len) {
+-		if (clus < 2 || FAT_EOC(f, clus)) {
+-			return EIO;
+-		}
+-		uint32_t first = clus;
+-		uint64_t run = f->cluster_bytes - in;
+-		while (done + run < len && run < 0x40000 && fat_next(f, clus) == clus + 1) {
+-			clus++;
+-			run += f->cluster_bytes;
+-		}
+-		uint32_t n = (uint32_t)MIN(run, (uint64_t)(len - done));
+-		int err = part_read(&f->p, f->data_off + (uint64_t)(first - 2) * f->cluster_bytes + in,
+-		    (uint8_t *)dst + done, n);
+-		if (err != 0) {
+-			return err;
+-		}
+-		done += n;
+-		in = 0;
+-		if (done < len) {
+-			clus = fat_next(f, clus);
+-		}
+-	}
+-	return 0;
+-}
+-
+-static void
+-fat_83(const char *name, char out[11])
+-{
+-	memset(out, ' ', 11);
+-	const char *dot = strchr(name, '.');
+-	for (int i = 0; i < 8 && name[i] != 0 && &name[i] != dot; i++) {
+-		out[i] = (char)(name[i] >= 'a' && name[i] <= 'z' ? name[i] - 32 : name[i]);
+-	}
+-	for (int i = 0; dot != NULL && i < 3 && dot[1 + i] != 0; i++) {
+-		char c = dot[1 + i];
+-		out[8 + i] = (char)(c >= 'a' && c <= 'z' ? c - 32 : c);
+-	}
+-}
+-
+-/*
+- * Entry idx of a directory (dir NULL: the root) into e: 1 a live short entry, 0 one to skip
+- * (deleted, long-name part, volume label), -1 the end.
+- */
+-static int
+-fat_dir_entry(struct fat *f, const struct fat_file *dir, uint32_t idx, uint8_t e[32])
+-{
+-	struct fat_file root = { f->bits == 16 ? 0 : f->root_clus, f->bits == 16 ? f->root_ents * 32u : 0, true };
+-	const struct fat_file *d = dir != NULL ? dir : &root;
+-	uint64_t off = (uint64_t)idx * 32;
+-	if (off >= (d->size != 0 ? d->size : 0x100000u) || fat_read(f, d, off, e, 32) != 0 || e[0] == 0) {
+-		return -1;
+-	}
+-	return e[0] == 0xE5 || (e[11] & 0x0F) == 0x0F || (e[11] & 0x08) ? 0 : 1;
+-}
+-
+-static void
+-fat_entry_file(const struct fat *f, const uint8_t *e, struct fat_file *out)
+-{
+-	out->clus = (uint32_t)(e[26] | e[27] << 8) | (f->bits == 32 ? (uint32_t)(e[20] | e[21] << 8) << 16 : 0);
+-	out->size = e[28] | e[29] << 8 | e[30] << 16 | (uint32_t)e[31] << 24;
+-	out->dir = (e[11] & 0x10) != 0;
+-}
+-
+-/* name as a short name: at most 8 + 3 characters and one dot */
+-static bool
+-fat_is_83(const char *name)
+-{
+-	const char *dot = strchr(name, '.');
+-	size_t n = strlen(name);
+-	return dot == NULL ? n <= 8 : (size_t)(dot - name) <= 8 && n - (size_t)(dot - name) - 1 <= 3 &&
+-	       strchr(dot + 1, '.') == NULL;
+-}
+-
+-static bool
+-fat_name_eq(const char *a, const char *b)
+-{
+-	for (; *a != 0 && *b != 0; a++, b++) {
+-		char x = *a >= 'a' && *a <= 'z' ? (char)(*a - 32) : *a, y = *b >= 'a' && *b <= 'z' ? (char)(*b - 32) : *b;
+-		if (x != y) {
+-			return false;
+-		}
+-	}
+-	return *a == *b;
+-}
+-
+-/*
+- * name in dir (NULL: the root), case-insensitive: the VFAT long name collected from the entries
+- * before each short entry (13 UCS-2 characters each, ASCII kept), else the 8.3 name.
+- */
+-static bool
+-fat_lookup(struct fat *f, const struct fat_file *dir, const char *name, struct fat_file *out)
+-{
+-	static const uint8_t pos[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+-	struct fat_file root = { f->bits == 16 ? 0 : f->root_clus, f->bits == 16 ? f->root_ents * 32u : 0, true };
+-	const struct fat_file *d = dir != NULL ? dir : &root;
+-	char want[11], lfn[256];
+-	uint8_t e[32];
+-	bool short_ok = fat_is_83(name), lfn_ok = false;
+-	fat_83(name, want);
+-	for (uint32_t i = 0;; i++) {
+-		uint64_t off = (uint64_t)i * 32;
+-		if (off >= (d->size != 0 ? d->size : 0x100000u) || fat_read(f, d, off, e, 32) != 0 || e[0] == 0) {
+-			return false;
+-		}
+-		if (e[0] == 0xE5) {
+-			lfn_ok = false;
+-			continue;
+-		}
+-		if ((e[11] & 0x3F) == 0x0F) {
+-			unsigned seq = e[0] & 0x1F;
+-			if (e[0] & 0x40) {
+-				bzero(lfn, sizeof(lfn));
+-				lfn_ok = true;
+-			}
+-			if (seq == 0 || seq > 19) {
+-				lfn_ok = false;
+-				continue;
+-			}
+-			for (unsigned k = 0; k < 13; k++) {
+-				uint16_t c = (uint16_t)(e[pos[k]] | e[pos[k] + 1] << 8);
+-				if (c == 0 || c == 0xFFFF) {
+-					break;
+-				}
+-				lfn[(seq - 1) * 13 + k] = c < 0x80 ? (char)c : '?';
+-			}
+-			continue;
+-		}
+-		if (e[11] & 0x08) {                     /* volume label */
+-			lfn_ok = false;
+-			continue;
+-		}
+-		bool match = (short_ok && memcmp(e, want, 11) == 0) || (lfn_ok && fat_name_eq(lfn, name));
+-		lfn_ok = false;
+-		if (match) {
+-			fat_entry_file(f, e, out);
+-			return true;
+-		}
+-	}
+-}
+-
+-/* a/b/c from the root */
+-static bool
+-fat_open_path(struct fat *f, const char *path, struct fat_file *out)
+-{
+-	struct fat_file cur = {}, next = {};
+-	bool at_root = true;
+-	char comp[128];
+-	while (*path == '/') {
+-		path++;
+-	}
+-	while (*path != 0) {
+-		size_t n = 0;
+-		while (path[n] != 0 && path[n] != '/') {
+-			n++;
+-		}
+-		if (n == 0 || n >= sizeof(comp) || (!at_root && !cur.dir)) {
+-			return false;
+-		}
+-		memcpy(comp, path, n);
+-		comp[n] = 0;
+-		if (!fat_lookup(f, at_root ? NULL : &cur, comp, &next)) {
+-			return false;
+-		}
+-		cur = next;
+-		at_root = false;
+-		path += n;
+-		while (*path == '/') {
+-			path++;
+-		}
+-	}
+-	if (at_root) {
+-		return false;
+-	}
+-	*out = cur;
+-	return true;
+-}
++#include "SagitFat.h"
+ 
+ /* ---------------------------------------------------------------- milestones */
+ 
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index a13dad1..3dc02f2 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -18,6 +18,7 @@ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitc
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetGPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/SagitModem.cpp                                  optional iokitcpp
++iokit/Kernel/arm/SagitAudio.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+-- 
+2.53.0
+

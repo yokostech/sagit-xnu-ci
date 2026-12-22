@@ -1,0 +1,578 @@
+From 4fb57c0f6ce0b80c37f85e2cb9131025aadba0d4 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:47:50 +0100
+Subject: [PATCH] Haptics: follow the sample envelope, stock motor setup, Home
+ release
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_haptic.c            | 324 +++++++++++++++++++-----------
+ bsd/dev/sweet_keys.c              |  24 ++-
+ iokit/Kernel/arm/hid/SweetHID.cpp |   7 +-
+ 3 files changed, 233 insertions(+), 122 deletions(-)
+
+diff --git a/bsd/dev/sagit_haptic.c b/bsd/dev/sagit_haptic.c
+index fa10f01..32d2c95 100644
+--- a/bsd/dev/sagit_haptic.c
++++ b/bsd/dev/sagit_haptic.c
+@@ -1,35 +1,33 @@
+ /*
+- * SAGIT (Xiaomi Mi 6): vibration motor pulses through the PMI8998 haptics block.
+- *   1. a short click when Home goes down (front pad, center sensor), like the stock button.
+- *      Boot-arg sagit_haptic=1 (off without it), sagit_haptic_ms=8..40 (default 18).
+- *   2. (2026-12-18, off by default) iOS haptics: /dev/sweet-haptic takes the samples that the CoreAudio "Actuator"
+- *      device plays and turns each burst of them into one short bounded pulse. Boot-arg sagit_hapui=1 (needs
+- *      sagit_haptic=1); sagit_hapui=2 is a dry run: the node exists and requests are counted, the motor is never
+- *      driven. Without the userland plug-in that opens the node (and /product/haptics in the device tree) nothing
+- *      ever writes to it and this part does nothing.
++ * SAGIT (Xiaomi Mi 6): the vibration motor on the PMI8998 haptics block.
++ *   1. Home: a click when the button goes down and a lighter one when it comes up (sagit_haptic_press/release).
++ *      Boot-arg sagit_haptic (off without it), sagit_haptic_ms=8..40 (default 14).
++ *   2. iOS's haptics: /dev/sweet-haptic takes the samples that iOS plays on the CoreAudio "Actuator" device (keyboard, switches,
++ *      long presses, the ringer). The motor follows them: on with the first loud sample, as strong as they are, off
++ *      with the last one, then braked. sagit_hapui=1; sagit_hapui=2 is a dry run (counted, never driven).
++ *
++ * sagit_haptic=1: the strength stays as the bootloader left it (1972 mV on this phone), only the length follows.
++ * sagit_haptic=2: the block is set up once as Xiaomi's driver does it (qpnp-haptic.c of the public msm8998 kernel with
++ *   the values of the phone's device tree, node qcom,haptic@c000: 2830 mV at most, 800 mA, sine, 200 Hz corrected by the
++ *   PMIC's clock trim, brake pattern 3-2-0-0); then the strength follows iOS's samples between 1160 and 2784 mV.
++ *   Automatic resonance stays as it is: Xiaomi's driver switches it on only after 20 ms, the pulses here are shorter.
+  *
+- * Based on: qpnp-haptic.c (LineageOS android_kernel_xiaomi_msm8998, drivers/soc/qcom) and the device tree
+- * msm-pmi8998.dtsi pmi8998_haptics + xiaomi/sagit-msm8998-mtp.dtsi (vmax 2830 mV, sine, LRA, direct mode).
+  * Linux qpnp_hap_set(direct): EN_CTL 0x46 bit 7, PLAY 0x70 bit 7; off: PLAY 0, wait while STATUS 0x0a bit 1
+- * (busy), EN_CTL 0.
+- * The /dev/sweet-haptic samples contract (16-bit mono, 48 kHz, O_WRONLY|O_NONBLOCK, one write per audio I/O
+- * cycle, the node is world-writable) and the idea of a node named sweet-haptic follow HakiOS's audio_plugin.c
+- * (MIT, Copyright (c) 2026 OOSEX GANG) as used by ios-sweet and ios-sailfish (MIT). None of their PMIC code is
+- * used: they configure registers, this file writes only the two below.
++ * (busy: it brakes), EN_CTL 0. The samples contract (16-bit mono, 48 kHz, one write per audio I/O cycle, silent
++ * cycles may be left out, the node is world-writable) follows HakiOS's audio_plugin.c (MIT, Copyright (c) 2026 OOSEX
++ * GANG) as used by ios-sweet, ios-sailfish and ios-taimen (MIT); no motor code of theirs is used.
+  *
+- * Only those two bits are written (sweet_keys.c sagit_haptic_write). Nothing is configured here: when the
+- * block is not set up the way Xiaomi's tree sets it (direct mode, VMAX at most 2830 mV, LRA) it stays off for
+- * this boot and says why on the console and the strip input row. Intensity therefore only scales the pulse
+- * LENGTH (15..40 ms), never the voltage. The PMIC lock is a mutex, so every pulse runs on the worker thread; the
+- * callers (Home key, a write to the node) only post one request and wake it, and never wait.
++ * Every register and value is checked again by sagit_haptic_write (sweet_keys.c). Before the first pulse the block
++ * must be an LRA in direct mode, idle and at most at 2830 mV, else it stays off for this boot and says why. The PMIC
++ * lock is a mutex, so every pulse runs on the worker thread; the callers only post one request and wake it.
+  *
+- * Safety, all of it checked by the host fixture (haptic-sched-fixture.py):
+- *   - one pending request at most (a bigger one replaces a smaller one), a pulse is at most 100 ms;
+- *   - at least 30 ms between a stop and the next start, at most 300 ms of drive in any 1000 ms;
++ * Safety, checked by the host fixture (audio-20261222/tests/haptics):
++ *   - the motor never drives more than 2 s without a rest, and as much time off as on over the long run (the stock
++ *     driver allows 15 s); one pending request at most;
+  *   - every pulse ends with PLAY 0 and EN_CTL 0, from the worker and, when it overruns, from a watchdog timer
+  *     (thread_call) armed before the first write; a stale watchdog (an older pulse) does nothing;
+  *   - no pulse starts while a stop is running or has failed; a failed stop is retried by the watchdog (5 times)
+- *     and any write failure keeps the motor off for the rest of the boot (the 0324 inhibit, state 3).
++ *     and any write failure keeps the motor off for the rest of the boot (state 3).
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -50,33 +48,42 @@ extern void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
+ bool sweet_pmic_read(uint16_t ppid, uint8_t addr, uint8_t *out);
+ bool sagit_haptic_write(uint8_t addr, uint8_t val);
+ void sagit_haptic_init(void);
+-void sagit_haptic_click(void);
++void sagit_haptic_press(void);
++void sagit_haptic_release(void);
+ 
+ #define HAP             0x3c0u          /* SID 3, 0xc000 */
+ #define VMAX_MV_STEP    116u            /* QPNP_HAP_VMAX_MIN_MV */
+ #define VMAX_SAGIT_MV   2830u           /* sagit-msm8998-mtp.dtsi qcom,vmax-mv */
+ 
+-#define HAP_CAP_MS      100u            /* no pulse is ever longer */
+ #define HAP_MIN_MS      8u
+-#define HAP_UI_MIN_MS   15u             /* quietest iOS sample that counts */
+-#define HAP_UI_MAX_MS   40u             /* loudest */
+-#define HAP_GAP_MS      30u             /* rest between a stop and the next start */
+-#define HAP_WIN_MS      1000u
+-#define HAP_WIN_ON_MS   300u            /* drive time allowed in one window */
++#define HAP_UI_MIN_MS   12u             /* the shortest tap: two and a half periods of the motor */
++#define HAP_JOIN_MS     8u              /* samples loud up to the end of a cycle: the next cycle may come this late */
++#define HAP_GAP_MS      10u             /* between a stop (the brake has ended) and the next start */
++#define HAP_HEAT_MS     2000u           /* drive time without a rest; time off takes it back 1:1 */
++#define HAP_REST_MS     1000u           /* once full: rests until it is down to this */
++#define HAP_POLL_MS     4u
+ #define HAP_WD_MARGIN   60u             /* the watchdog fires this long after the planned end */
+ #define HAP_DIRTY_TRIES 5u
+ #define HAP_SILENT      256u            /* of 32768: below this a sample is silence */
+-#define HAP_FULL        24576u          /* taimen's loudest taps peaked near 23000 */
++#define HAP_FULL        20000u          /* the loudest taps on taimen peaked near 23000 */
+ #define HAP_SCAN_BYTES  16384u          /* one write is looked at up to here, the rest is only drained */
++#define HAP_STEP_MIN    10u             /* 1160 mV: a light tap */
++#define HAP_STEP_MAX    24u             /* 2784 mV: the last step under Xiaomi's 2830 */
++#define HAP_STEP_PRESS  21u             /* Home down, up */
++#define HAP_STEP_LIFT   13u
+ 
+-#define REQ_UI          0x100u          /* in hap_req: the request came from the node */
++#define REQ_UI          0x10000u        /* in hap_req: ms | step << 8 | this if iOS's samples asked */
++#define REQ_STEP(r)     (((r) >> 8) & 0x1fu)
+ #define ON_PLAYING      1u              /* hap_on = generation << 2 | one of these; 0 is idle */
+ #define ON_STOPPING     2u
+ #define ON_DIRTY        3u              /* a stop did not go through: nothing new starts */
+ 
+ static int hap_state;                   /* 0 off, 1 waiting for the check, 2 usable, 3 refused */
+-static uint32_t hap_ms = 18;
+-static uint32_t hap_req;                /* 0, or ms | REQ_UI: the one pending request */
++static uint32_t hap_ms = 14;
++static uint32_t hap_req;                /* the one pending request, 0: none */
++static uint32_t hap_env_step;           /* iOS's samples: how strong now, and loud until (ms) */
++static uint64_t hap_env_until;
++static uint32_t hap_setup, hap_step;    /* sagit_haptic=2: set up by us; the strength written last */
+ static uint32_t hap_ui, hap_ui_dry;     /* sagit_hapui 1, 2 */
+ static int hap_chan;
+ static uint32_t hap_clicks, hap_retries, hap_mv;
+@@ -85,16 +92,11 @@ static uint8_t hap_en, hap_play;
+ static const char *hap_reason;
+ static uint32_t hap_on, hap_gen, hap_dirty_tries;
+ static thread_call_t hap_wd_call;
+-static uint64_t hap_not_before_ms;      /* the node ignores samples until then (no wake-up for nothing) */
+-
+-#define HAP_RING        32u             /* pulses remembered: HAP_WIN_MS / (HAP_MIN_MS + HAP_GAP_MS) is at most 26 */
+ 
+-struct hap_sched {
+-	uint64_t last_stop;
+-	uint64_t ring_at[HAP_RING];     /* start of each admitted pulse (worker only) */
+-	uint8_t  ring_ms[HAP_RING];
+-	uint32_t ring_head;
+-	bool     played;
++struct hap_sched {                      /* the worker's, but for last_stop and played */
++	uint64_t last_stop, heat_at;
++	uint32_t heat;                  /* ms of drive not yet rested */
++	bool     resting, played;
+ };
+ static struct hap_sched hap_sched;
+ 
+@@ -118,7 +120,7 @@ sagit_haptic_line(char *out, size_t size)
+ 		snprintf(out, size, "HAP! %s %umV init %02x/%02x clicks %u retry %u ui %u wd %u",
+ 		    hap_reason ? hap_reason : "worker", hap_mv, hap_en, hap_play, clicks, retries, ui, wd);
+ 	} else if (hap_ui) {
+-		snprintf(out, size, "HAP ok %umV clicks %u retry %u ui%s %u skip %u wd %u", hap_mv, clicks, retries,
++		snprintf(out, size, "HAP ok %umV %s clicks %u retry %u ui%s %u skip %u wd %u", hap_mv, hap_setup ? " stock" : "", clicks, retries,
+ 		    hap_ui_dry ? "?" : "", ui, skip, wd);
+ 	} else {
+ 		snprintf(out, size, "HAP ok %umV clicks %u retry %u", hap_mv, clicks, retries);
+@@ -173,48 +175,37 @@ hap_check(void)
+ /* ---- policy: plain arithmetic, no kernel calls (the host fixture runs these as they are) ---- */
+ 
+ static uint32_t
+-hap_clamp_ms(uint32_t ms)
++hap_step_for(uint32_t peak)
+ {
+-	return ms < HAP_MIN_MS ? HAP_MIN_MS : ms > HAP_CAP_MS ? HAP_CAP_MS : ms;
++	return peak >= HAP_FULL ? HAP_STEP_MAX :
++	       HAP_STEP_MIN + (HAP_STEP_MAX - HAP_STEP_MIN) * (peak < HAP_SILENT ? 0 : peak - HAP_SILENT) / (HAP_FULL - HAP_SILENT);
+ }
+ 
+-/* 0: silence. Else HAP_UI_MIN_MS at the quietest audible sample up to HAP_UI_MAX_MS at HAP_FULL and louder. */
++/* The most drive time a pulse that starts now may have, 0: not now. */
+ static uint32_t
+-hap_ui_ms(uint32_t peak)
++hap_room(struct hap_sched *s, uint64_t now)
+ {
+-	if (peak < HAP_SILENT) {
+-		return 0;
+-	}
+-	if (peak >= HAP_FULL) {
+-		return HAP_UI_MAX_MS;
+-	}
+-	return HAP_UI_MIN_MS + (HAP_UI_MAX_MS - HAP_UI_MIN_MS) * (peak - HAP_SILENT) / (HAP_FULL - HAP_SILENT);
+-}
+-
+-/* The drive time this request may have (0: not now). Rate limit and duty limit; the request is dropped, never queued.
+- * The duty limit is a sliding window: the pulses admitted in the last HAP_WIN_MS plus this one never add up to more
+- * than HAP_WIN_ON_MS (a fixed window would allow twice that across its edge). Worker thread only. */
+-static uint32_t
+-hap_admit(struct hap_sched *s, uint64_t now, uint32_t want)
+-{
+-	want = hap_clamp_ms(want);
+ 	if (__atomic_load_n(&s->played, __ATOMIC_ACQUIRE) &&
+ 	    now < __atomic_load_n(&s->last_stop, __ATOMIC_ACQUIRE) + HAP_GAP_MS) {
+ 		return 0;
+ 	}
+-	uint32_t on = 0;
+-	for (unsigned i = 0; i < HAP_RING; i++) {
+-		if (s->ring_ms[i] != 0 && s->ring_at[i] <= now && now - s->ring_at[i] < HAP_WIN_MS + 1u) {
+-			on += s->ring_ms[i];
+-		}
+-	}
+-	if (on + want > HAP_WIN_ON_MS) {
++	uint64_t off = now - s->heat_at;
++	s->heat = off >= s->heat ? 0 : s->heat - (uint32_t)off;
++	s->heat_at = now;
++	if (s->resting && s->heat > HAP_REST_MS) {
+ 		return 0;
+ 	}
+-	s->ring_at[s->ring_head] = now;
+-	s->ring_ms[s->ring_head] = (uint8_t)want;
+-	s->ring_head = (s->ring_head + 1) % HAP_RING;
+-	return want;
++	s->resting = false;
++	return HAP_HEAT_MS - s->heat;
++}
++
++static void
++hap_spent(struct hap_sched *s, uint64_t start, uint64_t now)
++{
++	s->heat += (uint32_t)MIN(now - start, HAP_HEAT_MS);
++	s->heat = MIN(s->heat, HAP_HEAT_MS);
++	s->heat_at = now;
++	s->resting = s->heat + HAP_UI_MIN_MS > HAP_HEAT_MS;
+ }
+ 
+ static uint64_t
+@@ -244,6 +235,58 @@ hap_write(uint8_t addr, uint8_t value)
+ 	return sagit_haptic_write(addr, value);
+ }
+ 
++/*
++ * Xiaomi's setup (qpnp_hap_config), written once and read back. The period is in 5 us steps: 5000 us, corrected by the
++ * error of the PMIC's 19.2 MHz clock (MISC 0x9f3: bits 3-0 in 0.7 percent, bit 7 the sign), as the stock driver does.
++ */
++static bool
++hap_configure(void)
++{
++	uint8_t trim = 0, was[10] = { 0 }, now;
++	uint32_t period = 1000;
++	if (sweet_pmic_read(0x209, 0xf3, &trim)) {
++		uint32_t e = (trim & 0x0fu) * 7u;
++		period = period * ((trim & 0x80u) ? 1000u - e : 1000u + e) / 1000u;
++	}
++	const struct { uint8_t addr, val; } set[] = {
++		{ 0x52, 1 }, { 0x53, 1 },                       /* 800 mA; short circuit debounce 8 cycles */
++		{ 0x56, 1 }, { 0x58, 1 }, { 0x4d, 0 },          /* 505 kHz, sine */
++		{ 0x54, (uint8_t)period }, { 0x55, (uint8_t)(period >> 8) },
++		{ 0x5c, 0x0b }, { 0x48, 1 },                    /* brake: full, half, none, none; on */
++		{ 0x51, HAP_STEP_PRESS << 1 },
++	};
++	unsigned differ = 0;
++	for (unsigned i = 0; i < sizeof(set) / sizeof(set[0]); i++) {
++		if (!sweet_pmic_read(HAP, set[i].addr, &was[i]) || !hap_write(set[i].addr, set[i].val) ||
++		    !sweet_pmic_read(HAP, set[i].addr, &now) || (set[i].addr == 0x51 && now != set[i].val)) {
++			printf("SAGIT HAPTIC: setup failed at %#x, off for this boot\n", set[i].addr);
++			return false;
++		}
++		differ += now != set[i].val;
++	}
++	hap_step = HAP_STEP_PRESS;
++	hap_mv = HAP_STEP_MAX * VMAX_MV_STEP;
++	printf("SAGIT HAPTIC: Xiaomi's setup: period %u (trim %#x); before: ilim %#x deb %#x pwm %#x/%#x shape %#x rate %#x/%#x "
++	    "brake %#x/%#x vmax %#x; %u read back otherwise\n", period, trim, was[0], was[1], was[2], was[3], was[4], was[5], was[6],
++	    was[7], was[8], was[9], differ);
++	return true;
++}
++
++/* sagit_haptic=2: how strong, before or while it plays. */
++static bool
++hap_strength(uint32_t step)
++{
++	step = step < HAP_STEP_MIN ? HAP_STEP_MIN : step > HAP_STEP_MAX ? HAP_STEP_MAX : step;
++	if (!hap_setup || step == hap_step) {
++		return true;
++	}
++	if (!hap_write(0x51, (uint8_t)(step << 1))) {
++		return false;
++	}
++	hap_step = step;
++	return true;
++}
++
+ static void
+ hap_arm(uint32_t gen, uint32_t ms)
+ {
+@@ -277,7 +320,6 @@ hap_stop_gen(uint32_t gen, uint32_t from)
+ 	if (stop && off) {
+ 		__atomic_store_n(&hap_sched.last_stop, hap_now_ms(), __ATOMIC_RELEASE);
+ 		__atomic_store_n(&hap_sched.played, true, __ATOMIC_RELEASE);
+-		__atomic_store_n(&hap_not_before_ms, hap_now_ms() + HAP_GAP_MS, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&hap_on, 0, __ATOMIC_RELEASE);
+ 		return 1;
+ 	}
+@@ -310,22 +352,48 @@ hap_wd_fire(thread_call_param_t p0, thread_call_param_t p1)
+ 	}
+ }
+ 
++/* The time a pulse for iOS's samples lasts at least from now: they go on, or they have ended. */
++static uint64_t
++hap_env_end(uint64_t start, uint64_t until, uint32_t room)
++{
++	until = MAX(until, __atomic_load_n(&hap_env_until, __ATOMIC_ACQUIRE));
++	return MIN(until, start + room);
++}
++
++/* One pulse of ms, at most room; with iOS's samples (ui) for as long as they go on. */
+ static void
+-hap_pulse(uint32_t ms, bool ui)
++hap_pulse(uint32_t ms, uint32_t step, uint32_t room, bool ui)
+ {
+-	ms = hap_clamp_ms(ms);
+ 	uint32_t gen = (++hap_gen) & 0x3fffffffu;
++	uint64_t start = hap_now_ms(), until = start + MIN(MAX(ms, HAP_MIN_MS), room), now;
++	if (ui) {
++		until = hap_env_end(start, until, room);
++	}
+ 	/* The state first, then the watchdog, then the first write: from here on a stop is always owed. */
+ 	__atomic_store_n(&hap_on, (gen << 2) | ON_PLAYING, __ATOMIC_RELEASE);
+-	hap_arm(gen, ms + HAP_WD_MARGIN);
+-	bool enabled = hap_write(0x46, 0x80);
++	hap_arm(gen, (uint32_t)(until - start) + HAP_WD_MARGIN);
++	bool strong = hap_strength(step);
++	bool enabled = strong && hap_write(0x46, 0x80);
+ 	bool ok = enabled && hap_write(0x70, 0x80);
+ 	/* If the watchdog already took the pulse (the worker was held up before or between its writes), a write of ours
+ 	 * may have landed after the watchdog's stop. The watchdog takes the pulse with a compare-and-swap before its own
+ 	 * first write, so "still playing" here means every write of ours came before any write of the watchdog. */
+ 	bool late = __atomic_load_n(&hap_on, __ATOMIC_ACQUIRE) != ((gen << 2) | ON_PLAYING);
+-	if (ok && !late) {
+-		hap_sleep_ms(ms);
++	while (ok && !late && (now = hap_now_ms()) < until) {
++		hap_sleep_ms(ui ? (uint32_t)MIN(until - now, HAP_POLL_MS) : (uint32_t)(until - now));
++		if (!ui || __atomic_load_n(&hap_on, __ATOMIC_ACQUIRE) != ((gen << 2) | ON_PLAYING)) {
++			break;
++		}
++		uint64_t end = hap_env_end(start, until, room);
++		if (end != until) {
++			until = end;
++			now = hap_now_ms();
++			hap_arm(gen, (uint32_t)(until > now ? until - now : 0) + HAP_WD_MARGIN);
++		}
++		uint32_t want = __atomic_load_n(&hap_env_step, __ATOMIC_ACQUIRE);
++		if (want != 0 && (want > hap_step + 1 || want + 1 < hap_step)) {
++			(void)hap_strength(want);       /* only the strength: a failure changes nothing else */
++		}
+ 	}
+ 	int r = hap_stop_gen(gen, ON_PLAYING);
+ 	if (r == 1) {
+@@ -350,14 +418,19 @@ hap_pulse(uint32_t ms, bool ui)
+ 			(void)hap_stop_gen(gen, ON_PLAYING);    /* a failure marks it dirty and arms the retry */
+ 		}
+ 	}
++	now = hap_now_ms();
++	hap_spent(&hap_sched, start, now);
+ 	if (!ok) {
+-		printf("SAGIT HAPTIC: write failed (enable %d play %d), off for this boot\n", enabled, ok);
++		printf("SAGIT HAPTIC: write failed (strength %d enable %d play %d), off for this boot\n", strong, enabled, ok);
+ 		sagit_input_note("HAP! write");
+-		hap_reason = !enabled ? "enable" : "play";
++		hap_reason = !strong ? "strength" : !enabled ? "enable" : "play";
+ 		__atomic_store_n(&hap_state, 3, __ATOMIC_RELEASE);
+ 	} else if (r >= 0 && __atomic_load_n(&hap_state, __ATOMIC_ACQUIRE) == 2) {
+ 		if (ui) {
+-			__atomic_add_fetch(&hap_ui_pulses, 1, __ATOMIC_RELAXED);
++			uint32_t nth = __atomic_add_fetch(&hap_ui_pulses, 1, __ATOMIC_RELAXED);
++			if (nth <= 8 || (nth & (nth - 1)) == 0) {
++				printf("SAGIT HAPTIC: iOS %u: step %u, %u ms with the brake\n", nth, step, (uint32_t)(now - start));
++			}
+ 		} else if (__atomic_add_fetch(&hap_clicks, 1, __ATOMIC_RELAXED) == 1) {
+ 			printf("SAGIT HAPTIC: first click written (enable, play, stop, off)\n");
+ 		}
+@@ -373,41 +446,42 @@ hap_service(void)
+ 		return;
+ 	}
+ 	if (__atomic_load_n(&hap_state, __ATOMIC_ACQUIRE) == 1) {
+-		__atomic_store_n(&hap_state, hap_check() ? 2 : 3, __ATOMIC_RELEASE);
++		bool good = hap_check();
++		if (good && hap_setup && !hap_configure()) {
++			hap_reason = "setup";
++			sagit_input_note("HAP! setup");
++			good = false;
++		}
++		__atomic_store_n(&hap_state, good ? 2 : 3, __ATOMIC_RELEASE);
+ 	}
+ 	if (__atomic_load_n(&hap_state, __ATOMIC_ACQUIRE) != 2 || hap_wd_call == NULL) {
+ 		return;
+ 	}
+ 	bool ui = (req & REQ_UI) != 0;
+-	uint64_t now = hap_now_ms();
+-	uint32_t ms = 0;
+-	if (__atomic_load_n(&hap_on, __ATOMIC_ACQUIRE) == 0) {
+-		ms = hap_admit(&hap_sched, now, req & 0xffu);
++	uint64_t now = hap_now_ms(), ready = __atomic_load_n(&hap_sched.last_stop, __ATOMIC_ACQUIRE) + HAP_GAP_MS;
++	if (__atomic_load_n(&hap_sched.played, __ATOMIC_ACQUIRE) && now < ready) {
++		hap_sleep_ms((uint32_t)(ready - now));  /* Home came up while its press still played: next, not never */
++		now = hap_now_ms();
+ 	}
+-	if (ms == 0) {
++	uint32_t room = __atomic_load_n(&hap_on, __ATOMIC_ACQUIRE) == 0 ? hap_room(&hap_sched, now) : 0;
++	if (room == 0) {
+ 		__atomic_add_fetch(&hap_skipped, 1, __ATOMIC_RELAXED);
+ 		return;
+ 	}
+ 	if (ui && hap_ui_dry) {
+-		/* dry run: pretend the pulse happened, drive nothing */
+-		__atomic_store_n(&hap_sched.last_stop, now + ms, __ATOMIC_RELEASE);
+-		__atomic_store_n(&hap_sched.played, true, __ATOMIC_RELEASE);
+-		__atomic_store_n(&hap_not_before_ms, now + ms + HAP_GAP_MS, __ATOMIC_RELEASE);
+-		__atomic_add_fetch(&hap_ui_pulses, 1, __ATOMIC_RELAXED);
++		__atomic_add_fetch(&hap_ui_pulses, 1, __ATOMIC_RELAXED);        /* dry run: counted, nothing driven */
+ 		return;
+ 	}
+-	hap_pulse(ms, ui);
++	hap_pulse(req & 0xffu, REQ_STEP(req), room, ui);
+ }
+ 
+-/* The one pending slot. A request that is not bigger than the pending one is dropped. Never blocks. */
++/* The one pending slot. Home's click is not displaced by samples; stronger samples displace weaker ones. Never blocks. */
+ static void
+-hap_post(uint32_t ms, bool ui)
++hap_post(uint32_t ms, uint32_t step, bool ui)
+ {
+-	uint32_t v = (hap_clamp_ms(ms) & 0xffu) | (ui ? REQ_UI : 0);
++	uint32_t v = (ms & 0xffu) | (step << 8) | (ui ? REQ_UI : 0);
+ 	uint32_t cur = __atomic_load_n(&hap_req, __ATOMIC_ACQUIRE);
+-	/* A dry-run request never displaces a pending Home click (the click is real even in the dry run). */
+-	bool dry = ui && hap_ui_dry;
+-	while (cur == 0 || (!dry && (cur & 0xffu) < (v & 0xffu))) {
++	while (cur == 0 || (cur & REQ_UI && (!ui || REQ_STEP(cur) < step))) {
+ 		if (__atomic_compare_exchange_n(&hap_req, &cur, v, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+ 			if (cur == 0) {
+ 				thread_wakeup(&hap_chan);
+@@ -423,7 +497,7 @@ static int
+ hap_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+ 	int16_t samples[256];
+-	uint32_t peak = 0, scanned = 0;
++	uint32_t peak = 0, scanned = 0, seen = 0, last = 0;     /* last: the last loud sample, from 1 */
+ 	while (uio_resid(uio) >= 2) {
+ 		user_ssize_t bytes = uio_resid(uio);
+ 		if (bytes > (user_ssize_t)sizeof(samples)) {
+@@ -440,14 +514,20 @@ hap_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 				int32_t s = samples[i];
+ 				uint32_t v = (uint32_t)(s < 0 ? -s : s);
+ 				peak = v > peak ? v : peak;
++				seen++;
++				last = v >= HAP_SILENT ? seen : last;
+ 			}
+ 		}
+ 	}
+-	uint32_t ms = hap_ui_ms(peak);
+ 	int state = __atomic_load_n(&hap_state, __ATOMIC_ACQUIRE);
+-	if (ms != 0 && (state == 1 || state == 2) && __atomic_load_n(&hap_on, __ATOMIC_ACQUIRE) == 0 &&
+-	    hap_now_ms() >= __atomic_load_n(&hap_not_before_ms, __ATOMIC_ACQUIRE)) {
+-		hap_post(ms, true);
++	if (last != 0 && (state == 1 || state == 2)) {
++		/* loud up to the end of this cycle (4 ms, the period of the lowest waveforms): the next one may join */
++		uint32_t ms = last / 48 + 1 + (last + 192 >= seen ? HAP_JOIN_MS : 0), step = hap_step_for(peak);
++		__atomic_store_n(&hap_env_step, step, __ATOMIC_RELEASE);
++		__atomic_store_n(&hap_env_until, hap_now_ms() + ms, __ATOMIC_RELEASE);
++		if (__atomic_load_n(&hap_on, __ATOMIC_ACQUIRE) == 0) {
++			hap_post(HAP_UI_MIN_MS, step, true);
++		}
+ 	}
+ 	return 0;
+ }
+@@ -517,12 +597,27 @@ hap_thread(void *arg, wait_result_t result)
+ 	}
+ }
+ 
+-void
+-sagit_haptic_click(void)
++static void
++hap_home(uint32_t ms, uint32_t step)
+ {
+ 	int state = __atomic_load_n(&hap_state, __ATOMIC_ACQUIRE);
+ 	if (state == 1 || state == 2) {
+-		hap_post(hap_ms, false);
++		hap_post(ms, step, false);
++	}
++}
++
++/* Home goes down, comes up. Any context that may wake a thread. */
++void
++sagit_haptic_press(void)
++{
++	hap_home(hap_ms, HAP_STEP_PRESS);
++}
++
++void
++sagit_haptic_release(void)
++{
++	if (hap_setup) {                        /* without our setup both would feel the same: only one, as before */
++		hap_home(MAX(hap_ms - 4, HAP_MIN_MS), HAP_STEP_LIFT);
+ 	}
+ }
+ 
+@@ -530,11 +625,12 @@ void
+ sagit_haptic_init(void)
+ {
+ 	uint32_t on = 0;
+-	if (!PE_parse_boot_argn("sagit_haptic", &on, sizeof(on)) || on != 1) {
++	if (!PE_parse_boot_argn("sagit_haptic", &on, sizeof(on)) || (on != 1 && on != 2)) {
+ 		return;
+ 	}
++	hap_setup = on == 2;
+ 	(void)PE_parse_boot_argn("sagit_haptic_ms", &hap_ms, sizeof(hap_ms));
+-	hap_ms = hap_ms < 8 ? 8 : hap_ms > 40 ? 40 : hap_ms;
++	hap_ms = hap_ms < HAP_MIN_MS ? HAP_MIN_MS : hap_ms > 40 ? 40 : hap_ms;
+ 	uint32_t ui = 0;
+ 	if (PE_parse_boot_argn("sagit_hapui", &ui, sizeof(ui)) && (ui == 1 || ui == 2)) {
+ 		hap_ui = 1;
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 0de8777..2782dab 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -591,11 +591,25 @@ sagit_wled_sync(void)
+ }
+ 
+ /*
+- * SAGIT haptics (owner, 2026-12-17 overnight item 3a), PMI8998 haptics block, SID 3 0xc000 (msm-pmi8998.dtsi
+- * pmi8998_haptics, qpnp-haptic.c in the LineageOS msm8998 kernel). Two registers and two values each, nothing else:
+- * EN_CTL 0x46 (0x80 module on, 0 off) and PLAY 0x70 (0x80 play, 0 stop). Strength, waveform, actuator type and
+- * current limit stay as the bootloader configured them; sagit_haptic.c reads and checks them first.
++ * SAGIT haptics: PMI8998 haptics block, SID 3 0xc000. The registers and values that Xiaomi's driver writes for this
++ * phone (qpnp-haptic.c with the device tree node qcom,haptic@c000), nothing else: sagit_haptic.c says what and why.
++ * VMAX 0x51 is 116 mV a step from bit 1: 1160 to 2784 mV, under Xiaomi's 2830; its override bit stays 0.
+  */
++static bool
++haptic_value_ok(uint8_t addr, uint8_t val)
++{
++	switch (addr) {
++	case 0x46: case 0x70: return val == 0 || val == 0x80;           /* module on, play */
++	case 0x51: return (val & 1u) == 0 && val >= 10u << 1 && val <= 24u << 1;
++	case 0x54: return true;                                         /* the period, low byte */
++	case 0x55: return val == 3u || val == 4u;                       /* and high: 200 Hz give or take 10 percent */
++	case 0x48: case 0x52: case 0x53: case 0x56: case 0x58: return val == 1u;
++	case 0x4d: return val == 0;
++	case 0x5c: return val == 0x0bu;
++	default: return false;
++	}
++}
++
+ bool sagit_haptic_write(uint8_t addr, uint8_t val);
+ bool
+ sagit_haptic_write(uint8_t addr, uint8_t val)
+@@ -603,7 +617,7 @@ sagit_haptic_write(uint8_t addr, uint8_t val)
+ 	const uint16_t ppid = 0x3c0;
+ 	static vm_offset_t ch;
+ 	bool ok = false;
+-	if (!sagit_keys || keys_core == 0 || keys_cnfg == 0 || (addr != 0x46u && addr != 0x70u) || (val != 0 && val != 0x80u)) {
++	if (!sagit_keys || keys_core == 0 || keys_cnfg == 0 || !haptic_value_ok(addr, val)) {
+ 		return false;
+ 	}
+ 	lck_mtx_lock(&sweet_pmic_lock);
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index bb9aa2b..92ef0a2 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -559,9 +559,10 @@ sweet_hid_key(int key, int down)
+ 
+ 	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-		if (key == 3 && down) {
+-			extern void sagit_haptic_click(void);   /* sagit_haptic=1: stock-like click on Home */
+-			sagit_haptic_click();
++		if (key == 3) {                         /* Home clicks like the iPhone's, sagit_haptic=1 or 2 */
++			extern void sagit_haptic_press(void);
++			extern void sagit_haptic_release(void);
++			down ? sagit_haptic_press() : sagit_haptic_release();
+ 		}
+ #endif
+ 		gSweetButtons->key(usages[key], down != 0);
+-- 
+2.53.0
+
