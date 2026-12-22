@@ -1,0 +1,539 @@
+From 7561cad357e35ee5a9780a62e088d253bbc0fd08 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:00:52 +0100
+Subject: [PATCH] Home button: iOS's click settings and recordings drive the
+ phone's motor
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_haptic.c           |  25 +++-
+ bsd/dev/sagit_status.h           |   2 +-
+ iokit/Kernel/arm/SagitButton.cpp | 239 +++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/SagitClick.h    | 130 +++++++++++++++++
+ iokit/KernelConfigTables.cpp     |   5 +
+ iokit/conf/files.arm64           |   1 +
+ pexpert/gen/bootargs.c           |  19 +--
+ 7 files changed, 409 insertions(+), 12 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitButton.cpp
+ create mode 100644 iokit/Kernel/arm/SagitClick.h
+
+diff --git a/bsd/dev/sagit_haptic.c b/bsd/dev/sagit_haptic.c
+index 32d2c95..1d0eb3c 100644
+--- a/bsd/dev/sagit_haptic.c
++++ b/bsd/dev/sagit_haptic.c
+@@ -50,6 +50,8 @@ bool sagit_haptic_write(uint8_t addr, uint8_t val);
+ void sagit_haptic_init(void);
+ void sagit_haptic_press(void);
+ void sagit_haptic_release(void);
++void sagit_haptic_tap(uint32_t peak, uint32_t ms);
++int sagit_button_edge(bool down, uint32_t *peak, uint32_t *ms);         /* SagitButton.cpp */
+ 
+ #define HAP             0x3c0u          /* SID 3, 0xc000 */
+ #define VMAX_MV_STEP    116u            /* QPNP_HAP_VMAX_MIN_MV */
+@@ -606,17 +608,34 @@ hap_home(uint32_t ms, uint32_t step)
+ 	}
+ }
+ 
+-/* Home goes down, comes up. Any context that may wake a thread. */
++/* One tap as strong as a recording with this peak. */
++void
++sagit_haptic_tap(uint32_t peak, uint32_t ms)
++{
++	hap_home(ms < HAP_MIN_MS ? HAP_MIN_MS : ms > 40 ? 40 : ms, hap_step_for(peak));
++}
++
++/* Home goes down, comes up: iOS's click if it has set one (Settings > General > Home Button), else our own. Thread context. */
+ void
+ sagit_haptic_press(void)
+ {
+-	hap_home(hap_ms, HAP_STEP_PRESS);
++	uint32_t peak = 0, ms = 0;
++	int own = hap_setup ? sagit_button_edge(true, &peak, &ms) : -1;
++	if (own > 0) {
++		sagit_haptic_tap(peak, ms);
++	} else if (own < 0) {
++		hap_home(hap_ms, HAP_STEP_PRESS);
++	}
+ }
+ 
+ void
+ sagit_haptic_release(void)
+ {
+-	if (hap_setup) {                        /* without our setup both would feel the same: only one, as before */
++	uint32_t peak = 0, ms = 0;
++	int own = hap_setup ? sagit_button_edge(false, &peak, &ms) : -1;
++	if (own > 0) {
++		sagit_haptic_tap(peak, ms);
++	} else if (own < 0 && hap_setup) {                        /* without our setup both would feel the same: only one, as before */
+ 		hap_home(MAX(hap_ms - 4, HAP_MIN_MS), HAP_STEP_LIFT);
+ 	}
+ }
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index c481786..9fd0f9b 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "au0351"
++#define SAGIT_BUILD_TAG "au0352"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/SagitButton.cpp b/iokit/Kernel/arm/SagitButton.cpp
+new file mode 100644
+index 0000000..2c34f73
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitButton.cpp
+@@ -0,0 +1,239 @@
++/*
++ * SAGIT: the driver iOS expects behind a solid-state Home button (iPhone 7 and 8).
++ *
++ * backboardd sets up the Home click through two private frameworks, which look for an IOService of the class
++ * AppleSPUButtonDriver and one with the property "Button Haptics Asset Interface" = 1; here both are this service. Then:
++ *   memory type 0   one page, struct click_wave: the haptics loader puts one recording in
++ *   method 0        take that recording into its slot
++ *   method 1        how many slots there are
++ *   method 2        play now: speed, state, 0 (the sample click in Settings > General > Home Button)
++ *   properties      StateConfig: which slot, how loud, for which press; GlobalConfig: how firm a press has to be (no use here)
++ * On an iPhone a separate processor watches the button and plays the clicks. Here sagit_haptic.c asks sagit_button_edge
++ * on every Home press and release and drives the phone's own motor. The interface was worked out from the calls that
++ * the two frameworks make; no code of theirs is used.
++ *
++ * Only with sagit_haptic=2 (strength can be set). Every value from user space is copied once and bounded (SagitClick.h).
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <pexpert/pexpert.h>
++#include "SagitClick.h"
++
++extern "C" void sagit_haptic_tap(uint32_t peak, uint32_t ms);
++extern "C" int sagit_button_edge(bool down, uint32_t *peak, uint32_t *ms);
++
++class AppleSPUButtonDriver : public IOService {
++	OSDeclareDefaultStructors(AppleSPUButtonDriver);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn take(void);
++	IOReturn play(uint64_t speed, uint64_t state);
++	int edge(bool down, uint32_t *peak, uint32_t *ms);
++
++	IOBufferMemoryDescriptor *shared;
++
++private:
++	IOLock *lock;
++	struct click click;
++	uint32_t logged;
++};
++
++OSDefineMetaClassAndStructors(AppleSPUButtonDriver, IOService);
++
++static AppleSPUButtonDriver *gSagitButton;
++
++bool
++AppleSPUButtonDriver::start(IOService *provider)
++{
++	uint32_t on = 0;
++	if (!PE_parse_boot_argn("sagit_haptic", &on, sizeof(on)) || on != 2 || !IOService::start(provider)) {
++		return false;
++	}
++	bzero(&click, sizeof(click));
++	logged = 0;
++	lock = IOLockAlloc();
++	shared = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, PAGE_SIZE, PAGE_SIZE);
++	if (lock == NULL || shared == NULL) {
++		IOLog("SAGIT HOME: no memory, the button keeps its own click\n");
++		return false;
++	}
++	bzero(shared->getBytesNoCopy(), PAGE_SIZE);
++	setProperty(kIOUserClientClassKey, "SagitButtonUserClient");
++	setProperty("Button Haptics Asset Interface", 1ULL, 32);
++	__atomic_store_n(&gSagitButton, this, __ATOMIC_RELEASE);
++	registerService();
++	IOLog("SAGIT HOME: waiting for iOS's clicks\n");
++	return true;
++}
++
++static uint64_t
++number(OSDictionary *d, const char *key, uint64_t none)
++{
++	OSObject *o = d->getObject(key);
++	OSNumber *n = OSDynamicCast(OSNumber, o);
++	OSBoolean *b = OSDynamicCast(OSBoolean, o);
++	return n != NULL ? n->unsigned64BitValue() : b != NULL ? b->isTrue() : none;
++}
++
++IOReturn
++AppleSPUButtonDriver::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	if (d == NULL) {
++		return kIOReturnBadArgument;
++	}
++	OSArray *list = OSDynamicCast(OSArray, d->getObject("StateConfig"));
++	OSDictionary *global = OSDynamicCast(OSDictionary, d->getObject("GlobalConfig"));
++	if (list == NULL && global == NULL) {
++		return kIOReturnUnsupported;
++	}
++	unsigned good = 0, n = list != NULL ? list->getCount() : 0;
++	n = n > 128 ? 128 : n;
++	IOLockLock(lock);
++	for (unsigned i = 0; i < n; i++) {
++		OSDictionary *e = OSDynamicCast(OSDictionary, list->getObject(i));
++		if (e != NULL) {
++			good += click_set(&click, number(e, "StateButtonState", ~0ULL), number(e, "StateEnable", 0) != 0,
++			    e->getObject("StateSpeed") != NULL, number(e, "StateSpeed", 0), number(e, "StateSlot", ~0ULL),
++			    number(e, "StateGain", 0x10000), number(e, "StateMaxTime", 0));
++		}
++	}
++	uint32_t peak = 0, ms = 0, up = 0, dummy = 0;
++	bool set = click_play(&click, 0, 2, &peak, &ms);
++	(void)click_play(&click, 1, 2, &up, &dummy);
++	IOLockUnlock(lock);
++	if (n != 0 && __atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 64) {
++		IOLog("SAGIT HOME: %u of %u settings taken, a press is %s %u for %u ms, release %u\n", good, n,
++		    set ? "iOS's" : "our own,", peak, ms, up);
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleSPUButtonDriver::take(void)
++{
++	struct click_wave *w = (struct click_wave *)IOMallocData(sizeof(*w));
++	if (w == NULL) {
++		return kIOReturnNoMemory;
++	}
++	(void)shared->readBytes(0, w, sizeof(*w));      /* once: user space may go on writing */
++	IOLockLock(lock);
++	bool ok = click_load(&click, w);
++	IOLockUnlock(lock);
++	if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 64) {
++		IOLog("SAGIT HOME: recording %s slot %u: %u samples, strength %u, %u ms\n", ok ? "in" : "refused,", w->slot,
++		    w->haptic_count, ok ? click.slot[w->slot].peak : 0, ok ? click.slot[w->slot].ms : 0);
++	}
++	IOFreeData(w, sizeof(*w));
++	return ok ? kIOReturnSuccess : kIOReturnBadArgument;
++}
++
++IOReturn
++AppleSPUButtonDriver::play(uint64_t speed, uint64_t state)
++{
++	uint32_t peak = 0, ms = 0;
++	if (speed >= CLICK_SPEEDS || state >= CLICK_STATES) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(lock);
++	bool ok = click_play(&click, (uint32_t)state, (uint32_t)speed, &peak, &ms);
++	IOLockUnlock(lock);
++	if (ok) {
++		sagit_haptic_tap(peak, ms);
++	}
++	if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 64) {
++		IOLog("SAGIT HOME: iOS plays state %llu speed %llu: %u for %u ms\n", state, speed, peak, ms);
++	}
++	return ok ? kIOReturnSuccess : kIOReturnNotReady;
++}
++
++int
++AppleSPUButtonDriver::edge(bool down, uint32_t *peak, uint32_t *ms)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	IOLockLock(lock);
++	int r = click_edge(&click, down, ns / 1000, peak, ms);
++	IOLockUnlock(lock);
++	return r;
++}
++
++/* Thread context (the key and touch workers). */
++int
++sagit_button_edge(bool down, uint32_t *peak, uint32_t *ms)
++{
++	AppleSPUButtonDriver *b = __atomic_load_n(&gSagitButton, __ATOMIC_ACQUIRE);
++	return b != NULL ? b->edge(down, peak, ms) : -1;
++}
++
++class SagitButtonUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(SagitButtonUserClient);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
++	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++
++private:
++	AppleSPUButtonDriver *button;
++};
++
++OSDefineMetaClassAndStructors(SagitButtonUserClient, IOUserClient);
++
++bool
++SagitButtonUserClient::start(IOService *provider)
++{
++	button = OSDynamicCast(AppleSPUButtonDriver, provider);
++	return button != NULL && IOUserClient::start(provider);
++}
++
++IOReturn
++SagitButtonUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SagitButtonUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	if (type != 0) {
++		return kIOReturnUnsupported;
++	}
++	button->shared->retain();
++	*options = 0;
++	*memory = button->shared;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SagitButtonUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	switch (selector) {
++	case 0:
++		return button->take();
++	case 1:
++		if (args->scalarOutputCount < 1) {
++			return kIOReturnBadArgument;
++		}
++		args->scalarOutput[0] = CLICK_SLOTS;
++		return kIOReturnSuccess;
++	case 2:
++		return args->scalarInputCount < 2 ? kIOReturnBadArgument : button->play(args->scalarInput[0], args->scalarInput[1]);
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SagitClick.h b/iokit/Kernel/arm/SagitClick.h
+new file mode 100644
+index 0000000..1ef169a
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitClick.h
+@@ -0,0 +1,130 @@
++/*
++ * SAGIT: which click belongs to which Home press. Plain arithmetic, no kernel calls: SagitButton.cpp uses it and the host
++ * test runs it as it is.
++ *
++ * iOS loads a click (a short 48 kHz recording) into a slot and says for each "state" and speed which slot to play how loud.
++ * States: 0/1 first press down/up, 2/3 second, 4/5 third press of a series, 16 the sample click in Settings.
++ * Speeds: 0 slow, 1 medium, 2 fast; this phone's button cannot tell them apart, a press counts as fast (the full click).
++ */
++#ifndef SAGIT_CLICK_H
++#define SAGIT_CLICK_H
++#include <stdint.h>
++#include <stdbool.h>
++
++#define CLICK_STATES    17u
++#define CLICK_SPEEDS    3u
++#define CLICK_SLOTS     12u             /* six recordings in use, and room for the next six while Settings changes them */
++#define CLICK_SAMPLES   1024u
++#define CLICK_SERIES_US 400000u         /* a second press within this belongs to the first, if iOS gives no time */
++
++struct click_wave {                     /* the shared memory, as the haptics loader fills it */
++	uint16_t slot, audio_before, haptic_before, after;
++	uint16_t haptic_count;
++	int16_t  haptic[CLICK_SAMPLES];
++	uint16_t audio_count;
++	int16_t  audio[CLICK_SAMPLES];
++};
++_Static_assert(sizeof(struct click_wave) == 4108, "shared layout");
++
++struct click_state { bool on; uint8_t slot; uint32_t gain /* 16.16 */, max_us; };
++struct click {
++	struct { uint16_t peak; uint8_t ms; } slot[CLICK_SLOTS];        /* ms 0: empty */
++	struct click_state state[CLICK_STATES][CLICK_SPEEDS];
++	uint64_t last_down;             /* us */
++	uint32_t press;                 /* 0..2: which press of the series is down */
++	bool     seen;
++};
++
++/*
++ * A recording becomes a strength and a length. The motor here is a resonant one: it needs about twice as long as the
++ * iPhone's to build up, so the three clicks of the iPhone 8 (4.5, 5 and 6.2 ms) become 10, 11 and 13 ms.
++ */
++static inline bool
++click_load(struct click *c, const struct click_wave *w)
++{
++	uint32_t n = w->haptic_count, peak = 0, first = 0, last = 0;
++	if (w->slot >= CLICK_SLOTS || n > CLICK_SAMPLES) {
++		return false;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t a = (uint32_t)(w->haptic[i] < 0 ? -(int32_t)w->haptic[i] : w->haptic[i]);
++		peak = a > peak ? a : peak;
++	}
++	peak = peak > 32767 ? 32767 : peak;
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t a = (uint32_t)(w->haptic[i] < 0 ? -(int32_t)w->haptic[i] : w->haptic[i]);
++		if (a * 10 > peak) {
++			last = i;
++			first = first ? first : i + 1;
++		}
++	}
++	uint32_t ms = peak == 0 ? 0 : 1 + (2 * (last + 2 - first) + 24) / 48;
++	c->slot[w->slot].peak = (uint16_t)peak;
++	c->slot[w->slot].ms = (uint8_t)(peak == 0 ? 0 : ms < 8 ? 8 : ms > 16 ? 16 : ms);
++	return true;
++}
++
++/* One entry of iOS's state list. All numbers come from user space. */
++static inline bool
++click_set(struct click *c, uint64_t state, bool on, bool have_speed, uint64_t speed, uint64_t slot, uint64_t gain, uint64_t max_us)
++{
++	if (state >= CLICK_STATES || (have_speed && speed >= CLICK_SPEEDS) || (on && have_speed && slot >= CLICK_SLOTS)) {
++		return false;
++	}
++	for (uint32_t s = 0; s < CLICK_SPEEDS; s++) {
++		if (have_speed && s != speed) {
++			continue;
++		}
++		struct click_state *e = &c->state[state][s];
++		if (!on) {
++			e->on = false;
++		} else if (have_speed) {
++			e->on = true;
++			e->slot = (uint8_t)slot;
++			e->gain = gain > 0x20000 ? 0x20000 : (uint32_t)gain;
++			e->max_us = max_us > 5000000 ? 5000000 : (uint32_t)max_us;
++		}
++	}
++	return true;
++}
++
++/* What to play for a state: false if iOS set nothing (or a silent recording) for it. */
++static inline bool
++click_play(const struct click *c, uint32_t state, uint32_t speed, uint32_t *peak, uint32_t *ms)
++{
++	if (state >= CLICK_STATES) {
++		return false;
++	}
++	for (uint32_t k = 0; k < CLICK_SPEEDS; k++) {   /* the speed asked for, else the next one that is there */
++		const struct click_state *e = &c->state[state][(speed + CLICK_SPEEDS - k) % CLICK_SPEEDS];
++		if (!e->on || e->slot >= CLICK_SLOTS || c->slot[e->slot].ms == 0 || e->gain == 0) {
++			continue;
++		}
++		uint32_t p = (uint32_t)(((uint64_t)c->slot[e->slot].peak * e->gain) >> 16);
++		*peak = p > 32767 ? 32767 : p;
++		*ms = c->slot[e->slot].ms;
++		return *peak != 0;
++	}
++	return false;
++}
++
++/* The button moved: 1 play this, 0 play nothing, -1 iOS has set no clicks (the caller's own click). */
++static inline int
++click_edge(struct click *c, bool down, uint64_t now_us, uint32_t *peak, uint32_t *ms)
++{
++	uint32_t dummy1, dummy2;
++	if (!click_play(c, 0, 2, &dummy1, &dummy2)) {
++		c->seen = false;
++		return -1;
++	}
++	if (down) {
++		uint32_t next = c->press + 1;
++		uint32_t limit = next < 3 && c->state[2 * next][2].max_us ? c->state[2 * next][2].max_us : CLICK_SERIES_US;
++		c->press = c->seen && next < 3 && now_us - c->last_down <= limit ? next : 0;
++		c->seen = true;
++		c->last_down = now_us;
++	}
++	uint32_t s = 2 * c->press + (down ? 0 : 1);
++	return click_play(c, s, 2, peak, ms) || click_play(c, s & 1, 2, peak, ms);
++}
++#endif
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index bf9dd1b..2e4425a 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -68,6 +68,11 @@ const char * gIOKernelConfigTables =
+     "     'IONameMatch'     = 'sweet,display';"
+     "   },"
+     "   {"
++    "     'IOClass'         = AppleSPUButtonDriver;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleSPUButtonDriver;"
++    "   },"
++    "   {"
+     "     'IOClass'         = SweetHIDButtons;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetHIDButtons;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 3dc02f2..0477724 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -19,6 +19,7 @@ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitc
+ iokit/Kernel/arm/SweetGPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/SagitModem.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/SagitAudio.cpp                                  optional iokitcpp
++iokit/Kernel/arm/SagitButton.cpp                                 optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index dc16e6e..ef599fa 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -195,11 +195,14 @@ gotit:
+  * A value on the boot line always wins (sagit_top=0 turns one off again).
+  * Userland reads kern.bootargs, so launchd's own arguments stay on the boot line.
+  */
+-static char sagit_profile_daily[] =
+-    "sagit_throttle=80 sweetfb_noconsole=1 sagit_input=1 sagit_battery=3 sagit_bl=2 sagit_state=1 "
+-    "sagit_top=5 sagit_wledsync=1 sagit_overlay=2 sagit_fast=2 sagit_pace=3 sagit_watch=3 "
+-    "sagit_flow=127 sagit_dim=1 sagit_voldn=1 sagit_power=45 sagit_haptic=1 "
+-    "sagit_vsync=1 sagit_cpubw=1 sagit_warm=32 sagit_hapui=1 sagit_gpuff=1 sagit_livecpu=1958";
++#define SAGIT_PROFILE_DAILY \
++    "sagit_throttle=80 sweetfb_noconsole=1 sagit_input=1 sagit_battery=3 sagit_bl=2 sagit_state=1 " \
++    "sagit_top=5 sagit_wledsync=1 sagit_overlay=2 sagit_fast=2 sagit_pace=3 sagit_watch=3 " \
++    "sagit_flow=127 sagit_dim=1 sagit_voldn=1 sagit_power=45 sagit_haptic=1 " \
++    "sagit_vsync=1 sagit_cpubw=1 sagit_warm=32 sagit_hapui=1 sagit_gpuff=1 sagit_livecpu=1958"
++static char sagit_profile_daily[] = SAGIT_PROFILE_DAILY;
++/* 2: the same with sound and with the motor set up as Xiaomi does it (the first value found counts) */
++static char sagit_profile_sound[] = "sagit_audio=1 sagit_haptic=2 " SAGIT_PROFILE_DAILY;
+ 
+ /*
+  * SAGIT safe mode (2026-12-17): sagit_power.c sets this when Volume Up is held at its early prompt (sagit_power bit 32).
+@@ -213,7 +216,7 @@ int sagit_cpu_only;
+ static const char *const sagit_safe_off[] = {
+ 	"sagit_vsync", "sagit_cpubw", "sagit_warm", "sagit_hapui",
+ 	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest", "sagit_wifi", "sagit_wifidiag", "sagit_wlan", "sagit_wifimode", "sagit_data",
+-	"sagit_haptic", "sagit_haptic_ms", "sagit_wledtest", "sagit_burn",
++	"sagit_haptic", "sagit_haptic_ms", "sagit_audio", "sagit_soundcap", "sagit_wledtest", "sagit_burn",
+ 	"sagit_gpuui", "sagit_mtltest", "sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_gpuff", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
+ 	"sagit_cpuclk", "sagit_cputab", "sagit_cputest", "sagit_scan", "sagit_usb", "sagit_hwdiag", "sagit_dispdiag",
+ 	"sweetboost", "sweetboostpwr", "sweetturbo", "sweetclk", "sweetclk_mhz", "sweetcbf_mhz", "sweetgpu", "sweetgpuclk",
+@@ -243,8 +246,8 @@ static char *
+ sagit_profile_args(void)
+ {
+ 	int profile = 0;
+-	if (PE_parse_boot_argn_internal(PE_boot_args(), "sagit_profile", &profile, sizeof(profile), FALSE) && profile == 1) {
+-		return sagit_profile_daily;
++	if (PE_parse_boot_argn_internal(PE_boot_args(), "sagit_profile", &profile, sizeof(profile), FALSE) && (profile == 1 || profile == 2)) {
++		return profile == 2 ? sagit_profile_sound : sagit_profile_daily;
+ 	}
+ 	return NULL;
+ }
+-- 
+2.53.0
+
