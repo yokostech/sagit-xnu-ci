@@ -1,0 +1,247 @@
+From 60ba5b898cb17948550ede6acc77b6fc82a354ed Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:35:19 +0100
+Subject: [PATCH] Show the modem client's steps on the diagnostics page
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h            |  2 +-
+ bsd/dev/sweet_perf.c              | 12 ++++++
+ iokit/Kernel/arm/SagitModem.cpp   | 37 ++++++++++++++++--
+ iokit/Kernel/arm/SagitModemPage.h | 62 +++++++++++++++++++++++++++++++
+ 4 files changed, 109 insertions(+), 4 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitModemPage.h
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 70e0d75..37f93d7 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "nt0345"
++#define SAGIT_BUILD_TAG "nt0346"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 3f9e822..9f04b13 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -700,6 +700,8 @@ void sagit_scan_line(char *out, size_t size, bool full);
+ bool sagit_home_center(void);
+ const char *sagit_devices(void);
+ const char *sagit_radio_state(void);
++extern unsigned sagit_modem_rows(const char **rows, unsigned max);      /* SagitModemPage.h */
++extern bool sagit_modem_state(char *out, size_t size);                  /* SagitModem.cpp */
+ bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
+ void sagit_haptic_line(char *out, size_t size);
+ unsigned sagit_warm_line(char *out, size_t size);      /* sagit_warm.c: "WARM n/m MB t ms reason", 0 when off */
+@@ -891,6 +893,11 @@ ov_compact(const char *extra2)
+ 		char gauge[68];
+ 		if (sagit_gauge_line(gauge)) { strlcpy(rows[1],gauge,sizeof(rows[1])); }
+ 	}
++	char wifi[SAGIT_STATUS_COLS + 1];
++	if (sec % 5 >= 2 && sagit_modem_state(wifi, sizeof(wifi))) {
++		strlcpy(rows[1], wifi, sizeof(rows[1]));
++		n = 2;
++	}
+ 	/* Owner, 2026-12-16: the last app that died, for 120 s, then 2 s of every 10. */
+ 	char app[SAGIT_STATUS_COLS + 1];
+ 	uint32_t app_age = sagit_app_line(app, sizeof(app));
+@@ -1013,6 +1020,11 @@ sagit_input_overlay_full(void)
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	char membw[2][68], vmrow[68];
+ 	uint32_t offset = 1;
++	unsigned mp = sagit_modem_rows(rows, 57);       /* while the modem client runs, its story is the page */
++	if (mp != 0) {
++		sagit_overlay(rows, mp);
++		return;
++	}
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
+ 	char haptic[68], mtl[68];
+ 	sagit_haptic_line(haptic, sizeof(haptic));
+diff --git a/iokit/Kernel/arm/SagitModem.cpp b/iokit/Kernel/arm/SagitModem.cpp
+index 7a3a920..a102056 100644
+--- a/iokit/Kernel/arm/SagitModem.cpp
++++ b/iokit/Kernel/arm/SagitModem.cpp
+@@ -66,7 +66,8 @@ static bool m11_on;                             /* sagit_wifi=11: stay up and sc
+ extern "C" bool sagit_rpm_select(void);
+ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
+ 
+-#define LOG(fmt, ...)           IOLog("SAGIT MODEM: " fmt "\n", ##__VA_ARGS__)
++#include "SagitModemPage.h"
++#define LOG(fmt, ...)           mp_log("SAGIT MODEM: " fmt "\n", ##__VA_ARGS__)
+ 
+ #define SMEM_PA                 0x86000000ull
+ #define SMEM_SIZE               0x00200000u
+@@ -1615,7 +1616,11 @@ qrtr_rx(const uint8_t *p, uint32_t len)
+ 			q_srv[q_srv_count].port = c.d;
+ 			q_srv_count++;
+ 		}
+-		LOG("M5: t=%u ms: NEW_SERVER %#x:%#x node %u port %#x %s", g_ms, c.a, c.b, c.c, c.d, svc_name(c.a));
++		if (svc_name(c.a)[0] != 0) {
++			LOG("M5: t=%u ms: NEW_SERVER %#x:%#x node %u port %#x %s", g_ms, c.a, c.b, c.c, c.d, svc_name(c.a));
++		} else {                                /* dozens of them: not on the page for the photo */
++			IOLog("SAGIT MODEM: M5: t=%u ms: NEW_SERVER %#x:%#x node %u port %#x\n", g_ms, c.a, c.b, c.c, c.d);
++		}
+ 		if (c.a == QMI_SVC_DMS && c.c == q_modem_node) {
+ 			rg_arrive(g_ms, c.c, c.d);
+ 		}
+@@ -5173,7 +5178,7 @@ m4(unsigned watch_s)
+ 		if (glink) {
+ 			m5_ok = glink_summary();
+ 			for (unsigned i = 0; i < q_srv_count; i++) {
+-				LOG("M5:   service %#x:%#x node %u port %#x %s", q_srv[i].svc, q_srv[i].inst, q_srv[i].node,
++				IOLog("SAGIT MODEM: M5:   service %#x:%#x node %u port %#x %s\n", q_srv[i].svc, q_srv[i].inst, q_srv[i].node,
+ 				    q_srv[i].port, svc_name(q_srv[i].svc));
+ 			}
+ 		}
+@@ -5200,6 +5205,21 @@ out:
+ 	return ok;
+ }
+ 
++/* For the strip (sweet_perf.c): where the start is. false without sagit_wifi. */
++static const char *volatile mt_step;
++extern "C" bool sagit_modem_state(char *out, size_t size);
++bool
++sagit_modem_state(char *out, size_t size)
++{
++	const char *step = mt_step;
++	if (step == NULL) {
++		return false;
++	}
++	snprintf(out, size, "WIFI %s | mobile radio %s | %s, %u networks", step, rg.lost ? "NOT SURE: STOPPED" : rg.off ? "off" : rg.here ? "asking" : "-",
++	    wmi_ready ? "radio ready" : w_mission ? "radio starts" : w_step, nbss);
++	return true;
++}
++
+ static void
+ modem_thread(void *arg, wait_result_t wr __unused)
+ {
+@@ -5210,6 +5230,7 @@ modem_thread(void *arg, wait_result_t wr __unused)
+ 		for (uint64_t pa = own[i][0] & ~(uint64_t)PAGE_MASK; pa < own[i][0] + own[i][1]; pa += PAGE_SIZE) {
+ 			if (pmap_valid_page((ppnum_t)(pa >> PAGE_SHIFT))) {
+ 				LOG("refused: %#llx belongs to XNU", pa);
++				mt_step = "REFUSED";
+ 				return;
+ 			}
+ 		}
+@@ -5220,28 +5241,37 @@ modem_thread(void *arg, wait_result_t wr __unused)
+ 	m8_on = level >= 9;
+ 	m9_on = level >= 10;
+ 	m11_on = level == 11;
++	mt_step = "waits";
+ 	IOSleep(5000);
+ 	LOG("sagit_wifi=%d", level);
++	mt_step = "1 memory";
+ 	if (level >= 1) {
+ 		m0();
+ 	}
+ 	if (level >= 2 && !m1()) {
+ 		LOG("M1 failed: stop");
++		mt_step = "STOPPED at 1";
+ 		return;
+ 	}
++	mt_step = "2 files";
+ 	if (level >= 3 && !m2()) {
+ 		LOG("M2 failed: stop");
++		mt_step = "STOPPED at 2";
+ 		return;
+ 	}
+ 	if (m7_on) {
+ 		w_rails();                              /* before the modem boots (flame lesson 6) */
+ 	}
++	mt_step = "3 modem's loader";
+ 	if (level >= 4 && !m3()) {
++		mt_step = "STOPPED at 3";
+ 		LOG("M3 failed: stop (the modem may hold the MBA carve-out until a reset)");
+ 		return;
+ 	}
++	mt_step = "4 modem";
+ 	if (level >= 5 && !m4(m9_on ? 260 : m7_on ? 200 : 120)) {
+ 		LOG("M4 failed: stop (the carve-outs stay assigned until a reset)");
++		mt_step = "STOPPED at 4";
+ 		return;
+ 	}
+ 	if (level >= 6) {
+@@ -5275,6 +5305,7 @@ sagit_modem_init(void)
+ 	}
+ 	if (!sagit_rpm_select()) {
+ 		LOG("refused: the RPM link is not at the sagit addresses");
++		mt_step = "REFUSED (RPM)";
+ 		return;
+ 	}
+ 	if (kernel_thread_start(modem_thread, (void *)(intptr_t)level, &t) == KERN_SUCCESS) {
+diff --git a/iokit/Kernel/arm/SagitModemPage.h b/iokit/Kernel/arm/SagitModemPage.h
+new file mode 100644
+index 0000000..e1c185f
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitModemPage.h
+@@ -0,0 +1,62 @@
++/*
++ * What the modem client says, for one photo: the first 20 rows of the start and the last 32, 67 columns, shown by sweet_perf.c instead of the
++ * other diagnostics (Volume Up held for 2 s) while sagit_wifi is on. Written by the modem thread only. Every row always ends with a 0, so the
++ * reader needs no lock; it may see half a new row once. The console gets everything as before.
++ */
++#include <stdarg.h>
++#define MP_COLS 67
++#define MP_HEAD 20u
++#define MP_TAIL 32u
++
++static char mp_row[MP_HEAD + MP_TAIL][MP_COLS + 1];
++static uint32_t mp_n;                           /* rows written so far */
++
++static void mp_log(const char *fmt, ...) __printflike(1, 2);
++static void
++mp_log(const char *fmt, ...)
++{
++	char line[320];
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	IOLog("%s", line);
++	const char *p = strncmp(line, "SAGIT MODEM: ", 13) == 0 ? line + 13 : line;
++	size_t left = strlen(p);
++	while (left > 0 && p[left - 1] == '\n') {
++		left--;
++	}
++	for (unsigned part = 0; left > 0 && part < 4; part++) { /* long ones go on in the next row, two columns in */
++		size_t in = part ? 2 : 0, n = MIN(left, MP_COLS - in);
++		uint32_t at = __atomic_load_n(&mp_n, __ATOMIC_RELAXED);
++		char *r = mp_row[at < MP_HEAD ? at : MP_HEAD + (at - MP_HEAD) % MP_TAIL];
++		r[0] = ' ';
++		r[1] = ' ';
++		memcpy(r + in, p, n);
++		r[in + n] = 0;
++		__atomic_store_n(&mp_n, at + 1, __ATOMIC_RELEASE);
++		p += n;
++		left -= n;
++	}
++}
++
++/* Rows for the overlay, oldest first. 0: the modem client is off. */
++extern "C" unsigned sagit_modem_rows(const char **rows, unsigned max);
++unsigned
++sagit_modem_rows(const char **rows, unsigned max)
++{
++	uint32_t n = __atomic_load_n(&mp_n, __ATOMIC_ACQUIRE), out = 0;
++	for (uint32_t i = 0; i < MIN(n, MP_HEAD) && out < max; i++) {
++		rows[out++] = mp_row[i];
++	}
++	if (n > MP_HEAD) {
++		uint32_t m = n - MP_HEAD, first = m > MP_TAIL ? m - MP_TAIL : 0;
++		if (first > 0 && out < max) {
++			rows[out++] = "...";
++		}
++		for (uint32_t i = first; i < m && out < max; i++) {
++			rows[out++] = mp_row[MP_HEAD + i % MP_TAIL];
++		}
++	}
++	return out;
++}
+-- 
+2.53.0
+
