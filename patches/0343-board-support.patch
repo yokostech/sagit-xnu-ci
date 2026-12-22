@@ -1,0 +1,120 @@
+From 2751cada3b68af48ea2aab6aeaca231182f53ab9 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:14:23 +0100
+Subject: [PATCH] Keep a random key with the second volume
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_data.h | 61 +++++++++++++++++++++++++++++++++++++++++---
+ bsd/dev/sweet_ufs.c  |  1 +
+ 2 files changed, 59 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sagit_data.h b/bsd/dev/sagit_data.h
+index 8350020..d9eed28 100644
+--- a/bsd/dev/sagit_data.h
++++ b/bsd/dev/sagit_data.h
+@@ -29,6 +29,7 @@ struct sd_label {
+ 	char magic[16];
+ 	uint32_t version, starts;
+ 	uint64_t first, blocks;                 /* the volume, partition blocks */
++	uint8_t key[32];                        /* all zero until something is wrapped with it, see sagit_data_key */
+ 	uint32_t crc;                           /* crc32 of everything before it */
+ };
+ 
+@@ -85,7 +86,7 @@ sd_label_test(void)
+ 	memcpy(&l, b, sizeof(l));
+ 	bool known = memcmp(l.magic, SD_MAGIC, sizeof(l.magic)) == 0 &&
+ 	    l.crc == crc32(0, &l, offsetof(struct sd_label, crc));
+-	if (known && (l.version != 1 || l.first != SD_LABEL + 1 || l.blocks != SD_BLOCKS)) {
++	if (known && (l.version != 2 || l.first != SD_LABEL + 1 || l.blocks != SD_BLOCKS)) {
+ 		printf("SAGIT DATA: the label describes another volume, left alone\n");
+ 		return false;
+ 	}
+@@ -94,9 +95,11 @@ sd_label_test(void)
+ 		printf("SAGIT DATA: no volume yet (sagit_data=2 creates one)\n");
+ 		return false;
+ 	}
+-	bzero(&l, sizeof(l));
++	if (!known) {
++		bzero(&l, sizeof(l));                   /* a known label keeps its key */
++	}
+ 	memcpy(l.magic, SD_MAGIC, sizeof(l.magic));
+-	l.version = 1;
++	l.version = 2;
+ 	l.starts = starts;
+ 	l.first = SD_LABEL + 1;
+ 	l.blocks = SD_BLOCKS;
+@@ -118,6 +121,58 @@ sd_label_test(void)
+ 	return true;
+ }
+ 
++/*
++ * The volume's own 32 random bytes, for SweetKeyStore.cpp. Made at the first question, not at the start: by then the kernel's random numbers
++ * have collected more. 1: here it is. 0: /private/var is not on the volume. -1: it is, but the key cannot be read or stored right now.
++ */
++int
++sagit_data_key(uint8_t out[32])
++{
++	static uint8_t kept[32];
++	static bool have;
++	struct sd_label l;
++	uint8_t fresh[32], none[32] = { 0 };
++	int got = 0;
++
++	if (sd.mode == 0 || sd.result != 1) {
++		return 0;
++	}
++	if (!have) {
++		read_random(fresh, sizeof(fresh));
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	if (!have) {
++		uint8_t *b = (uint8_t *)(su.dma + DMA_BOUNCE);
++		if (ufs_read_blocks(sd.first, 1) == 0) {
++			memcpy(&l, b, sizeof(l));
++			if (memcmp(l.magic, SD_MAGIC, sizeof(l.magic)) == 0 && l.version == 2 &&
++			    l.crc == crc32(0, &l, offsetof(struct sd_label, crc))) {
++				have = memcmp(l.key, none, sizeof(none)) != 0;
++				if (!have && sd.open) {
++					memcpy(l.key, fresh, sizeof(l.key));
++					l.crc = crc32(0, &l, offsetof(struct sd_label, crc));
++					memcpy(b, &l, sizeof(l));
++					have = sd_write(sd.first, 1) == 0 && sd_sync() == 0;
++				}
++			}
++			if (have) {
++				memcpy(kept, l.key, sizeof(kept));
++			}
++			bzero(b, UFS_BLOCK);
++			memset_s(&l, sizeof(l), 0, sizeof(l));
++		}
++	}
++	if (have) {
++		memcpy(out, kept, sizeof(kept));
++		got = 1;
++	} else {
++		got = -1;
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	memset_s(fresh, sizeof(fresh), 0, sizeof(fresh));
++	return got;
++}
++
+ /* All or nothing. Called once, before su.ready. */
+ static void
+ sagit_data_init(const char *want)
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 06fac37..1ae7116 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -35,6 +35,7 @@
+ #include <sys/errno.h>
+ #include <sys/proc.h>
+ #include <sys/uio.h>
++#include <sys/random.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <mach/thread_act.h>
+ #include <kern/thread.h>
+-- 
+2.53.0
+

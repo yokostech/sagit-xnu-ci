@@ -1,0 +1,31 @@
+From c18526a1cfd3ea0b05f07dc89f877f49ecd78954 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:14:23 +0100
+Subject: [PATCH] Flush after every journal header
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/sweet_hfs/core/hfs_journal.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/sweet_hfs/core/hfs_journal.c b/bsd/sweet_hfs/core/hfs_journal.c
+index 20dc624..a3af888 100644
+--- a/bsd/sweet_hfs/core/hfs_journal.c
++++ b/bsd/sweet_hfs/core/hfs_journal.c
+@@ -520,7 +520,12 @@ write_journal_header(journal *jnl, int updating_start, uint32_t sequence_num)
+ 	// on an IDE bus analyzer with Larry Barras so while it
+ 	// may seem obscure, it's not.
+ 	//
+-	if (updating_start && (jnl->flags & JOURNAL_DO_FUA_WRITES) == 0) {
++	// SAGIT: after every header, not only when the start moves. The blocks
++	// that this header makes replayable are written home next. Without the
++	// flush a power cut can keep those and lose the header: the journal
++	// then looks empty and nothing is replayed (seen in recorded writes).
++	//
++	if ((jnl->flags & JOURNAL_DO_FUA_WRITES) == 0) {
+ 
+ 		dk_synchronize_t sync_request = {
+ 			.options			= DK_SYNCHRONIZE_OPTION_BARRIER,
+-- 
+2.53.0
+

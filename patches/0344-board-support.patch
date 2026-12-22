@@ -1,0 +1,226 @@
+From ada7bf8156b72c70afd48587ed6113ad02525f01 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:14:23 +0100
+Subject: [PATCH] Answer the two key wrap requests of the key store
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h             |  2 +-
+ iokit/Kernel/arm/SagitKeyWrap.h    | 75 +++++++++++++++++++++++++++++
+ iokit/Kernel/arm/SweetKeyStore.cpp | 77 +++++++++++++++++++++++++++++-
+ 3 files changed, 151 insertions(+), 3 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitKeyWrap.h
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 7f56d6d..c60b825 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "nt0341"
++#define SAGIT_BUILD_TAG "nt0344"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/SagitKeyWrap.h b/iokit/Kernel/arm/SagitKeyWrap.h
+new file mode 100644
+index 0000000..82fe782
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitKeyWrap.h
+@@ -0,0 +1,75 @@
++/*
++ * AES key wrap (RFC 3394) with a 256-bit key, for SweetKeyStore.cpp: what aks_wrap_key and aks_unwrap_key give securityd on a stock device
++ * (8 bytes longer, integrity checked). Only needs aes_encrypt/aes_decrypt of libkern/crypto/aes.h.
++ */
++#define SAGIT_KW_MAX    128u                    /* longest key to wrap */
++
++static inline bool
++sagit_kw_wrap(const uint8_t kek[32], const uint8_t *in, uint32_t n, uint8_t *out)
++{
++	aes_encrypt_ctx c;
++	uint8_t b[16];
++	if (n < 16 || n > SAGIT_KW_MAX || n % 8 || aes_encrypt_key256(kek, &c) != 0) {
++		return false;
++	}
++	memset(b, 0xa6, 8);
++	memmove(out + 8, in, n);
++	for (uint32_t j = 0, t = 1; j < 6; j++) {
++		for (uint32_t i = 1; i <= n / 8; i++, t++) {
++			memcpy(b + 8, out + 8 * i, 8);
++			(void)aes_encrypt(b, b, &c);
++			b[7] ^= (uint8_t)t;             /* at most 6 * 16 */
++			memcpy(out + 8 * i, b + 8, 8);
++		}
++	}
++	memcpy(out, b, 8);
++	memset_s(&c, sizeof(c), 0, sizeof(c));
++	return true;
++}
++
++/* out: n - 8 bytes, cleared when the check fails (another key, or changed data). */
++static inline bool
++sagit_kw_unwrap(const uint8_t kek[32], const uint8_t *in, uint32_t n, uint8_t *out)
++{
++	aes_decrypt_ctx c;
++	uint8_t b[16], bad = 0;
++	if (n < 24 || n > SAGIT_KW_MAX + 8 || n % 8 || aes_decrypt_key256(kek, &c) != 0) {
++		return false;
++	}
++	n -= 8;
++	memcpy(b, in, 8);
++	memmove(out, in + 8, n);
++	for (uint32_t t = 6 * (n / 8); t > 0;) {
++		for (uint32_t i = n / 8; i > 0; i--, t--) {
++			b[7] ^= (uint8_t)t;
++			memcpy(b + 8, out + 8 * (i - 1), 8);
++			(void)aes_decrypt(b, b, &c);
++			memcpy(out + 8 * (i - 1), b + 8, 8);
++		}
++	}
++	for (uint32_t i = 0; i < 8; i++) {
++		bad |= b[i] ^ 0xa6;
++	}
++	memset_s(&c, sizeof(c), 0, sizeof(c));
++	memset_s(b, sizeof(b), 0, sizeof(b));
++	if (bad) {
++		memset_s(out, n, 0, n);
++	}
++	return !bad;
++}
++
++/* One key per protection class from the device key: AES of a counter block, twice. */
++static inline bool
++sagit_kw_class_key(const uint8_t device[32], uint32_t cls, uint8_t kek[32])
++{
++	aes_encrypt_ctx c;
++	if (aes_encrypt_key256(device, &c) != 0) {
++		return false;
++	}
++	for (uint8_t half = 0; half < 2; half++) {
++		uint8_t b[16] = { 's', 'a', 'g', 'i', 't', ' ', 'c', 'l', 'a', 's', 's', half, (uint8_t)(cls >> 24), (uint8_t)(cls >> 16), (uint8_t)(cls >> 8), (uint8_t)cls };
++		(void)aes_encrypt(b, kek + 16 * half, &c);
++	}
++	memset_s(&c, sizeof(c), 0, sizeof(c));
++	return true;
++}
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index 9a7ded9..ddc8cf2 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -24,6 +24,13 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <libkern/c++/OSString.h>
+ #include <sys/proc.h>
++#include <sys/random.h>
++#include <pexpert/pexpert.h>
++extern "C" {
++#include <libkern/crypto/aes.h>
++extern int sagit_data_key(uint8_t out[32]);     /* bsd/dev/sagit_data.h */
++}
++#include "SagitKeyWrap.h"
+ 
+ /* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
+ enum {
+@@ -102,6 +109,9 @@ AppleKeyStoreUserClient::clientClose(void)
+ 	return kIOReturnSuccess;
+ }
+ 
++static LCK_GRP_DECLARE(sweet_aks_group, "sweet-aks");
++static LCK_MTX_DECLARE(sweet_aks_lock, &sweet_aks_group);
++
+ /* Copy len bytes to the caller's output structure (inband or descriptor). */
+ static IOReturn
+ sweet_aks_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+@@ -173,6 +183,65 @@ sweet_aks_struct_out_size(IOExternalMethodArguments *args)
+ 	       (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+ }
+ 
++/*
++ * aks_wrap_key and aks_unwrap_key: securityd keeps every keychain item under a key that it has wrapped here, so without them no password can be
++ * stored. On a stock device the secure processor holds the key that wraps. Here it is 32 random bytes next to the data volume (sagit_data), which
++ * protects no better than a file on that volume, or a key of this start only when there is no volume (boot-arg sagit_keys=1).
++ * Scalars: bag handle, class. Out: the class that was used.
++ */
++static IOReturn
++sweet_aks_key(IOExternalMethodArguments *args, bool wrap)
++{
++	static uint8_t ram_key[32];
++	static bool have_ram_key;
++	static uint32_t forced = ~0u;
++	uint8_t device[32], kek[32], out[SAGIT_KW_MAX + 8];
++	uint32_t n = args->structureInputSize, len = wrap ? n + 8 : n - 8;
++
++	if (forced == ~0u) {
++		uint32_t v = 0;
++		(void)PE_parse_boot_argn("sagit_keys", &v, sizeof(v));
++		forced = v;
++	}
++	int from = sagit_data_key(device);
++	if (from == 0) {
++		if (forced != 1) {
++			return kIOReturnUnsupported;
++		}
++		lck_mtx_lock(&sweet_aks_lock);
++		if (!have_ram_key) {
++			read_random(ram_key, sizeof(ram_key));
++			have_ram_key = true;
++		}
++		memcpy(device, ram_key, sizeof(device));
++		lck_mtx_unlock(&sweet_aks_lock);
++	} else if (from < 0) {
++		return kIOReturnNotPermitted;           /* "locked": securityd keeps its items and asks again. An error would make it drop them */
++	}
++	uint64_t handle = args->scalarInputCount > 0 ? args->scalarInput[0] : ~0ull;
++	uint64_t cls = args->scalarInputCount > 1 ? args->scalarInput[1] : 0;
++	IOReturn ret = kIOReturnSuccess;
++	if (handle != SWEET_AKS_SYSTEM_HANDLE) {
++		ret = kIOReturnNotFound;
++	} else if (args->structureInput == NULL || cls == 0 || cls > 11) {      /* class 12 needs a passcode, there is none */
++		ret = kIOReturnUnsupported;
++	} else if (!sagit_kw_class_key(device, (uint32_t)cls, kek)) {
++		ret = kIOReturnInternalError;
++	} else if (wrap ? !sagit_kw_wrap(kek, (const uint8_t *)args->structureInput, n, out) : n < 24 || !sagit_kw_unwrap(kek, (const uint8_t *)args->structureInput, n, out)) {
++		ret = kIOReturnError;                   /* wrapped by another device, or not a wrapped key */
++	} else {
++		ret = sweet_aks_struct_out(args, out, len);
++		if (args->scalarOutputCount > 0) {
++			args->scalarOutput[0] = cls;
++			args->scalarOutputCount = 1;
++		}
++	}
++	memset_s(device, sizeof(device), 0, sizeof(device));
++	memset_s(kek, sizeof(kek), 0, sizeof(kek));
++	memset_s(out, sizeof(out), 0, sizeof(out));
++	return ret;
++}
++
+ IOReturn
+ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -230,6 +299,10 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		args->scalarOutputCount = 0;
+ 		ret = sweet_aks_device_state(args);
+ 		break;
++	case kAKSWrapKey:
++	case kAKSUnwrapKey:
++		ret = sweet_aks_key(args, selector == kAKSWrapKey);
++		break;
+ 	default:
+ 		ret = kIOReturnUnsupported;
+ 		break;
+@@ -239,8 +312,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	if (selector >= 128 || logged[selector]++ < 5) {
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+-		IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+-		    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++		IOLog("SWEET AKS: %s sel %u arg0 %llu,%llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
++		    arg0, in_scalars > 1 ? args->scalarInput[1] : 0, in_scalars, in_struct, out_scalars, out_struct, ret);
+ 	}
+ 	return ret;
+ }
+-- 
+2.53.0
+
