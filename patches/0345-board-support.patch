@@ -1,0 +1,325 @@
+From 879be7f78611eb1de16c212f6df42effcbd6afe8 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:31:42 +0100
+Subject: [PATCH] Keep the mobile radio off, stop the modem otherwise
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h             |   2 +-
+ iokit/Kernel/arm/SagitModem.cpp    |  64 +++++++++++-
+ iokit/Kernel/arm/SagitRadioGuard.h | 159 +++++++++++++++++++++++++++++
+ 3 files changed, 222 insertions(+), 3 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitRadioGuard.h
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index c60b825..70e0d75 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "nt0344"
++#define SAGIT_BUILD_TAG "nt0345"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/SagitModem.cpp b/iokit/Kernel/arm/SagitModem.cpp
+index 09fce80..7a3a920 100644
+--- a/iokit/Kernel/arm/SagitModem.cpp
++++ b/iokit/Kernel/arm/SagitModem.cpp
+@@ -1237,6 +1237,7 @@ mss_crash_reason(struct smem_part_hdr *part)
+ #define QRTR_TYPE_DEL_CLIENT    6
+ #define QRTR_TYPE_RESUME_TX     7
+ #define QMI_SVC_WLFW            0x45
++#define QMI_SVC_DMS             0x02
+ 
+ struct glink_msg { uint16_t cmd, p1; uint32_t p2; } __attribute__((packed));
+ struct glink_data_hdr { struct glink_msg m; uint32_t chunk, left; } __attribute__((packed));
+@@ -1262,6 +1263,9 @@ static bool ce_start(void);
+ static bool wlan_smmu(void);
+ static void radio_poll(unsigned ms);
+ static void wlfw_arrive(uint32_t node, uint32_t port);
++static void rg_arrive(uint32_t ms, uint32_t node, uint32_t port);
++static bool rg_ok(void);
++static uint32_t w_wait_node, w_wait_port;       /* WLFW is there and waits for the mobile radio to be off */
+ static void wlfw_rx(const uint8_t *d, uint32_t len);
+ static void wlfw_summary(void);
+ static void servreg_arrive(uint32_t node, uint32_t port, uint32_t inst);
+@@ -1612,8 +1616,12 @@ qrtr_rx(const uint8_t *p, uint32_t len)
+ 			q_srv_count++;
+ 		}
+ 		LOG("M5: t=%u ms: NEW_SERVER %#x:%#x node %u port %#x %s", g_ms, c.a, c.b, c.c, c.d, svc_name(c.a));
+-		if (m7_on && c.a == QMI_SVC_WLFW) {
+-			wlfw_arrive(c.c, c.d);
++		if (c.a == QMI_SVC_DMS && c.c == q_modem_node) {
++			rg_arrive(g_ms, c.c, c.d);
++		}
++		if (m7_on && c.a == QMI_SVC_WLFW) {     /* wlfw_arrive() once the mobile radio is off */
++			w_wait_node = c.c;
++			w_wait_port = c.d;
+ 		}
+ 		if (m7_on && c.a == 0x42) {
+ 			servreg_arrive(c.c, c.d, c.b);
+@@ -1891,6 +1899,11 @@ glink_poll(struct smem_part_hdr *part, unsigned ms)
+ 	for (int i = 0; i < 64 && g_rx != NULL && rx_one(); i++) {
+ 	}
+ 	txq_pump();
++	if (w_wait_port != 0 && rg_ok()) {
++		uint32_t port = w_wait_port;
++		w_wait_port = 0;
++		wlfw_arrive(w_wait_node, port);
++	}
+ 	if (chan_up() && !g_intents_sent) {
+ 		advertise_intents(OUR_INTENTS, OUR_INTENT_SIZE);
+ 		g_intents_sent = true;
+@@ -1949,6 +1962,7 @@ glink_summary(void)
+ #define PORT_DIAGC              0x4006          /* DIAG control, data and DCI from the modem (sagit) */
+ #define PORT_DIAGD              0x4007
+ #define PORT_DIAGI              0x4008
++#define PORT_DMSC               0x4009          /* our client port towards DMS, SagitRadioGuard.h */
+ #define PORT_SESS               0x4100
+ #define QMI_REQ                 0
+ #define QMI_RESP                2
+@@ -2011,6 +2025,13 @@ qm_find(const uint8_t *d, uint32_t len, uint8_t type, uint16_t *tlen)
+ 	return NULL;
+ }
+ 
++static void
++rg_send(uint32_t node, uint32_t port, const void *b, uint32_t len)
++{
++	qrtr_send(QRTR_TYPE_DATA, PORT_DMSC, node, port, b, len);
++}
++#include "SagitRadioGuard.h"
++
+ static void
+ qm_string(const uint8_t *d, uint32_t len, uint8_t type, char *out, size_t max)
+ {
+@@ -2725,6 +2746,10 @@ svc_rx(uint32_t src_node, uint32_t src_port, uint32_t dst_port, const uint8_t *d
+ 		}
+ 		return m7_on;
+ 	}
++	if (dst_port == PORT_DMSC) {
++		rg_rx(g_ms, src_node, src_port, data, len);
++		return true;
++	}
+ 	if (dst_port == PORT_SRNC) {
+ 		if (m7_on) {
+ 			servreg_rx(data, len);
+@@ -4852,6 +4877,36 @@ rmb_wait(uint32_t want, unsigned ms)
+  */
+ static bool m5_on, m5_ok, m4_alive;
+ 
++/*
++ * The modem back into reset, as pil_mss_shutdown and mainline q6v5_mba_reclaim do it: halt the three AXI ports (request, wait for the
++ * acknowledge, withdraw the request; the port stays halted until the reset), then assert the restart. The carve-outs stay with the modem's
++ * owner number until the phone restarts.
++ */
++static void
++mss_off(const char *why)
++{
++	static const uint64_t halt_pa[3] = { MSS_HALT_Q6_PA, MSS_HALT_MODEM_PA, MSS_HALT_NC_PA };
++	volatile uint32_t *restart = (volatile uint32_t *)ml_io_map(MSS_RESTART_PA, 0x1000);
++	unsigned halted = 0;
++	for (unsigned i = 0; i < 3; i++) {
++		volatile uint32_t *h = (volatile uint32_t *)ml_io_map(halt_pa[i], 0x1000);
++		if (h == NULL) {
++			continue;
++		}
++		if (rd32(h, 8) == 0) {                  /* not idle */
++			wr32(h, 0, 1);
++			(void)poll32(h, 4, 1u, 1u, 100000);
++		}
++		halted += rd32(h, 8) != 0;
++		wr32(h, 0, 0);
++	}
++	if (restart != NULL) {
++		wr32(restart, 0, 1);
++		IODelay(2);
++	}
++	g_dead = true;                                  /* no more messages to it */
++	LOG("the modem is stopped (%s): %u of 3 bus ports idle, restart %#x", why, halted, restart != NULL ? rd32(restart, 0) : 0);
++}
+ 
+ static bool
+ m4(unsigned watch_s)
+@@ -5102,6 +5157,11 @@ m4(unsigned watch_s)
+ 				}
+ 				ipa_last = v;
+ 			}
++			if (ok && !rg_poll(ms)) {
++				ok = false;
++				mss_off("the mobile radio is not surely off");
++				break;
++			}
+ 			unsigned step = glink ? 2 : 10;
+ 			IOSleep(step);
+ 			ms += step;
+diff --git a/iokit/Kernel/arm/SagitRadioGuard.h b/iokit/Kernel/arm/SagitRadioGuard.h
+new file mode 100644
+index 0000000..63b21bf
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitRadioGuard.h
+@@ -0,0 +1,159 @@
++/*
++ * The mobile radio stays off. The Wi-Fi firmware runs inside the modem, so the modem has to run, but nothing of ours may search for a mobile
++ * network. Android's airplane mode does the same with Wi-Fi on: QMI service DMS (2), "set operating mode" low power (numbers: libqmi, public).
++ *
++ *   DMS appears -> ask the mode (this also tells how the modem comes up by itself) -> on? set low power, ask again -> off: Wi-Fi may start.
++ *   Then ask every 5 s. No answer, a refusal, or on again after three tries: rg_poll() says no and the caller puts the modem into reset.
++ *
++ * What it cannot do: the seconds between the modem's start and its first answer. For those the SIM card has to be out.
++ * Included by SagitModem.cpp, and by tests/test-guard.py with a modem made of software. One thread only.
++ */
++#define RG_SET_MODE     0x2E
++#define RG_GET_MODE     0x2D
++#define RG_LOW_POWER    1u
++#define RG_APPEAR_MS    30000u                  /* the modem runs, but DMS did not appear */
++#define RG_ANSWER_MS    1500u
++#define RG_AGAIN_MS     5000u
++#define RG_TRIES        3u
++
++static struct {
++	uint32_t node, port, since, sent;
++	uint16_t txn, msg;                      /* the open question, msg 0: none */
++	uint8_t tries, first, mode;             /* first: how the modem came up; 0xff: not known */
++	bool here, off, lost, started;
++	uint32_t turned_on;                     /* times it was on again after it had been off */
++} rg = { .first = 0xff, .mode = 0xff };
++
++/* 0 online, 2 factory test, 4 reset. Off: low power, offline, shutting down, persistent low power, "mode only" low power */
++static bool
++rg_is_off(uint8_t mode)
++{
++	return mode == 1 || mode == 3 || mode == 5 || mode == 6 || mode == 7;
++}
++
++static bool
++rg_ok(void)
++{
++	return rg.off && !rg.lost;
++}
++
++static void
++rg_ask(uint32_t ms, uint16_t msg)
++{
++	uint8_t b[11] = { 0 };                  /* flags 0: a request */
++	uint16_t n = msg == RG_SET_MODE ? 4 : 0;
++	rg.txn = (uint16_t)(rg.txn == 0xffff ? 1 : rg.txn + 1);
++	rg.msg = msg;
++	rg.sent = ms;
++	memcpy(b + 1, &rg.txn, 2);
++	memcpy(b + 3, &msg, 2);
++	memcpy(b + 5, &n, 2);
++	b[7] = 1;                               /* TLV 1, one byte: the mode */
++	b[8] = 1;
++	b[10] = RG_LOW_POWER;
++	rg_send(rg.node, rg.port, b, 7u + n);
++}
++
++/* DMS was announced. Only the first one of the modem itself counts. */
++static void
++rg_arrive(uint32_t ms, uint32_t node, uint32_t port)
++{
++	if (rg.here || rg.lost) {
++		return;
++	}
++	rg.here = true;
++	rg.node = node;
++	rg.port = port;
++	rg_ask(ms, RG_GET_MODE);
++}
++
++static void
++rg_rx(uint32_t ms, uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
++{
++	uint16_t txn, msg, l = 0, res[2] = { 1, 1 };
++	if (!rg.here || node != rg.node || port != rg.port || len < 7 || d[0] != 2) {
++		return;                                 /* not an answer */
++	}
++	memcpy(&txn, d + 1, 2);
++	memcpy(&msg, d + 3, 2);
++	if (rg.msg == 0 || txn != rg.txn || msg != rg.msg) {
++		return;                                 /* an old one */
++	}
++	const uint8_t *r = qm_find(d, len, 2, &l);
++	if (r != NULL && l >= 4) {
++		memcpy(res, r, 4);
++	}
++	rg.msg = 0;
++	if (msg == RG_SET_MODE) {
++		if (res[0] != 0) {
++			LOG("RADIO: t=%u ms: \"mobile radio off\" was refused, error %u", ms, res[1]);
++		}
++		rg_ask(ms, RG_GET_MODE);                /* its own word counts, not the result */
++		return;
++	}
++	const uint8_t *m = qm_find(d, len, 1, &l);
++	if (res[0] != 0 || m == NULL || l < 1) {
++		rg.sent = ms;                           /* rg_poll asks again and counts it */
++		rg.off = false;
++		return;
++	}
++	if (rg.first == 0xff) {
++		rg.first = m[0];
++		LOG("RADIO: t=%u ms: the modem came up with its mobile radio %s (mode %u)", ms, rg_is_off(m[0]) ? "off" : "ON", m[0]);
++	}
++	rg.mode = m[0];
++	if (rg_is_off(m[0])) {
++		if (!rg.off) {
++			LOG("RADIO: t=%u ms: mobile radio off, confirmed (mode %u)", ms, m[0]);
++		}
++		rg.off = true;
++		rg.tries = 0;
++		rg.sent = ms;
++		return;
++	}
++	if (rg.off) {
++		rg.off = false;
++		rg.turned_on++;
++		LOG("RADIO: t=%u ms: the mobile radio was ON again (mode %u), switching it off", ms, m[0]);
++	}
++	if (++rg.tries <= RG_TRIES) {
++		rg_ask(ms, RG_SET_MODE);
++	} else {
++		rg.lost = true;
++	}
++}
++
++/* Every few ms while the modem runs. false: it has to be stopped. */
++static bool
++rg_poll(uint32_t ms)
++{
++	if (!rg.started) {
++		rg.started = true;
++		rg.since = ms;
++	}
++	if (rg.lost) {
++		return false;
++	}
++	if (!rg.here) {
++		if (ms - rg.since < RG_APPEAR_MS) {
++			return true;
++		}
++		LOG("RADIO: t=%u ms: the modem does not offer its device service", ms);
++		rg.lost = true;
++		return false;
++	}
++	if (rg.off && rg.msg == 0) {
++		if (ms - rg.sent >= RG_AGAIN_MS) {
++			rg_ask(ms, RG_GET_MODE);
++		}
++	} else if (ms - rg.sent >= RG_ANSWER_MS) {
++		if (++rg.tries > RG_TRIES) {
++			LOG("RADIO: t=%u ms: no answer about the mobile radio", ms);
++			rg.off = false;
++			rg.lost = true;
++			return false;
++		}
++		rg_ask(ms, rg.msg != 0 ? rg.msg : (uint16_t)RG_GET_MODE);
++	}
++	return true;
++}
+-- 
+2.53.0
+
