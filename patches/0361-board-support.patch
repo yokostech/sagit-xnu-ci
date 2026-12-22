@@ -1,0 +1,249 @@
+From bc36e6a6dc8eb22880a96f1a263b70682b4cc372 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:49:50 +0100
+Subject: [PATCH] sagit: the GPU takes every page of the kernel's memory, not
+ only those below 6 GiB
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h        |  2 +-
+ bsd/dev/sweet_gpu.c           | 39 ++++++++++++++++++++++---------
+ bsd/dev/sweet_gpu.h           |  3 +++
+ bsd/dev/sweet_perf.c          |  3 ++-
+ iokit/Kernel/arm/SweetGPU.cpp | 44 +++++++++++++++++++++--------------
+ 5 files changed, 60 insertions(+), 31 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 7ed661d..3a6c1cf 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "au0360"
++#define SAGIT_BUILD_TAG "sm0361"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index e9cc745..3acc183 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -117,6 +117,7 @@ extern bool sweet_pmic_write(uint16_t ppid, uint8_t addr, uint8_t val);
+ extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
+ extern vm_map_address_t phystokv(uint64_t pa);
+ extern boolean_t pmap_valid_page(ppnum_t pn);
++extern unsigned long gPhysBase, gPhysSize;
+ void sweet_gpu_init(void);
+ 
+ #define MMCC_PA         0x008c0000u
+@@ -1003,6 +1004,25 @@ gw64(vm_offset_t gpu, uint32_t reg, uint64_t v)
+ 	gw(gpu, reg + 1, (uint32_t)(v >> 32));
+ }
+ 
++/*
++ * SAGIT: memory the GPU may be given is XNU's own window and nothing else. It starts at 4 GiB; its end is not fixed: 6 GiB
++ * until 2026-12-21, up to 8 GiB since the shim offers more (ram-grow.c). A fixed 6 GiB here refused every buffer that got
++ * a page above it, and the renderer ended within seconds (owner's photos, 2026-12-22). 8 GiB is where the GPU's own
++ * addresses start (GVA_BASE).
++ */
++uint64_t
++sagit_ram_end(void)
++{
++	return MIN((uint64_t)gPhysBase + gPhysSize, 8ull << 30);
++}
++
++bool
++sagit_ram(uint64_t pa, uint64_t len)
++{
++	uint64_t lo = MAX((uint64_t)gPhysBase, 4ull << 30), hi = sagit_ram_end();
++	return pa >= lo && pa < hi && len <= hi - pa;
++}
++
+ /* Physically contiguous, zeroed kernel memory; returns its PA (0 on failure). */
+ static uint64_t
+ gpu_alloc(vm_offset_t *va, vm_size_t size)
+@@ -1042,12 +1062,11 @@ fw_pack(const char *name, uint64_t *pa, uint32_t *len)
+ 	    SecureDTGetProperty(node, "RAMDisk", (void const **)&v, &size) != kSuccess || size != 16) {
+ 		return false;
+ 	}
+-	if (v[0] < (4ull << 30) || v[0] >= (6ull << 30) ||
+-	    v[1] >= (6ull << 30) - v[0]) {
++	if (!sagit_ram(v[0], v[1])) {
+ 		return false;
+ 	}
+ 	uint64_t at = v[0] + v[1];
+-	if ((at & 4095u) || at > (6ull << 30) - (1u << 20)) {
++	if ((at & 4095u) || !sagit_ram(at, 1u << 20)) {
+ 		return false;
+ 	}
+ 	const uint8_t *p = (const uint8_t *)phystokv(at);
+@@ -1220,7 +1239,7 @@ a540_table(uint64_t *entry)
+ 	if (*entry == 0) {
+ 		vm_offset_t va;
+ 		uint64_t pa = gpu_page(&va);
+-		if (pa < (4ull << 30) || pa >= (6ull << 30) || pa & (A540_DMA_PAGE - 1)) {
++		if (!sagit_ram(pa, A540_DMA_PAGE) || pa & (A540_DMA_PAGE - 1)) {
+ 			return NULL;
+ 		}
+ 		*entry = pa | 3u;
+@@ -1358,7 +1377,7 @@ smmu_a540(vm_offset_t smmu, const uint64_t *used, const uint32_t *sizes)
+ 			}
+ 		}
+ 	} else {
+-		for (uint64_t gb = 4; gb < 6; gb++) {
++		for (uint64_t gb = 4; (gb + 1) << 30 <= sagit_ram_end(); gb++) {      /* whole gigabytes of ours only */
+ 			g_l1[gb] = (gb << 30) | 1u | (1u << 6) | (2u << 8) | (1u << 10);
+ 		}
+ 	}
+@@ -2264,7 +2283,7 @@ sweet_gpu_vm_map(const uint64_t *pa, uint32_t npages, bool readonly)
+ 	}
+ 	if (sagit_renderer) {
+ 		for (uint32_t i = 0; i < npages; i++) {
+-			if ((pa[i] & PAGE_MASK) || pa[i] < (4ull << 30) || pa[i] >= (6ull << 30) ||
++			if ((pa[i] & PAGE_MASK) || !sagit_ram(pa[i], PAGE_SIZE) ||
+ 			    !pmap_valid_page((ppnum_t)(pa[i] >> PAGE_SHIFT))) {
+ 				return 0;
+ 			}
+@@ -4489,7 +4508,7 @@ a540_followup(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch,
+ 	printf("SAGIT GPU: step 4 offscreen fill and CPU checksum\n");
+ 	vm_offset_t dest_va;
+ 	uint64_t dest = gpu_page(&dest_va);
+-	if (dest < (4ull << 30) || dest > (6ull << 30) - A540_DMA_PAGE ||
++	if (!sagit_ram(dest, A540_DMA_PAGE) ||
+ 	    (dest & (A540_DMA_PAGE - 1)) || !a540_hold_dma(gpu) ||
+ 	    !a540_map_span(g_l1, dest, A540_DMA_PAGE, true) || !a540_check_span(dest, A540_DMA_PAGE, true) ||
+ 	    !a540_resume_dma(gpu, smmu)) {
+@@ -5069,13 +5088,11 @@ sagit_gpu_jobs(bool first_only, unsigned max_step)
+ 		if (sagit_renderer) { sagit_ladder_stop = true; sagit_renderer_retire("CP firmware missing or damaged"); }
+ 		return false;
+ 	}
+-	/* the GPU sees two gigabytes from 0x100000000, see smmu_a540() */
++	/* the GPU sees the kernel's memory from 0x100000000, see smmu_a540() */
+ 	const uint64_t used[] = { pm4, pfp, rb_pa, scratch };
+ 	const uint32_t sizes[] = { pm4_len, pfp_len, PAGE_SIZE, PAGE_SIZE };
+ 	for (unsigned i = 0; i < sizeof(used) / sizeof(used[0]); i++) {
+-		if (used[i] < (4ull << 30) || used[i] >= (6ull << 30) ||
+-		    (used[i] & (A540_DMA_PAGE - 1)) ||
+-		    sizes[i] > (6ull << 30) - used[i]) {
++		if (!sagit_ram(used[i], sizes[i]) || (used[i] & (A540_DMA_PAGE - 1))) {
+ 			printf("SAGIT GPU: a buffer is outside the GPU's memory: %#llx\n", used[i]);
+ 			if (sagit_renderer) { sagit_renderer_retire("GPU buffer outside its window"); }
+ 			return false;
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 31514c0..6f13937 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -227,6 +227,9 @@ unsigned sagit_fault_rows(char rows[][68], unsigned max);
+  * Map npages pages (PAGE_SIZE each) at a new GPU VA; 0 on failure. A
+  * read-only mapping can only be a quad source (SMMU entries read-only).
+  */
++/* XNU's own memory: the only memory the GPU may be given, and its end. */
++bool sagit_ram(uint64_t pa, uint64_t len);
++uint64_t sagit_ram_end(void);
+ uint64_t sweet_gpu_vm_map(const uint64_t *pa, uint32_t npages, bool readonly);
+ 
+ /* Unmap a VA returned by sweet_gpu_vm_map. */
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index e365496..c2b4ae8 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -1074,10 +1074,11 @@ sagit_input_overlay_full(void)
+ 		if (flow_row[0]) { rows[offset++] = flow_row; }
+ 		/* R11 (2026-12-18): memory by page counts (16 KB pages, racy reads of plain counters) and kernel_task's share. */
+ 		extern unsigned int vm_page_free_count, vm_page_active_count, vm_page_wire_count;
++		extern uint64_t max_mem;                /* what the shim gave XNU */
+ 		extern uint32_t c_segment_pages_compressed;
+ 		char kt[12] = "?";
+ 		if (pace_kt != ~0u) { snprintf(kt, sizeof(kt), "%u%%", pace_kt); }
+-		snprintf(vmrow, sizeof(vmrow), "VM free %uM act %uM wired %uM comp %uM ktask %s",
++		snprintf(vmrow, sizeof(vmrow), "VM %uM free %uM act %uM wired %uM comp %uM ktask %s", (unsigned)(max_mem >> 20),
+ 		    (unsigned)((uint64_t)vm_page_free_count * PAGE_SIZE >> 20), (unsigned)((uint64_t)vm_page_active_count * PAGE_SIZE >> 20),
+ 		    (unsigned)((uint64_t)vm_page_wire_count * PAGE_SIZE >> 20), (unsigned)((uint64_t)c_segment_pages_compressed * PAGE_SIZE >> 20), kt);
+ 		rows[offset++] = vmrow;
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 4f4f3fe..b65231b 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -658,12 +658,31 @@ SweetGPUUserClient::freeBo(struct sweet_gpu_bo *b)
+ 	bzero(b, sizeof(*b));
+ }
+ 
++/* A refused buffer or import, named on the console and in the overlay's GL rows (the first 8). */
++static void __printflike(1, 2)
++import_refused(const char *fmt, ...)
++{
++	static uint32_t refusals;
++	if (!sagit_renderer || __atomic_fetch_add(&refusals, 1u, __ATOMIC_RELAXED) >= 8) {
++		return;
++	}
++	char line[96];
++	int n = snprintf(line, sizeof(line), "sagit GLES: ");
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(line + n, sizeof(line) - n, fmt, ap);
++	va_end(ap);
++	printf("%s\n", line);
++	sagit_gles_note(line, strlen(line));
++}
++
+ /* out: handle, GPU VA, user address. */
+ IOReturn
+ SweetGPUUserClient::boNew(uint64_t size, uint64_t *out)
+ {
+ 	size = round_page_64(size);
+ 	if (size == 0 || size > SWEET_GPU_MAX_BO_BYTES || fBoBytes + size > SWEET_GPU_CLIENT_BYTES) {
++		import_refused("bo %lluK: over a limit, %lluM held", size >> 10, fBoBytes >> 20);
+ 		return kIOReturnNoMemory;
+ 	}
+ 	uint32_t handle;
+@@ -674,6 +693,7 @@ SweetGPUUserClient::boNew(uint64_t size, uint64_t *out)
+ 	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryKernelUserShared, size, page_size);
+ 	if (md == NULL) {
++		import_refused("bo %lluK: no memory, %lluM held", size >> 10, fBoBytes >> 20);
+ 		return kIOReturnNoMemory;
+ 	}
+ 	uint32_t npages = (uint32_t)(size / PAGE_SIZE);
+@@ -696,6 +716,12 @@ SweetGPUUserClient::boNew(uint64_t size, uint64_t *out)
+ 	 */
+ 	IOMemoryMap *umap = gva ? md->createMappingInTask(fTask, 0, kIOMapAnywhere) : NULL;
+ 	if (umap == NULL) {
++		uint64_t out_pa = 0;
++		for (uint32_t p = 0; ok && p < npages && out_pa == 0; p++) {
++			out_pa = sagit_ram(pa[p], PAGE_SIZE) ? 0 : pa[p];
++		}
++		import_refused("bo %lluK: %s %llx, %lluM held", size >> 10, !ok ? "bad page" : gva ? "no user map" :
++		    out_pa ? "page outside" : "no GPU address", out_pa, fBoBytes >> 20);
+ 		if (gva) {
+ 			sweet_gpu_vm_unmap(gva);
+ 		}
+@@ -715,24 +741,6 @@ SweetGPUUserClient::boNew(uint64_t size, uint64_t *out)
+ 	return kIOReturnSuccess;
+ }
+ 
+-/* An import refusal, named on the console and in the overlay's GL rows (the first 8). */
+-static void __printflike(1, 2)
+-import_refused(const char *fmt, ...)
+-{
+-	static uint32_t refusals;
+-	if (!sagit_renderer || __atomic_fetch_add(&refusals, 1u, __ATOMIC_RELAXED) >= 8) {
+-		return;
+-	}
+-	char line[96];
+-	int n = snprintf(line, sizeof(line), "sagit GLES: ");
+-	va_list ap;
+-	va_start(ap, fmt);
+-	vsnprintf(line + n, sizeof(line) - n, fmt, ap);
+-	va_end(ap);
+-	printf("%s\n", line);
+-	sagit_gles_note(line, strlen(line));
+-}
+-
+ /* out: handle, GPU VA, size. */
+ IOReturn
+ SweetGPUUserClient::boImport(uint32_t id, uint64_t userVA, uint64_t *out)
+-- 
+2.53.0
+
