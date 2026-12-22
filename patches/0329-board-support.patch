@@ -1,0 +1,495 @@
+From e624c8944d2820a092faa88d0aec78f293ea9e51 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:43:28 +0100
+Subject: [PATCH] Track written pages of wired GPU buffers
+
+---
+ bsd/dev/sweet_gpu.c                   |  32 +++-
+ bsd/dev/sweet_gpu.h                   |   3 +
+ iokit/Kernel/arm/SweetFramebuffer.cpp |   9 +-
+ iokit/Kernel/arm/SweetGPU.cpp         | 207 +++++++++++++++++++++++---
+ iokit/Kernel/arm/SweetSurface.cpp     |  37 +++++
+ pexpert/gen/bootargs.c                |   2 +-
+ 6 files changed, 263 insertions(+), 27 deletions(-)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 12f4993..95f5dff 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -417,12 +417,16 @@ sagit_gpu_cpu_cap(void)
+ 	/* only the SoC limit counts here (GPU limit 100 C); a failed read keeps the lower cap */
+ 	int t = sagit_gpu_heat(why, sizeof(why), 1000, (hot ? SAGIT_CAP_CALM_C : SAGIT_CAP_HOT_C) * 10);
+ 	hot = t != 0;
+-	/* Owner, 2026-12-10 (Job 1f): 1728 MHz while live; sagit_livecpu=1497 brings back 0257's cap. */
++	/*
++	 * Owner, 2026-12-10 (Job 1f): 1728 MHz while live; sagit_livecpu=1497 brings back 0257's cap.
++	 * 1958 is the speed the cores run at without a GPU (sagit_cpuclk=1958, no voltage written) and
++	 * still ends at that limit; the heat gate below is the same for every value.
++	 */
+ 	static int live = -1;
+ 	if (live < 0) {
+ 		int mhz = 1728;
+ 		(void)PE_parse_boot_argn("sagit_livecpu", &mhz, sizeof(mhz));
+-		live = mhz == 1497 ? SAGIT_CAP_1497 : SAGIT_CAP_1728;
++		live = mhz == 1497 ? SAGIT_CAP_1497 : mhz == 1958 ? SAGIT_CAP_1958 : SAGIT_CAP_1728;
+ 	}
+ 	/* R4 (owner, 2026-12-10, Job 2): as gpu.img 03b0a020, 1497 MHz while live. */
+ 	return hot ? SAGIT_CAP_1132 : sagit_rlevel() == 4 ? SAGIT_CAP_1497 : live;
+@@ -3350,7 +3354,7 @@ sagit_s13_lines(char *a, size_t asz, char *b, size_t bsz)
+ void
+ sagit_submit_line(char *line, size_t size)
+ {
+-	static uint64_t last_at, last_n, last_wn, last_wabs;
++	static uint64_t last_at, last_n, last_wn, last_wabs, last_ff[3];
+ 	uint64_t now = mach_absolute_time(), n = sub_count, wn = sub_wait_n, wabs = sub_wait_abs;
+ 	uint64_t span = last_at ? usecs(now - last_at) : 0;
+ 	uint32_t fly = g_submit_seq - __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE);
+@@ -3358,10 +3362,24 @@ sagit_submit_line(char *line, size_t size)
+ 		span = 1;
+ 	}
+ 	uint64_t wus = usecs(wabs - last_wabs), mx = usecs(sub_wait_max_abs);
+-	snprintf(line, size, "SUB %llu/s fly %u max %u | wait %llu/s %llu ms/s max %llu.%llu | idle %llu/%llu %s",
+-	    ((n - last_n) * 1000000 + span / 2) / span, fly, sub_fly_max, ((wn - last_wn) * 1000000 + span / 2) / span,
+-	    (wus * 1000 + span / 2) / span,
+-	    mx / 1000, mx / 100 % 10, sub_idle_n, sub_idle_miss, renderer_async() ? "async" : "sync");
++	if (sagit_gpuff > 0) {
++		/* pages flushed and looked at, per submit */
++		uint64_t ff[3], d;
++		for (unsigned i = 0; i < 3; i++) {
++			ff[i] = __atomic_load_n(&sagit_gpuff_stat[i], __ATOMIC_RELAXED);
++		}
++		d = MAX(ff[0] - last_ff[0], 1);
++		snprintf(line, size, "SUB %llu/s fly %u | wait %llu/s %llu ms/s max %llu.%llu | ff %llu/%llu %s",
++		    ((n - last_n) * 1000000 + span / 2) / span, sub_fly_max, ((wn - last_wn) * 1000000 + span / 2) / span,
++		    (wus * 1000 + span / 2) / span, mx / 1000, mx / 100 % 10,
++		    (ff[2] - last_ff[2]) / d, (ff[1] - last_ff[1]) / d, renderer_async() ? "async" : "sync");
++		bcopy(ff, last_ff, sizeof(ff));
++	} else {
++		snprintf(line, size, "SUB %llu/s fly %u max %u | wait %llu/s %llu ms/s max %llu.%llu | idle %llu/%llu %s",
++		    ((n - last_n) * 1000000 + span / 2) / span, fly, sub_fly_max, ((wn - last_wn) * 1000000 + span / 2) / span,
++		    (wus * 1000 + span / 2) / span,
++		    mx / 1000, mx / 100 % 10, sub_idle_n, sub_idle_miss, renderer_async() ? "async" : "sync");
++	}
+ 	last_at = now;
+ 	last_n = n;
+ 	last_wn = wn;
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index a99d554..31514c0 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -137,6 +137,7 @@ int sagit_gpu_cpu_cap(void);
+ #define SAGIT_CAP_1132          2
+ #define SAGIT_CAP_1497          3
+ #define SAGIT_CAP_1728          4
++#define SAGIT_CAP_1958          5
+ #define SAGIT_CAP_HOT_C         62
+ #define SAGIT_CAP_CALM_C        58
+ /*
+@@ -147,6 +148,8 @@ int sagit_gpu_cpu_cap(void);
+ void sagit_memory_note(uint32_t count, uint64_t owned, uint64_t va, uint32_t queued, uint32_t denied);
+ void sagit_memory_line(char *out, size_t size);
+ bool sagit_tl_enabled(void);
++extern int sagit_gpuff;                 /* SweetGPU.cpp: 1 written-page tracking on (sagit_gpuff=1), 0 off, -1 not asked yet */
++extern uint64_t sagit_gpuff_stat[4];    /* submits, pages looked at, pages flushed, of them unmanaged */
+ bool sagit_panel_configured(void);
+ bool sagit_panel_allowed(void);
+ bool sagit_panel_ready(void);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 2763290..39f5a43 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2012,8 +2012,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 				s->release();
+ 				continue;
+ 			}
+-			if (fence != 0) {
+-				rendered = true;
++			uint32_t wrote = sagit_gpuff > 0 ? __atomic_load_n(&s->gpuWriteSeq, __ATOMIC_ACQUIRE) : 0;
++			rendered |= fence != 0;
++			/* sagit_gpuff: submits no longer drop these lines, so a repeat of a GPU frame does it here too */
++			if (fence != 0 || (wrote != 0 && wrote != __atomic_load_n(&s->cpuVisibleSeq, __ATOMIC_ACQUIRE))) {
+ 				/*
+ 				 * The GPU wrote memory, not this cached alias: drop the lines an
+ 				 * earlier copy left, or the panel shows parts of an older frame
+@@ -2025,6 +2027,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 				uint64_t bytes = (uint64_t)(whole ? s->height : h) * s->bytesPerRow;
+ 				flush_dcache64((addr64_t)(src + begin),
+ 				    (unsigned)MIN(bytes, s->memory->getLength() - begin), FALSE);
++				if (wrote != 0 && wrote == fence && begin == 0 && bytes >= s->memory->getLength()) {
++					__atomic_store_n(&s->cpuVisibleSeq, wrote, __ATOMIC_RELEASE);
++				}
+ 			}
+ 			frame.cache += mach_absolute_time() - phase;
+ 			phase = mach_absolute_time();
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 93de9ce..4f4f3fe 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -105,23 +105,178 @@ extern "C" boolean_t pmap_is_modified(ppnum_t pn);
+ extern "C" void pmap_clear_modify(ppnum_t pn);
+ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
+ 
++extern "C" void pmap_clear_refmod_options(ppnum_t pn, unsigned int mask, unsigned int options, void *arg);
++extern "C" void pmap_set_modify(ppnum_t pn);
++extern "C" boolean_t pmap_is_referenced(ppnum_t pn);
++#define SWEET_VM_MEM_MODIFIED           0x01            /* osfmk/vm/pmap.h VM_MEM_MODIFIED */
++#define SWEET_VM_MEM_REFERENCED         0x02            /* osfmk/vm/pmap.h VM_MEM_REFERENCED */
++#define SWEET_PMAP_OPTIONS_FF_WIRED     0x10000         /* osfmk/vm/pmap.h PMAP_OPTIONS_FF_WIRED */
++
++/* GPUFF-BEGIN (host fixture extracts this block) */
+ /*
+- * Push out the CPU's writes to page pa if any landed since the last call:
+- * the pmap's modified bit is set by the first user write after
+- * pmap_clear_modify (write-protect + fast fault). Cleared before the flush,
+- * so a write racing with it is caught next time. Kernel (physmap) writes do
+- * not set it: bos are flushed whole when created or imported.
+- * ponytail: also tells the VM the page is clean; fine while bos are wired.
++ * Which pages of a buffer did the CPU write since the last submit? The pmap's modified bit
++ * answers that, once it can be cleared: pmap_clear_modify() skips wired mappings and then
++ * leaves the bit set (arm_force_fast_fault_with_flush_range, "wiredskip"). Every buffer here is
++ * wired, so each submit found every page of every listed buffer written, write-protected the
++ * unwired mappings, invalidated their TLB entries and flushed the page: ~8 ms a submit, ~80
++ * submits a second, two thirds of the compositor's thread (selector 13 timing, 2026-12-20).
++ *
++ * sagit_gpuff=1 (default 0: the old calls) passes PMAP_OPTIONS_FF_WIRED: wired mappings are
++ * write-protected too, the bit clears, and the next CPU write through any mapping faults once
++ * (arm_fast_fault, user or kernel) and sets it again. It needs no cooperation from the writer.
++ * Other ports found the same: ios-sailfish 0203 and ios-taimen 0242 (~7 ms -> ~0.1 ms a submit).
++ *
++ * The renderer's own buffers also need the lines the CPU only read dropped before the GPU
++ * writes over them: Mesa skips selector 16 for a buffer it knows to be idle. For those the
++ * referenced bit is tracked the same way, so a page the CPU did not touch at all is left alone
++ * and any other is flushed, as every page was before. Surfaces have readers of their own that
++ * drop the lines (the IOSurface lock, the presenter), so only writes count there.
++ *
++ * Not seen by either bit: accesses through the physical aperture and by devices. Buffers are
++ * flushed whole when created or imported, and nothing uses them that way afterwards.
+  */
++int sagit_gpuff = -1;
++uint64_t sagit_gpuff_stat[4];           /* submits, pages looked at, pages flushed, of them unmanaged */
++
++static bool
++gpuff_on(void)
++{
++	if (sagit_gpuff < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("sagit_gpuff", &v, sizeof(v));
++		IOLog("SWEET GPU: written-page tracking of wired pages %s (sagit_gpuff=%d)\n", v == 1 ? "on" : "off", v);
++		sagit_gpuff = v == 1;
++	}
++	return sagit_gpuff > 0;
++}
++
++/* Before the flush, so that an access racing with it is caught next time. */
+ static void
+-flush_if_written(uint64_t pa)
++clear_written(ppnum_t pn, bool reads)
++{
++	if (gpuff_on()) {
++		pmap_clear_refmod_options(pn, SWEET_VM_MEM_MODIFIED | (reads ? SWEET_VM_MEM_REFERENCED : 0),
++		    SWEET_PMAP_OPTIONS_FF_WIRED, NULL);
++	} else {
++		pmap_clear_modify(pn);
++	}
++}
++
++/*
++ * Push out the CPU's writes to page pa if any landed since the last call; reads: and drop the
++ * lines it read. taken: the modified bit was consumed here (client memory gives it back to the
++ * VM when the buffer goes).
++ */
++static void
++flush_if_written(uint64_t pa, bool reads, uint8_t *taken)
+ {
+ 	ppnum_t pn = (ppnum_t)(pa >> PAGE_SHIFT);
++	sagit_gpuff_stat[1]++;
+ 	if (!pmap_valid_page(pn)) {             /* not managed: no modified bit, always */
+ 		flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
+-	} else if (pmap_is_modified(pn)) {
+-		pmap_clear_modify(pn);
++		sagit_gpuff_stat[2]++;
++		sagit_gpuff_stat[3]++;
++	} else if (pmap_is_modified(pn) || (reads && gpuff_on() && pmap_is_referenced(pn))) {
++		if (taken != NULL) {
++			*taken = 1;
++		}
++		clear_written(pn, reads);
+ 		flush_dcache64((addr64_t)pa, PAGE_SIZE, TRUE);
++		sagit_gpuff_stat[2]++;
++	}
++}
++
++/*
++ * Client memory (IOSurfaceAddress) goes back to the VM after use. The VM learns from the
++ * modified bit that an anonymous page has to be compressed rather than dropped, so the bits
++ * taken above are set again before the pages are unwired.
++ */
++static void
++give_back_written(const uint64_t *pa, const uint8_t *taken, uint32_t npages)
++{
++	for (uint32_t p = 0; pa != NULL && taken != NULL && p < npages; p++) {
++		if (taken[p]) {
++			pmap_set_modify((ppnum_t)(pa[p] >> PAGE_SHIFT));
++		}
++	}
++}
++/* GPUFF-END */
++
++/*
++ * sagit_gpufftest (VM and bring-up only): 1 checks the pmap calls above on a wired buffer with
++ * two mappings once; 2 also clears both bits of a surface's pages at every IOSurface lock, so
++ * that all drawing by the CPU and every copy to the panel runs through the faults.
++ */
++int sagit_gpufftest;
++
++static void
++gpuff_selftest(void)
++{
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, PAGE_SIZE, PAGE_SIZE);
++	IOMemoryMap *map = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : NULL;
++	IOByteCount seg = 0;
++	uint64_t pa = map ? md->getPhysicalSegment(0, &seg, kIOMemoryMapperNone) : 0;
++	ppnum_t pn = (ppnum_t)(pa >> PAGE_SHIFT);
++	unsigned bad = 0, step = 0;
++	if (pa == 0 || !pmap_valid_page(pn)) {
++		IOLog("SWEET GPU: written-page self-test: no buffer\n");
++	} else {
++		volatile uint32_t *one = (volatile uint32_t *)md->getBytesNoCopy();
++		volatile uint32_t *two = (volatile uint32_t *)map->getAddress();
++#define GPUFF_CHECK(what) do { step++; if (!(what)) { bad |= 1u << step; } } while (0)
++		*one = 1;
++		GPUFF_CHECK(pmap_is_modified(pn));
++		pmap_clear_modify(pn);
++		bool stuck = pmap_is_modified(pn);                      /* the reason for all of this */
++		pmap_clear_refmod_options(pn, SWEET_VM_MEM_MODIFIED, SWEET_PMAP_OPTIONS_FF_WIRED, NULL);
++		GPUFF_CHECK(!pmap_is_modified(pn));
++		GPUFF_CHECK(*one == 1 && *two == 1 && !pmap_is_modified(pn));
++		*two = 2;
++		GPUFF_CHECK(pmap_is_modified(pn) && *one == 2);
++		pmap_clear_refmod_options(pn, SWEET_VM_MEM_MODIFIED | SWEET_VM_MEM_REFERENCED, SWEET_PMAP_OPTIONS_FF_WIRED, NULL);
++		GPUFF_CHECK(!pmap_is_modified(pn) && !pmap_is_referenced(pn));
++		GPUFF_CHECK(*two == 2 && pmap_is_referenced(pn) && !pmap_is_modified(pn));
++		*one = 3;
++		GPUFF_CHECK(pmap_is_modified(pn) && *two == 3);
++		pmap_clear_refmod_options(pn, SWEET_VM_MEM_MODIFIED | SWEET_VM_MEM_REFERENCED, SWEET_PMAP_OPTIONS_FF_WIRED, NULL);
++		*one = 4;
++		GPUFF_CHECK(pmap_is_modified(pn) && pmap_is_referenced(pn) && *two == 4);
++		pmap_clear_refmod_options(pn, SWEET_VM_MEM_MODIFIED, SWEET_PMAP_OPTIONS_FF_WIRED, NULL);
++		pmap_set_modify(pn);
++		GPUFF_CHECK(pmap_is_modified(pn));
++		*two = 5;
++		GPUFF_CHECK(*one == 5);
++#undef GPUFF_CHECK
++		IOLog("SWEET GPU: written-page self-test %s (%u checks, failed %#x; plain clear of a wired page %s)\n",
++		    bad ? "FAILED" : "PASSED", step, bad, stuck ? "leaves the bit set" : "works");
++	}
++	OSSafeReleaseNULL(map);
++	OSSafeReleaseNULL(md);
++}
++
++/* after: count what the CPU wrote since the lock. Kernel-owned surfaces only (client memory belongs to the VM). */
++void
++sagit_gpuff_stress(IOMemoryDescriptor *md, bool after)
++{
++	static uint64_t locks, pages, written;
++	uint64_t len = md->getLength();
++	for (uint64_t off = 0; off < len; off += PAGE_SIZE) {
++		IOByteCount seg = 0;
++		uint64_t pa = md->getPhysicalSegment((IOByteCount)off, &seg, kIOMemoryMapperNone);
++		ppnum_t pn = (ppnum_t)(pa >> PAGE_SHIFT);
++		if (pa == 0 || !pmap_valid_page(pn)) {
++			continue;
++		}
++		if (after) {
++			__atomic_fetch_add(&pages, 1, __ATOMIC_RELAXED);
++			__atomic_fetch_add(&written, pmap_is_modified(pn) ? 1 : 0, __ATOMIC_RELAXED);
++		} else {
++			pmap_clear_refmod_options(pn, SWEET_VM_MEM_MODIFIED | SWEET_VM_MEM_REFERENCED, SWEET_PMAP_OPTIONS_FF_WIRED, NULL);
++		}
++	}
++	if (after && __atomic_add_fetch(&locks, 1, __ATOMIC_RELAXED) % 512 == 0) {
++		IOLog("SWEET GPU: written-page stress: %llu unlocks, %llu of %llu pages written\n", locks, written, pages);
+ 	}
+ }
+ 
+@@ -155,6 +310,10 @@ SweetGPU::start(IOService *provider)
+ 		flush_dcache64((addr64_t)pa, (unsigned)page_size, TRUE);
+ 		sweet_gpu_set_fence_page((uintptr_t)gFencePage->getBytesNoCopy(), pa);
+ 	}
++	(void)PE_parse_boot_argn("sagit_gpufftest", &sagit_gpufftest, sizeof(sagit_gpufftest));
++	if (sagit_gpufftest > 0) {
++		gpuff_selftest();
++	}
+ 	setProperty(kIOUserClientClassKey, "SweetGPUUserClient");
+ 	registerService();
+ 	IOLog("SWEET GPU: SweetGPU registered\n");
+@@ -174,6 +333,7 @@ struct sweet_gpu_bo {
+ 	IOMemoryMap *umap;              /* own buffers: the client's mapping */
+ 	SweetSurface *surface;          /* imports */
+ 	uint64_t *pa;                   /* pages, for cache maintenance */
++	uint8_t *taken;                 /* client memory: pages whose modified bit was consumed */
+ 	uint32_t npages;
+ 	uint32_t last_seq;              /* last submit listing it */
+ 	bool panel;                     /* fixed scanout, no CPU mapping */
+@@ -483,6 +643,10 @@ SweetGPUUserClient::freeBo(struct sweet_gpu_bo *b)
+ 	}
+ 	OSSafeReleaseNULL(b->umap);
+ 	OSSafeReleaseNULL(b->tail);
++	if (b->taken != NULL) {
++		give_back_written(b->pa, b->taken, b->npages);
++		IOFreeData(b->taken, b->npages);
++	}
+ 	IOFreeData(b->pa, b->npages * sizeof(uint64_t));
+ 	if (b->surface != NULL) {
+ 		b->md->complete();
+@@ -590,7 +754,8 @@ SweetGPUUserClient::boImport(uint32_t id, uint64_t userVA, uint64_t *out)
+ 	}
+ 	uint32_t npages = (uint32_t)(size / PAGE_SIZE);
+ 	uint64_t *pa = (uint64_t *)IOMallocData(npages * sizeof(uint64_t));
+-	bool ok = pa != NULL;
++	uint8_t *taken = s->clientMemory ? (uint8_t *)IOMallocZeroData(npages) : NULL;
++	bool ok = pa != NULL && (taken != NULL || !s->clientMemory);
+ 	for (uint32_t p = 0; ok && p < npages; p++) {
+ 		IOByteCount seg = 0;
+ 		pa[p] = md->getPhysicalSegment((IOByteCount)p * PAGE_SIZE, &seg, kIOMemoryMapperNone);
+@@ -616,8 +781,12 @@ SweetGPUUserClient::boImport(uint32_t id, uint64_t userVA, uint64_t *out)
+ 		}
+ 		if (ok) {
+ 			/* lines left by the zero-fill or earlier CPU use; submits flush only written pages */
+-			if (pmap_valid_page((ppnum_t)(pa[p] >> PAGE_SHIFT))) {
+-				pmap_clear_modify((ppnum_t)(pa[p] >> PAGE_SHIFT));
++			ppnum_t pn = (ppnum_t)(pa[p] >> PAGE_SHIFT);
++			if (pmap_valid_page(pn)) {
++				if (taken != NULL && pmap_is_modified(pn)) {
++					taken[p] = 1;
++				}
++				clear_written(pn, false);
+ 			}
+ 			flush_dcache64((addr64_t)pa[p], PAGE_SIZE, TRUE);
+ 		}
+@@ -669,6 +838,10 @@ SweetGPUUserClient::boImport(uint32_t id, uint64_t userVA, uint64_t *out)
+ 		import_refused("import %u: no GPU address for %u pages", id, npages + tailPages);
+ 	}
+ 	if (gva == 0) {
++		if (taken != NULL) {
++			give_back_written(pa, taken, npages);
++			IOFreeData(taken, npages);
++		}
+ 		if (pa != NULL) {
+ 			IOFreeData(pa, npages * sizeof(uint64_t));
+ 		}
+@@ -678,7 +851,7 @@ SweetGPUUserClient::boImport(uint32_t id, uint64_t userVA, uint64_t *out)
+ 		return kIOReturnNoMemory;
+ 	}
+ 	md->retain();
+-	*b = (struct sweet_gpu_bo){ .iova = gva, .size = size, .md = md, .surface = s, .pa = pa, .npages = npages,
++	*b = (struct sweet_gpu_bo){ .iova = gva, .size = size, .md = md, .surface = s, .pa = pa, .taken = taken, .npages = npages,
+ 		                    .tail = tail, .tailBytes = tailBytes };
+ 	struct sweet_gpu_vm_label label = { SWEET_GPU_VM_SURFACE, handle, s->id, s->width, s->height, s->bytesPerRow, tailPages };
+ 	sweet_gpu_vm_label(gva, &label);
+@@ -798,12 +971,11 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut, struct
+ 			tstage = t;
+ 		}
+ 		/*
+-		 * CPU-cached: its CPU writes to memory, no stale lines over GPU
+-		 * writes. Only pages written since the last submit: flushing every
+-		 * page of every listed bo was ~1/4 of backboardd's CPU (0182g).
++		 * CPU-cached: its CPU writes to memory, no stale lines over GPU writes. Only pages
++		 * the CPU used since the last submit (flush_if_written, sagit_gpuff).
+ 		 */
+ 		for (uint32_t p = 0; p < b->npages; p++) {
+-			flush_if_written(b->pa[p]);
++			flush_if_written(b->pa[p], b->surface == NULL, b->taken != NULL ? &b->taken[p] : NULL);
+ 		}
+ 		if (s13) {
+ 			uint64_t t = sagit_s13_now();
+@@ -811,6 +983,7 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut, struct
+ 			tstage = t;
+ 		}
+ 	}
++	sagit_gpuff_stat[0]++;
+ 	uint32_t seq = 0;
+ 	int e;
+ 	if (s13) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index cb1759a..a81972b 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1044,6 +1044,31 @@ IOSurfaceRootUserClient::held(uint32_t id)
+ 	return s;
+ }
+ 
++extern int sagit_gpufftest;             /* SweetGPU.cpp */
++extern void sagit_gpuff_stress(IOMemoryDescriptor *md, bool after);
++
++/*
++ * The GPU wrote the surface: drop the clean lines the CPU still holds. By page and physical
++ * address, so client memory needs no kernel mapping. False: a page could not be resolved.
++ */
++static bool
++sweet_surface_drop_lines(SweetSurface *s)
++{
++	uint64_t len = s->memory->getLength();
++	for (uint64_t off = 0; off < len;) {
++		IOByteCount seg = 0;
++		addr64_t pa = s->memory->getPhysicalSegment((IOByteCount)off, &seg, kIOMemoryMapperNone);
++		if (pa == 0 || seg == 0) {
++			return false;
++		}
++		uint64_t n = MIN((uint64_t)seg, (uint64_t)PAGE_SIZE - (pa & PAGE_MASK));
++		n = MIN(n, len - off);
++		flush_dcache64(pa, (unsigned)n, TRUE);
++		off += n;
++	}
++	return true;
++}
++
+ extern "C" unsigned sagit_watch;
+ extern "C" void sagit_wait_mark(unsigned);
+ IOReturn
+@@ -1068,9 +1093,18 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+ 				flush_dcache64((addr64_t)va, (unsigned)s->memory->getLength(), FALSE);
+ 				__atomic_store_n(&s->cpuVisibleSeq, w, __ATOMIC_RELEASE);
+ 			}
++		} else if (!sagit_tl_enabled() && sagit_gpuff > 0 && !err && s->memory && !s->readOnly &&
++		    __atomic_load_n(&s->cpuVisibleSeq, __ATOMIC_ACQUIRE) != w) {
++			/* sagit_gpuff: a submit no longer drops the lines of every surface it lists */
++			if (sweet_surface_drop_lines(s)) {
++				__atomic_store_n(&s->cpuVisibleSeq, w, __ATOMIC_RELEASE);
++			}
+ 		}
+ 		sagit_tl_lock(mach_absolute_time() - started);
+ 	}
++	if (sagit_gpufftest == 2 && s->memory && !s->clientMemory) {
++		sagit_gpuff_stress(s->memory, false);
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	if (sagit_watch) { sagit_wait_mark(0); }
+@@ -1085,6 +1119,9 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	if (sagit_gpufftest == 2 && s->memory && !s->clientMemory) {
++		sagit_gpuff_stress(s->memory, true);
++	}
+ 	if (!((uintptr_t)options & kIOSurfaceLockReadOnly)) {
+ 		__atomic_store_n(&s->presentedSeq, 0u, __ATOMIC_RELEASE);
+ 	}
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 2cb6b7d..b2360c8 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -214,7 +214,7 @@ static const char *const sagit_safe_off[] = {
+ 	"sagit_vsync", "sagit_cpubw", "sagit_warm", "sagit_hapui",
+ 	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest",
+ 	"sagit_haptic", "sagit_haptic_ms", "sagit_wledtest", "sagit_burn",
+-	"sagit_gpuui", "sagit_mtltest", "sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
++	"sagit_gpuui", "sagit_mtltest", "sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_gpuff", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
+ 	"sagit_cpuclk", "sagit_cputab", "sagit_cputest", "sagit_scan", "sagit_usb", "sagit_hwdiag", "sagit_dispdiag",
+ 	"sweetboost", "sweetboostpwr", "sweetturbo", "sweetclk", "sweetclk_mhz", "sweetcbf_mhz", "sweetgpu", "sweetgpuclk",
+ 	"sweetddr", "sweetrpm", "sweetscan", "sweetfb_gpu", "sweetusb",
+-- 
+2.53.0
+
