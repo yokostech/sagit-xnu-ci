@@ -1,0 +1,54 @@
+From 87c4534c60e01821f3b4e075109968d937dbc9d0 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:24:05 +0100
+Subject: [PATCH] Wi-Fi: report signal limits so known networks rejoin
+
+---
+ bsd/dev/sagit_status.h  |  2 +-
+ bsd/dev/sailfish_wlan.c | 10 ++++++++++
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 7de937e..05781ba 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "nt0348"
++#define SAGIT_BUILD_TAG "nt0349"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 53948b7..ea7bed9 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -2832,6 +2832,7 @@ sailfish_wlan_output(mbuf_t m)
+ #define A80211_DRIVER_VERSION   43
+ #define A80211_SCAN_REQ_MULTI   86
+ #define A80211_CURRENT_NETWORK  103
++#define A80211_RSSI_BOUNDS      106
+ #define A80211_HW_CHANNELS      254
+ #define A80211_ASR_LEN          0x48c
+ #define WL_NOISE_DBM            (-95)
+@@ -3009,6 +3010,15 @@ wl_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
+ 			n = up ? 13 * 4 : 0;
+ 			err = up ? 0 : ENXIO;
+ 			break;
++		case A80211_RSSI_BOUNDS:                /* {version, min, max, weakest to join by itself}, dBm */
++			/* Unanswered, wifid keeps a relative scale (-19 to 65, 7): then every
++			 * known network is "Below minimum RSSI threshold" and none is rejoined.
++			 * -80 is the floor wifid itself puts into its scan requests. */
++			w[1] = (uint32_t)WL_NOISE_DBM;
++			w[2] = (uint32_t)-20;
++			w[3] = (uint32_t)-80;
++			n = 16;
++			break;
+ 		case A80211_POWER:                      /* {version, radios, state[4]} */
+ 			w[1] = 1;
+ 			w[2] = wl_power;
+-- 
+2.53.0
+
