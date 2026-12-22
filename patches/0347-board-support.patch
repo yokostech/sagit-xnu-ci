@@ -1,0 +1,227 @@
+From 8cd89e2f8dfdf9bf0f87562c7b75ba2ca478b58e Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:46:31 +0100
+Subject: [PATCH] Full clock votes before the modem starts, board files above
+ 0xff
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_rpm_clocks.h      | 38 +++++++++++++++++++++++++++++++
+ bsd/dev/sagit_status.h          |  2 +-
+ bsd/dev/sweet_rpm.c             | 40 +++++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/SagitModem.cpp | 40 +++++++++++----------------------
+ 4 files changed, 92 insertions(+), 28 deletions(-)
+ create mode 100644 bsd/dev/sagit_rpm_clocks.h
+
+diff --git a/bsd/dev/sagit_rpm_clocks.h b/bsd/dev/sagit_rpm_clocks.h
+new file mode 100644
+index 0000000..e900ce2
+--- /dev/null
++++ b/bsd/dev/sagit_rpm_clocks.h
+@@ -0,0 +1,38 @@
++/*
++ * The MSM8998's RPM clocks and the vote each one gets before clock scaling is switched on: everything at its maximum in
++ * both sets, so that nothing slows down at the moment the RPM starts to go by our votes. Resources, ids and keys as in
++ * clk-smd-rpm.c (msm8998_clks and its interconnect clocks) and clock-gcc-8998.c / msm-clocks-hwio-8998.h; the table in
++ * sweet_rpm.c is the MSM8996's (other buffers, and "Enab" for aggre1/2 and QDSS, which here take "KHz " and "STAT").
++ * QDSS is not a rate: key "STAT", an enumeration of which 4 is the highest state.
++ * Tested against both sources by persist-20261222/tests/test-rpm-clocks.py.
++ */
++#pragma once
++#define RPM_KHZ         0x007a484bu
++#define RPM_ENAB        0x62616e45u
++#define RPM_STAT        0x54415453u
++#define RPM_SWEN        0x6e657773u
++#define RPM_PCCB        0x62636370u
++#define RPM_CLK0        0x306b6c63u
++#define RPM_CLKA        0x616b6c63u
++#define RPM_MAX         0x7fffffffu
++static const struct { uint32_t type, id, key, value; } sagit_rpm_clocks[] = {
++	{RPM_CLK0, 0, RPM_ENAB, 1},                     /* XO */
++	{0x316b6c63u, 0, RPM_KHZ, RPM_MAX},             /* clk1: cnoc_periph */
++	{0x316b6c63u, 1, RPM_KHZ, RPM_MAX},             /* snoc */
++	{0x316b6c63u, 2, RPM_KHZ, RPM_MAX},             /* cnoc */
++	{0x326b6c63u, 0, RPM_KHZ, RPM_MAX},             /* clk2: bimc (memory) */
++	{0x69786d6du, 0, RPM_KHZ, RPM_MAX},             /* mmxi: mmssnoc_axi (display) */
++	{0x72676761u, 1, RPM_KHZ, RPM_MAX},             /* aggr: aggre1_noc */
++	{0x72676761u, 2, RPM_KHZ, RPM_MAX},             /* aggre2_noc (the radio's way to memory) */
++	{0x00617069u, 0, RPM_KHZ, RPM_MAX},             /* ipa */
++	{0x00006563u, 0, RPM_KHZ, RPM_MAX},             /* ce1 */
++	{RPM_CLK0, 1, RPM_STAT, 4},                     /* qdss */
++	{RPM_CLKA, 1, RPM_SWEN, 1}, {RPM_CLKA, 1, RPM_PCCB, 1},         /* ln_bb_clk1, its pin control */
++	{RPM_CLKA, 2, RPM_SWEN, 1}, {RPM_CLKA, 2, RPM_PCCB, 1},         /* ln_bb_clk2 */
++	{RPM_CLKA, 3, RPM_SWEN, 1}, {RPM_CLKA, 3, RPM_PCCB, 1},         /* ln_bb_clk3 */
++	{RPM_CLKA, 4, RPM_SWEN, 1}, {RPM_CLKA, 4, RPM_PCCB, 1},         /* rf_clk1 */
++	{RPM_CLKA, 5, RPM_SWEN, 1}, {RPM_CLKA, 5, RPM_PCCB, 1},         /* rf_clk2 (the radio chip's reference) */
++	{RPM_CLKA, 6, RPM_SWEN, 1}, {RPM_CLKA, 6, RPM_PCCB, 1},         /* rf_clk3 */
++	{RPM_CLKA, 11, RPM_SWEN, 1}, {RPM_CLKA, 12, RPM_SWEN, 1}, {RPM_CLKA, 13, RPM_SWEN, 1},  /* div_clk1..3 */
++};
++#define SAGIT_RPM_CLOCKS (sizeof(sagit_rpm_clocks) / sizeof(sagit_rpm_clocks[0]))
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 37f93d7..2272f95 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "nt0346"
++#define SAGIT_BUILD_TAG "nt0347"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_rpm.c b/bsd/dev/sweet_rpm.c
+index 08bd676..955356e 100644
+--- a/bsd/dev/sweet_rpm.c
++++ b/bsd/dev/sweet_rpm.c
+@@ -581,6 +581,42 @@ sweet_rpm_clk_scaling(void)
+ 	return ok;
+ }
+ 
++/*
++ * The same step for the MSM8998, before the modem starts (sagit_wifi >= 4 only). Stock always runs with clock scaling
++ * on; without it the RPM acks votes for its clocks and may ignore them. From then on the memory bus stays at its
++ * maximum: ddr_vote() below no longer lowers it. One refused vote: scaling stays off and the modem is not started.
++ */
++#include "sagit_rpm_clocks.h"
++static bool sagit_rpm_full;                             /* under sweet_rpm_lock */
++bool sweet_rpm_sagit_clocks(unsigned *refused);
++bool
++sweet_rpm_sagit_clocks(unsigned *refused)
++{
++	uint32_t on[2] = {RPM_ENAB, 1u};
++	unsigned bad = 0;
++	lck_mtx_lock(&sweet_rpm_lock);
++	bool ok = sagit_rpm_full;
++	if (!ok) {
++		for (unsigned i = 0; i < SAGIT_RPM_CLOCKS; i++) {
++			uint32_t v[2] = {sagit_rpm_clocks[i].key, sagit_rpm_clocks[i].value};
++			for (uint32_t set = 0; set < 2; set++) {        /* active, then sleep */
++				if (!rpm_request("clock", set, sagit_rpm_clocks[i].type, sagit_rpm_clocks[i].id, v, 1)) {
++					printf("SAGIT RPM: vote %u (%08x %u) refused in set %u\n", i, sagit_rpm_clocks[i].type,
++					    sagit_rpm_clocks[i].id, set);
++					bad++;
++				}
++			}
++		}
++		ok = bad == 0 && rpm_request("scaling sleep", 1, RPM_CLK0, 2, on, 1) &&
++		    rpm_request("scaling active", 0, RPM_CLK0, 2, on, 1);
++		sagit_rpm_full = ok;
++	}
++	lck_mtx_unlock(&sweet_rpm_lock);
++	*refused = bad;
++	printf("SAGIT RPM: %u clocks at maximum, %u votes refused, scaling %s\n", (unsigned)SAGIT_RPM_CLOCKS, bad, ok ? "on" : "off");
++	return ok;
++}
++
+ /*
+  * SAGIT (MSM8998) memory-bus votes (owner YES 2026-12-10/11 for the GPU, 2026-12-18 "build and ship"
+  * for the CPU side; both off by default). Xiaomi KGSL -> bw_vbif -> devbw, active set. IB is the DT
+@@ -692,6 +728,10 @@ ddr_vote(uint32_t ib)
+ 	uint32_t kv_bw[4] = {0x00007762u, 8u, (uint32_t)ab, (uint32_t)(ab >> 32)};
+ 	uint32_t kv_clk[3] = {0x007a484bu, 4u, (ib * 131072u + 999u) / 1000u};
+ 	lck_mtx_lock(&sweet_rpm_lock);
++	if (sagit_rpm_full) {                           /* the votes count now: leave the bus at its maximum */
++		lck_mtx_unlock(&sweet_rpm_lock);
++		return true;
++	}
+ 	bool ok = rpm_request_kv("bslv ebi", 0, 0x766c7362u, 0, kv_bw, 4);
+ 	if (ok || !ib) {
+ 		ok = rpm_request_kv("clk2 bimc", 0, 0x326b6c63u, 0, kv_clk, 3) && ok;
+diff --git a/iokit/Kernel/arm/SagitModem.cpp b/iokit/Kernel/arm/SagitModem.cpp
+index a102056..dd27753 100644
+--- a/iokit/Kernel/arm/SagitModem.cpp
++++ b/iokit/Kernel/arm/SagitModem.cpp
+@@ -869,6 +869,7 @@ m2(void)
+ 
+ /* M3: the MBA runs. */
+ extern "C" bool sweet_rpm_rail_level(uint32_t type, uint32_t level);
++extern "C" bool sweet_rpm_sagit_clocks(unsigned *refused);
+ static volatile uint32_t *q6, *rmb;
+ 
+ static inline uint32_t rd32(volatile uint32_t *b, uint32_t off) { return b[off / 4]; }
+@@ -919,7 +920,7 @@ m3(void)
+ 		LOG("M3: no usable mba.mbn (%u bytes)", mba.size);
+ 		return false;
+ 	}
+-	/* proxy votes (pil_q6v5_make_proxy_votes): CX, MX at turbo; XO and QDSS are already voted */
++	/* proxy votes (pil_q6v5_make_proxy_votes): CX, MX at turbo; XO and QDSS were voted with the other clocks */
+ 	bool cx = sweet_rpm_rail_level(0x78637772u, 0x180);    /* "rwcx" */
+ 	bool mx = sweet_rpm_rail_level(0x786d7772u, 0x180);    /* "rwmx" */
+ 	wr32(gcc, GCC_BRANCH_VOTE, rd32(gcc, GCC_BRANCH_VOTE) | (1u << 10));       /* boot ROM AHB */
+@@ -2794,9 +2795,7 @@ svc_summary(void)
+ }
+ 
+ extern "C" bool sweet_rpm_ldoa_load(unsigned ldo, uint32_t uv, uint32_t ma);
+-extern "C" bool sweet_rpm_clk(uint32_t type, uint32_t id, uint32_t khz);
+ extern "C" bool sweet_rpm_ldoa_off(unsigned ldo);
+-extern "C" bool sweet_rpm_kv_both(const char *what, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
+ static void w_rails(void);
+ 
+ /* ---------------------------------------------------------------- M7: WLFW (QMI 0x45) */
+@@ -3040,8 +3039,9 @@ w_start_bdf(void)
+ 	uint64_t sz = 0;
+ 	char bdf[24];
+ 	struct fat_file ff;
+-	snprintf(bdf, sizeof(bdf), "image/bdwlan.b%02x", w_board & 0xff);
+-	bool have = w_board != 0xff && fat_open_path(&modem_fs, bdf, &ff);
++	/* image/ holds bdwlan.bin, .b04 to .b0b and, for ids above 0xff, .102 to .108 (three digits, no "b") */
++	snprintf(bdf, sizeof(bdf), w_board > 0xff ? "image/bdwlan.%03x" : "image/bdwlan.b%02x", w_board & 0xfff);
++	bool have = w_board != 0xff && w_board <= 0xfff && fat_open_path(&modem_fs, bdf, &ff);
+ 	if (!have) {
+ 		strlcpy(bdf, "image/bdwlan.bin", sizeof(bdf));
+ 		have = fat_open_path(&modem_fs, bdf, &ff);
+@@ -3062,7 +3062,7 @@ w_start_bdf(void)
+ 	w_bdf_len = (uint32_t)sz;
+ 	w_bdf_off = 0;
+ 	w_bdf_seg = 0;
+-	LOG("M7: t=%u ms: board data bdwlan.bin (board_id %#x), %u bytes: downloading", g_ms, w_board, w_bdf_len);
++	LOG("M7: t=%u ms: board data for board_id %#x, %u bytes: downloading", g_ms, w_board, w_bdf_len);
+ 	w_bdf_segment();
+ }
+ 
+@@ -3430,27 +3430,7 @@ w_rails(void)
+ {
+ 	bool l5 = sweet_rpm_ldoa_load(5, 800000, 100), l7 = sweet_rpm_ldoa_load(7, 1800000, 100);
+ 	bool l17 = sweet_rpm_ldoa_load(17, 1304000, 100), l25 = sweet_rpm_ldoa_load(25, 3104000, 100);        /* sagit: 3.104 to 3.312 V */
+-	/*
+-	 * 0287: the IPA core clock (RPM "ipa" 0, clk_ipa_clk, the qcom,ipa node's core_clk). Boots 116-118:
+-	 * 9.5 s after mission the modem dies on DOG_HB task starvation, with or without our CE/HTC/WMI;
+-	 * Android has IPA up (ipa3, WDI2 for the WLAN) long before; a modem task stalled on an unclocked
+-	 * IPA would look like this. 150 MHz is ipa3's nominal rate.
+-	 */
+-	/*
+-	 * 0296: the QDSS (debug subsystem) clock and RF_CLK2, again, now that RPM clock scaling is on. The
+-	 * handoff voted them before scaling was enabled, and the RPM drops votes from before then (DDR
+-	 * ignored an acked rate vote, sweet_rpm.c). On mainline msm8998 the WLAN firmware crashes ~10 s
+-	 * after loading unless QDSS stays on (diag-router keeps it on; Bjorn Andersson's fix puts
+-	 * RPM_SMD_QDSS_CLK and RPM_SMD_RF_CLK2_PIN in the wifi node), the same 9.5 s after mission as
+-	 * boots 116-127; flame lesson 6 too.
+-	 */
+-	bool qdss = sweet_rpm_kv_both("QDSS on", 0x306b6c63u, 1, 0x62616e45u, 1);                 /* clk0 1 Enab */
+-	bool rf2 = sweet_rpm_kv_both("RF_CLK2 on", 0x616b6c63u, 5, 0x6e657773u, 1);               /* clka 5 swen */
+-	bool rf2p = sweet_rpm_kv_both("RF_CLK2_PIN on", 0x616b6c63u, 5, 0x62636370u, 1);          /* clka 5 pccb */
+-	LOG("M7: QDSS clock %s, RF_CLK2 %s, RF_CLK2_PIN %s (after clock scaling)", qdss ? "on" : "FAILED",
+-	    rf2 ? "on" : "FAILED", rf2p ? "on" : "FAILED");
+-	bool ipa = sweet_rpm_clk(0x617069u, 0, 150000);
+-	LOG("M7: IPA core clock 150 MHz %s", ipa ? "ok" : "FAILED");
++	/* the clocks (QDSS, RF_CLK2 and its pin control, IPA among them): sweet_rpm_sagit_clocks(), called before */
+ 	LOG("M7: WLAN rails (100 mA each) L5 0.8 V %s, L7 1.8 V %s, L17 1.304 V %s, L25 3.104 V %s", l5 ? "ok" : "FAILED",
+ 	    l7 ? "ok" : "FAILED", l17 ? "ok" : "FAILED", l25 ? "ok" : "FAILED");
+ }
+@@ -5259,6 +5239,12 @@ modem_thread(void *arg, wait_result_t wr __unused)
+ 		mt_step = "STOPPED at 2";
+ 		return;
+ 	}
++	unsigned refused = 0;
++	if (level >= 4 && !sweet_rpm_sagit_clocks(&refused)) {
++		LOG("M3: %u clock votes refused: the modem is not started", refused);
++		mt_step = "STOPPED at clocks";
++		return;
++	}
+ 	if (m7_on) {
+ 		w_rails();                              /* before the modem boots (flame lesson 6) */
+ 	}
+-- 
+2.53.0
+
