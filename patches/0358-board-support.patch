@@ -1,0 +1,106 @@
+From fa3610d34485126d27c69c6f8066575038bcd94a Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:15:27 +0100
+Subject: [PATCH] sagit: a method call that read a half-written cache entry is
+ repeated instead of killing the app
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h   |  2 +-
+ osfmk/arm64/sagit_objc.h | 28 ++++++++++++++++++++++++++++
+ osfmk/arm64/sleh.c       | 24 ++++++++++++++++++++++++
+ 3 files changed, 53 insertions(+), 1 deletion(-)
+ create mode 100644 osfmk/arm64/sagit_objc.h
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 61a4089..3060c5b 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "au0357"
++#define SAGIT_BUILD_TAG "au0358"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/osfmk/arm64/sagit_objc.h b/osfmk/arm64/sagit_objc.h
+new file mode 100644
+index 0000000..37e40dc
+--- /dev/null
++++ b/osfmk/arm64/sagit_objc.h
+@@ -0,0 +1,28 @@
++/*
++ * SAGIT: a method call of iOS that read a half-written cache entry.
++ *
++ * objc_msgSend looks a method up with one "ldp x17, x9, [x13], #-16" (code address xor class, name) and jumps with
++ * "eor x17, x17, x16; br x17", x16 being the class. The writer stores both halves with one stp. Apple's CPUs keep such
++ * an aligned pair together. ARMv8.0, which the MSM8998 has, promises that for each half only. A reader that sees the new
++ * name and still the old address, 0, jumps to 0 xor class: to the class object itself, which is no code, and the app
++ * dies with SIGBUS. (Seen in the VM twice: SpringBoard on LSApplicationProxy, geod. On the phone never recorded.)
++ *
++ * The registers at that fault leave no doubt. The entry is complete by then: read it again and go where the call was to
++ * go. Returns the address, or 0 = not this case, or the entry is still empty.
++ */
++#ifndef SAGIT_OBJC_H
++#define SAGIT_OBJC_H
++static uint64_t
++sagit_objc_retry(const uint64_t x[29], uint64_t pc, uint64_t far, int (*read8)(uint64_t from, uint64_t *to))
++{
++	uint64_t pair[2], to;
++	if (pc == 0 || pc != far || pc != x[17] || pc != x[16] || x[9] != x[1] || x[1] == 0 || (pc & 7) != 0 || (x[13] & 15) != 0) {
++		return 0;
++	}
++	if (read8(x[13] + 16, &pair[0]) != 0 || read8(x[13] + 24, &pair[1]) != 0 || pair[1] != x[1] || pair[0] == 0) {
++		return 0;
++	}
++	to = pair[0] ^ x[16];
++	return (to & 3) == 0 && to != pc ? to : 0;
++}
++#endif
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index de0e1c2..66754c5 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1353,6 +1353,15 @@ handle_sw_step_debug(arm_saved_state_t *state)
+ 	__builtin_unreachable();
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sagit_objc.h"
++static int
++sagit_objc_read8(uint64_t from, uint64_t *to)
++{
++	return copyin((user_addr_t)from, (char *)to, sizeof(*to));
++}
++#endif
++
+ static void
+ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr,
+     fault_status_t fault_code, vm_prot_t fault_type, expected_fault_handler_t expected_fault_handler)
+@@ -1417,6 +1426,21 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
+ 			panic("vm_fault() KERN_FAILURE from user fault on thread %p", thread);
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if ((fault_type & VM_PROT_EXECUTE) && is_saved_state64(state)) {
++			uint64_t to = sagit_objc_retry(saved_state64(state)->x, get_saved_state_pc(state), fault_addr, sagit_objc_read8);
++			if (to != 0) {
++				static unsigned times;
++				unsigned n = os_atomic_inc(&times, relaxed);
++				if (n <= 20) {
++					printf("SAGIT OBJC: half-written method entry, call repeated (%u)\n", n);
++				}
++				saved_state64(state)->x[17] = to;
++				set_saved_state_pc(state, to);
++				return;
++			}
++		}
++#endif
+ 		codes[0] = result;
+ 	} else if (is_alignment_fault(fault_code)) {
+ 		kern_return_t vmfkr = KERN_SUCCESS;
+-- 
+2.53.0
+
