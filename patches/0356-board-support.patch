@@ -1,0 +1,68 @@
+From 558b20264cf4be823eb2413491f71004cf8f42f4 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:48:38 +0100
+Subject: [PATCH] sagit: the key block answers where the ring/silent switch
+ stands (ring)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h            |  2 +-
+ iokit/Kernel/arm/hid/SweetHID.cpp | 22 ++++++++++++++++++++++
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 848d1af..630b229 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "au0355"
++#define SAGIT_BUILD_TAG "au0356"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 9610ba2..75e7a79 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -340,6 +340,7 @@ class SweetHIDButtons : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDButtons);
+ public:
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
+ 	void key(UInt32 usage, bool down);
+ protected:
+ 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Telephony; }
+@@ -411,6 +412,27 @@ SweetHIDButtons::start(IOService *provider)
+ 	return true;
+ }
+ 
++/*
++ * iOS asks the key block where the ring/silent switch stands: backboardd at its start (-[BKButtonHIDEventProcessor
++ * initWithContext:], a keyboard event of page 11, usage 46). Without an answer it takes "silent", and keyboard clicks,
++ * alerts and ringtones make no sound. The Mi 6 has no such switch: always "ring".
++ */
++IOHIDEvent *
++SweetHIDButtons::copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options)
++{
++	if (type == kIOHIDEventTypeKeyboard && matching != NULL && matching->getType() == kIOHIDEventTypeKeyboard &&
++	    matching->getIntegerValue(kIOHIDEventFieldKeyboardUsagePage) == kHIDPage_Telephony &&
++	    matching->getIntegerValue(kIOHIDEventFieldKeyboardUsage) == kHIDUsage_Tfon_Ring) {
++		IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Telephony, kHIDUsage_Tfon_Ring, true);
++		if (event != NULL) {
++			event->setSenderID(getRegistryEntryID());
++		}
++		IOLog("SWEET HID: asked for the ring/silent switch: ring\n");
++		return event;
++	}
++	return IOHIDEventService::copyEvent(type, matching, options);
++}
++
+ void
+ SweetHIDButtons::key(UInt32 usage, bool down)
+ {
+-- 
+2.53.0
+
