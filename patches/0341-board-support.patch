@@ -1,0 +1,46 @@
+From c94804b58f07ee962abe47cc9e34f0093a2fe949 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:50:18 +0100
+Subject: [PATCH] Report the largest transfer of the second volume
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h | 2 +-
+ bsd/dev/sweet_ufs.c    | 8 ++++++++
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 1fe3f60..7f56d6d 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "nt0336"
++#define SAGIT_BUILD_TAG "nt0341"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index a4f36b1..06fac37 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1012,6 +1012,14 @@ sweet_ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 			*f = sd.open;
+ 			return 0;
+ 		}
++		if (cmd == DKIOCGETMAXBLOCKCOUNTWRITE) {        /* its own limit, not the root's */
++			*o = BOUNCE_SIZE / sd.secsize;
++			return 0;
++		}
++		if (cmd == DKIOCGETMAXBYTECOUNTREAD || cmd == DKIOCGETMAXBYTECOUNTWRITE) {
++			*o = BOUNCE_SIZE;       /* newfs_hfs gives up without an answer */
++			return 0;
++		}
+ 		if (cmd == DKIOCSYNCHRONIZE || cmd == DKIOCSYNCHRONIZECACHE) {
+ 			lck_mtx_lock(&sweet_ufs_lock);
+ 			int error = sd_sync();
+-- 
+2.53.0
+
