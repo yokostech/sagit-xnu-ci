@@ -1,0 +1,50 @@
+From eaebb321b41292085c2f685c96f1d6ba3ad8f87d Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:08:05 +0100
+Subject: [PATCH] sagit: the strip's sound row stands on both sides of the Home
+ button
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h | 2 +-
+ bsd/dev/sagit_strip.h  | 6 +++---
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 1239a9b..7ed661d 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "au0359"
++#define SAGIT_BUILD_TAG "au0360"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sagit_strip.h b/bsd/dev/sagit_strip.h
+index 85166f0..1f444c3 100644
+--- a/bsd/dev/sagit_strip.h
++++ b/bsd/dev/sagit_strip.h
+@@ -1,6 +1,6 @@
+ /*
+- * SAGIT: the strip's second row for sound and the vibration motor. The strip's own Home button covers columns 33 to 54 of
+- * 88 (12 pixels each), so a message has 33 columns left of it and 33 right of it.
++ * SAGIT: the strip's second row for sound and the vibration motor. The drawing jumps over the strip's own
++ * Home button by itself (SagitPanel.h, scan_strip): characters 0 to 32 stand left of it, 33 to 66 right of it.
+  * tests/test-strip.py runs this on the PC.
+  */
+ #ifndef SAGIT_STRIP_H
+@@ -8,7 +8,7 @@
+ static void
+ sagit_strip_put(char *row, size_t size, const char *left, const char *right)
+ {
+-	snprintf(row, size, "%-33.33s%22s%.33s", left, "", right);
++	snprintf(row, size, "%-33.33s%.33s", left, right);
+ }
+ 
+ /* sound: 0 nothing, 1 ready, 2 playing, 3 starting or not working. Returns whether it wrote the row. */
+-- 
+2.53.0
+
