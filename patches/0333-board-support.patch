@@ -1,0 +1,33 @@
+From 006ea6fcf79120060c01f19ed5a41097264ce40b Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:39:21 +0100
+Subject: [PATCH] Shorten supply report rows
+
+---
+ bsd/dev/sweet_gpu.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 95f5dff..7873c7b 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -3336,10 +3336,13 @@ sagit_s13_lines(char *a, size_t asz, char *b, size_t bsz)
+ 	uint64_t av_book = n ? (sum_book + n * 500) / (n * 1000) : 0;
+ 	uint64_t wmean = wn ? (sum_wait + wn * 50000) / (wn * 100000) : 0;
+ 	uint64_t wmax = (max_wait + 50000) / 100000;
+-	snprintf(a, asz, "S13 %llu/s e%llu f%llu.%llu ib%llu.%llu bo%llu.%llu | call %llu/%llu/%llu cpu %llu/%llu/%llu",
+-	    rate, dfail, f10 / 10, f10 % 10, ib10 / 10, ib10 % 10, bo10 / 10, bo10 % 10,
++	/* At most 67 columns (the overlay cuts the rest): calls/s, errors, calls per frame, IBs and buffers
++	 * per call | call time p50/p95/max, CPU p50/p95/max in us. */
++	snprintf(a, asz, "S13 %llu/s e%llu f%llu.%llu i%llu.%llu b%llu | %llu/%llu/%llu c%llu/%llu/%llu",
++	    rate, dfail, f10 / 10, f10 % 10, ib10 / 10, ib10 % 10, (bo10 + 5) / 10,
+ 	    el50, el95, elmx, cp50, cp95, cpmx);
+-	snprintf(b, bsz, "S13 dsc%llu val%llu cac%llu kvl%llu rng%llu emt%llu don%llu bk%llu | wt%llu/s %llu.%llu/%llu.%llums",
++	/* us per call: descriptor, validation, cache, kernel validation, ring, emit, fence, books | waits */
++	snprintf(b, bsz, "S13 d%llu v%llu c%llu k%llu r%llu e%llu f%llu b%llu | w%llu/s %llu.%llu/%llu.%llums",
+ 	    av_desc, av_val, av_cache, av_kval, av_ring, av_emit, av_done, av_book,
+ 	    wrate, wmean / 10, wmean % 10, wmax / 10, wmax % 10);
+ 	last_at = now;
+-- 
+2.53.0
+

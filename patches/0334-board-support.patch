@@ -1,0 +1,554 @@
+From 475e12f3ee1fcc0fddb94c4a18a3efe5d983d54a Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:59:24 +0100
+Subject: [PATCH] Add an optional second volume, off by default
+
+---
+ bsd/dev/sagit_data.h        | 233 ++++++++++++++++++++++++++++++++++++
+ bsd/dev/sagit_data_config.h |  10 ++
+ bsd/dev/sweet_ufs.c         | 131 ++++++++++++++++++--
+ bsd/kern/kern_exec.c        |  10 ++
+ pexpert/gen/bootargs.c      |   2 +-
+ 5 files changed, 375 insertions(+), 11 deletions(-)
+ create mode 100644 bsd/dev/sagit_data.h
+ create mode 100644 bsd/dev/sagit_data_config.h
+
+diff --git a/bsd/dev/sagit_data.h b/bsd/dev/sagit_data.h
+new file mode 100644
+index 0000000..65d0cbc
+--- /dev/null
++++ b/bsd/dev/sagit_data.h
+@@ -0,0 +1,233 @@
++/*
++ * SAGIT data volume (boot-arg sagit_data): a second disk, /dev/sagitdata, in
++ * the part of userdata behind the root volume. /private/var lives there, as
++ * on a stock device where system and data are separate volumes. The root
++ * keeps its RAM layer and is never written.
++ *
++ *   0  off (default): no device, nothing can be written
++ *   1  mount the volume when it is complete, never create one
++ *   2  create it when there is none, then mount
++ *   3  erase it, create it again, then mount
++ * The kernel only offers the disk and the mode. /usr/libexec/sagit-data does
++ * the rest with newfs_hfs, fsck_hfs and mount_hfs before launchd starts.
++ *
++ * Writes: only WRITE(10) inside [sd.first, sd.end) and SYNCHRONIZE CACHE, and
++ * only while sd.open. Checked twice, here and in the request the controller
++ * is about to fetch (sagit_ufs_gate). A failed write shuts the disk until
++ * the next start.
++ *
++ * Included by sweet_ufs.c only. Part of the XNU port. APSL 2.0 like that file.
++ */
++
++#define SD_PART_FIRST   0x29c000ull             /* userdata as measured on the handset */
++#define SD_PART_BLOCKS  0xaa20ebull
++#define SD_LABEL        0x67ffffull             /* partition block of the label, right before the volume */
++#define SD_BLOCKS       0x200000ull             /* 8 GiB */
++#define SD_MAGIC        "SAGIT DATA LABEL"
++
++struct sd_label {
++	char magic[16];
++	uint32_t version, starts;
++	uint64_t first, blocks;                 /* the volume, partition blocks */
++	uint32_t crc;                           /* crc32 of everything before it */
++};
++
++static int
++sd_write(uint64_t lba, uint32_t count)
++{
++	if (!sd.open || su.writable || su.lun != 0 || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
++	    lba < sd.first || lba >= sd.end || count > sd.end - lba || lba + count - 1 > UINT32_MAX) {
++		printf("SAGIT DATA: refusing write of %u blocks at 0x%llx\n", count, lba);
++		return EPERM;
++	}
++	uint8_t cdb[10] = {
++		0x2a, 0,
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(count >> 8), (uint8_t)count, 0
++	};
++	int error = ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, true);
++	sd.writes++;
++	sd.blocks += count;
++	if (error) {
++		sd.open = false;
++		sd.errors++;
++		printf("SAGIT DATA: write failed (%d), no more writes until the next start\n", error);
++	}
++	return error;
++}
++
++static int
++sd_sync(void)
++{
++	if (!sd.open) {
++		return sd.errors ? EIO : 0;
++	}
++	int error = ufs_sync_cache();
++	sd.syncs++;
++	if (error) {
++		sd.open = false;
++		sd.errors++;
++		printf("SAGIT DATA: flush failed (%d), no more writes until the next start\n", error);
++	}
++	return error;
++}
++
++/* Every start writes and reads back the label, before anything can be mounted. */
++static bool
++sd_label_test(void)
++{
++	uint8_t *b = (uint8_t *)(su.dma + DMA_BOUNCE);
++	struct sd_label l;
++
++	if (ufs_read_blocks(sd.first, 1) != 0) {
++		return false;
++	}
++	memcpy(&l, b, sizeof(l));
++	bool known = memcmp(l.magic, SD_MAGIC, sizeof(l.magic)) == 0 &&
++	    l.crc == crc32(0, &l, offsetof(struct sd_label, crc));
++	if (known && (l.version != 1 || l.first != SD_LABEL + 1 || l.blocks != SD_BLOCKS)) {
++		printf("SAGIT DATA: the label describes another volume, left alone\n");
++		return false;
++	}
++	uint32_t starts = known ? l.starts + 1 : 1;
++	if (!known && sd.mode == 1) {
++		printf("SAGIT DATA: no volume yet (sagit_data=2 creates one)\n");
++		return false;
++	}
++	bzero(&l, sizeof(l));
++	memcpy(l.magic, SD_MAGIC, sizeof(l.magic));
++	l.version = 1;
++	l.starts = starts;
++	l.first = SD_LABEL + 1;
++	l.blocks = SD_BLOCKS;
++	l.crc = crc32(0, &l, offsetof(struct sd_label, crc));
++	bzero(b, UFS_BLOCK);
++	memcpy(b, &l, sizeof(l));
++	sd.open = true;
++	if (sd_write(sd.first, 1) != 0 || sd_sync() != 0) {
++		return false;
++	}
++	bzero(b, UFS_BLOCK);
++	if (ufs_read_blocks(sd.first, 1) != 0 || memcmp(b, &l, sizeof(l)) != 0) {
++		sd.open = false;
++		printf("SAGIT DATA: the write test read something else back\n");
++		return false;
++	}
++	printf("SAGIT DATA: write test passed, start %u of this volume\n", starts);
++	return true;
++}
++
++/* All or nothing. Called once, before su.ready. */
++static void
++sagit_data_init(const char *want)
++{
++	unsigned mode = 0;
++
++	(void)PE_parse_boot_argn("sagit_data", &mode, sizeof(mode));
++	if (mode == 0 || mode > 3) {
++		return;
++	}
++	sd.mode = mode;
++	sd.secsize = DEV_BSIZE;
++	const char *why = NULL;
++	lck_mtx_lock(&sweet_ufs_lock);
++	if (!su.ram || su.writable || su.lun != 0 || strcmp(want, "userdata") != 0) {
++		why = "needs ufsram and the userdata root on LUN 0";
++	} else if (su.first_block != SD_PART_FIRST || su.nblocks != SD_PART_BLOCKS) {
++		why = "the partition is not the one that was measured";
++	} else if (sagit_ufs_check_gpt() != 0) {
++		why = "the partition table does not check out";
++	} else if (ufs_read_blocks(su.first_block, 1) != 0) {
++		why = "cannot read the root's volume header";
++	} else {
++		const uint8_t *vh = (const uint8_t *)(su.dma + DMA_BOUNCE) + 1024;
++		uint32_t sig = (uint32_t)vh[0] << 8 | vh[1];
++		uint32_t bsz = (uint32_t)vh[40] << 24 | (uint32_t)vh[41] << 16 | (uint32_t)vh[42] << 8 | vh[43];
++		uint32_t total = (uint32_t)vh[44] << 24 | (uint32_t)vh[45] << 16 | (uint32_t)vh[46] << 8 | vh[47];
++		if ((sig != 0x482b && sig != 0x4858) || bsz != UFS_BLOCK || total == 0 || total > SD_LABEL) {
++			why = "the root volume does not end before the data volume";
++		}
++	}
++	if (!why) {
++		sd.first = su.first_block + SD_LABEL;
++		sd.end = sd.first + 1 + SD_BLOCKS;
++		if (sd.end > su.first_block + su.nblocks || !sd_label_test()) {
++			why = "not opened";
++		}
++	}
++	if (why) {
++		sd.open = false;
++		sd.mode = 0;
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	if (why) {
++		printf("SAGIT DATA: OFF, %s. This start keeps changes in RAM only\n", why);
++		return;
++	}
++	devfs_make_node(makedev(su.bmajor, 1), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "sagitdata");
++	devfs_make_node(makedev(su.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rsagitdata");
++	printf("SAGIT DATA: mode %u, %llu MiB at partition block 0x%llx\n", mode, SD_BLOCKS >> 8, SD_LABEL + 1);
++}
++
++static void
++sd_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * sd.secsize, bytes = SD_BLOCKS * UFS_BLOCK;
++	uint32_t count = buf_count(bp);
++	bool rd = buf_flags(bp) & B_READ;
++
++	buf_setresid(bp, count);
++	if (sd.mode == 0 || (!rd && !sd.open)) {
++		error = sd.mode == 0 ? ENXIO : EIO;
++	} else if (off > bytes || count > bytes - off) {
++		error = EINVAL;
++	} else if (count != 0 && buf_map(bp, &vaddr)) {
++		error = EIO;
++	}
++	if (error || count == 0) {
++		goto done;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	for (uint32_t at = 0; at < count && !error;) {
++		uint64_t pos = off + at, lba = sd.first + 1 + pos / UFS_BLOCK;
++		uint32_t skip = (uint32_t)(pos % UFS_BLOCK), n = MIN(count - at, BOUNCE_SIZE - skip);
++		uint32_t blocks = (skip + n + UFS_BLOCK - 1) / UFS_BLOCK;
++		uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
++		if (rd || skip || (n % UFS_BLOCK)) {
++			error = ufs_read_blocks(lba, blocks);
++		}
++		if (error) {
++			break;
++		}
++		if (rd) {
++			memcpy(vaddr + at, bounce + skip, n);
++		} else {
++			memcpy(bounce + skip, vaddr + at, n);
++			error = sd_write(lba, blocks);
++		}
++		if (!error) {
++			at += n;
++			buf_setresid(bp, count - at);
++		}
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	buf_unmap(bp);
++done:
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++/* /usr/libexec/sagit-data asks what it is allowed to do. */
++#define SAGITDATAMODE   _IOR('S', 77, uint32_t)
++
++/* kern_exec.c: whether to start /usr/libexec/sagit-start before launchd. */
++bool sagit_data_wanted(void);
++bool
++sagit_data_wanted(void)
++{
++	return sd.mode != 0;
++}
+diff --git a/bsd/dev/sagit_data_config.h b/bsd/dev/sagit_data_config.h
+new file mode 100644
+index 0000000..932cf5d
+--- /dev/null
++++ b/bsd/dev/sagit_data_config.h
+@@ -0,0 +1,10 @@
++/*
++ * SAGIT data volume switch. At 0 no code that can send a WRITE to the UFS
++ * device is compiled in. At 1 the code exists, but stays shut unless
++ * sagit_data=1..3 is given and every check in sagit_data_init() passed.
++ *
++ * Part of the XNU port. APSL 2.0 as the files that include it.
++ */
++#ifndef SAGIT_DATA_VOLUME
++#define SAGIT_DATA_VOLUME 1
++#endif
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 04841ed..4d26e9f 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -49,6 +49,7 @@
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
++#include "sagit_data_config.h"
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+@@ -139,6 +140,37 @@ static struct {
+ 	uint64_t ram_dropped;
+ } su;
+ 
++#if SAGIT_DATA_VOLUME
++/* sagit_data.h: the only writable window, open only after all checks passed */
++static struct {
++	bool open;
++	unsigned mode;                          /* boot-arg sagit_data, 0 after a refusal */
++	uint32_t secsize, errors;
++	uint64_t first, end;                    /* absolute 4 KiB blocks, label included */
++	uint64_t writes, blocks, syncs;
++} sd;
++
++/* The request as the controller will read it: SYNCHRONIZE CACHE, or WRITE(10) inside the window. */
++static bool
++sd_gate_ok(const uint8_t *cdb, uint32_t dir, uint32_t flags, uint32_t len, uint64_t first, uint64_t end)
++{
++	if (cdb[0] == 0x35) {
++		for (int i = 1; i < 10; i++) {
++			if (cdb[i]) {
++				return false;
++			}
++		}
++		return flags == 0 && dir == 0 && len == 0;
++	}
++	if (cdb[0] != 0x2a || cdb[1] || cdb[6] || cdb[9] || flags != 0x20 || dir != 1) {
++		return false;
++	}
++	uint64_t lba = (uint64_t)cdb[2] << 24 | (uint64_t)cdb[3] << 16 | (uint64_t)cdb[4] << 8 | cdb[5];
++	uint32_t n = (uint32_t)cdb[7] << 8 | cdb[8];
++	return n != 0 && n <= BOUNCE_SIZE / UFS_BLOCK && len == n * UFS_BLOCK && lba >= first && lba < end && n <= end - lba;
++}
++#endif
++
+ static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
+ static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
+ 
+@@ -185,6 +217,20 @@ sagit_ufs_gate(void)
+ 	    (flags != 0x00 && flags != 0x40) || (dir != 0 && dir != 2) ||
+ 	    (dw0 >> 28) != 1 || utrd->ucdba != (uint32_t)ucd_pa ||
+ 	    utrd->ucdbau != (uint32_t)(ucd_pa >> 32)) {
++#if SAGIT_DATA_VOLUME
++		if (sd.open && type == 0x01 && (dw0 >> 28) == 1 && utrd->ucdba == (uint32_t)ucd_pa &&
++		    utrd->ucdbau == (uint32_t)(ucd_pa >> 32) && ucd->cmd[2] == 0 && su.lun == 0) {
++			uint8_t cdb[10];
++			for (int i = 0; i < 10; i++) {
++				cdb[i] = ucd->cmd[16 + i];
++			}
++			uint32_t len = (uint32_t)ucd->cmd[12] << 24 | (uint32_t)ucd->cmd[13] << 16 |
++			    (uint32_t)ucd->cmd[14] << 8 | ucd->cmd[15];
++			if (sd_gate_ok(cdb, dir, flags, len, sd.first, sd.end)) {
++				return true;
++			}
++		}
++#endif
+ 		printf("SWEET UFS: WRITE BLOCK refused op 0x%02x type 0x%02x flags 0x%02x dir %u, not sent\n",
+ 		    op, type, flags, dir);
+ 		return false;
+@@ -804,6 +850,16 @@ sagit_ram_init(void)
+ }
+ 
+ #include "sagit_state.h"
++#if SAGIT_DATA_VOLUME
++#include "sagit_data.h"
++#else
++bool sagit_data_wanted(void);
++bool
++sagit_data_wanted(void)
++{
++	return false;
++}
++#endif
+ 
+ static inline bool
+ sagit_ufs_accepts_writes(void)
+@@ -814,9 +870,18 @@ sagit_ufs_accepts_writes(void)
+ static int
+ sweet_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+ {
+-	if (!su.ready) {
++	if (!su.ready || minor(dev) > 1) {
+ 		return ENXIO;
+ 	}
++#if SAGIT_DATA_VOLUME
++	if (minor(dev) == 1) {
++		return sd.mode == 0 ? ENXIO : (flags & FWRITE) && !sd.open ? EROFS : 0;
++	}
++#else
++	if (minor(dev) != 0) {
++		return ENXIO;
++	}
++#endif
+ 	return ((flags & FWRITE) && !sagit_ufs_accepts_writes()) ? EROFS : 0;
+ }
+ 
+@@ -829,6 +894,12 @@ sweet_ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __
+ static void
+ sweet_ufs_strategy(buf_t bp)
+ {
++#if SAGIT_DATA_VOLUME
++	if (minor(buf_device(bp)) == 1) {
++		sd_strategy(bp);
++		return;
++	}
++#endif
+ 	int error = 0;
+ 	caddr_t vaddr = NULL;
+ 	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
+@@ -916,15 +987,37 @@ done:
+ }
+ 
+ static int
+-sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++sweet_ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+     __unused struct proc *p, int is_char)
+ {
+ 	uint32_t *f = (uint32_t *)data;
+ 	uint64_t *o = (uint64_t *)data;
+-
++	uint32_t *secsize = &su.secsize;        /* each volume mounts with its own */
++	uint64_t nblocks = su.nblocks;
++
++#if SAGIT_DATA_VOLUME
++	if (minor(dev) == 1) {
++		secsize = &sd.secsize;
++		nblocks = SD_BLOCKS;
++		if (cmd == SAGITDATAMODE) {
++			*f = sd.mode;
++			return 0;
++		}
++		if (cmd == DKIOCISWRITABLE) {
++			*f = sd.open;
++			return 0;
++		}
++		if (cmd == DKIOCSYNCHRONIZE || cmd == DKIOCSYNCHRONIZECACHE) {
++			lck_mtx_lock(&sweet_ufs_lock);
++			int error = sd_sync();
++			lck_mtx_unlock(&sweet_ufs_lock);
++			return error;
++		}
++	}
++#endif
+ 	switch (cmd) {
+ 	case DKIOCGETBLOCKSIZE:
+-		*f = su.secsize;
++		*f = *secsize;
+ 		return 0;
+ 	case DKIOCSETBLOCKSIZE:
+ 		if (is_char) {
+@@ -933,13 +1026,13 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		if (*f < DEV_BSIZE || *f > UFS_BLOCK || (*f & (*f - 1))) {
+ 			return EINVAL;
+ 		}
+-		su.secsize = *f;
++		*secsize = *f;
+ 		return 0;
+ 	case DKIOCGETPHYSICALBLOCKSIZE:
+ 		*f = UFS_BLOCK;
+ 		return 0;
+ 	case DKIOCGETBLOCKCOUNT:
+-		*o = su.nblocks * UFS_BLOCK / su.secsize;
++		*o = nblocks * UFS_BLOCK / *secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+ 		*f = sagit_ufs_accepts_writes();
+@@ -970,10 +1063,10 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		return error;
+ 	}
+ 	case DKIOCGETMAXBLOCKCOUNTREAD:
+-		*o = BOUNCE_SIZE / su.secsize;
++		*o = BOUNCE_SIZE / *secsize;
+ 		return 0;
+ 	case DKIOCGETMAXBLOCKCOUNTWRITE:
+-		*o = sagit_ufs_accepts_writes() ? BOUNCE_SIZE / su.secsize : 0;
++		*o = sagit_ufs_accepts_writes() ? BOUNCE_SIZE / *secsize : 0;
+ 		return 0;
+ 	case DKIOCGETMAXSEGMENTCOUNTREAD:
+ 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+@@ -999,13 +1092,24 @@ sweet_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ static int
+ sweet_ufs_psize(__unused dev_t dev)
+ {
++#if SAGIT_DATA_VOLUME
++	if (minor(dev) == 1) {
++		return sd.mode ? (int)MIN(SD_BLOCKS * UFS_BLOCK / sd.secsize, INT_MAX) : -1;
++	}
++#endif
+ 	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
+ }
+ 
++#if SAGIT_DATA_VOLUME
++#define UFS_SECSIZE(dev) (minor(dev) == 1 ? sd.secsize : su.secsize)
++#else
++#define UFS_SECSIZE(dev) su.secsize
++#endif
++
+ static int
+ sweet_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+-	return physio(sweet_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)su.secsize);
++	return physio(sweet_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)UFS_SECSIZE(dev));
+ }
+ 
+ static int
+@@ -1014,7 +1118,7 @@ sweet_ufs_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ 	if (!sagit_ufs_accepts_writes()) {
+ 		return EROFS;
+ 	}
+-	return physio(sweet_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
++	return physio(sweet_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)UFS_SECSIZE(dev));
+ }
+ 
+ static const struct bdevsw sweet_ufs_bdevsw = {
+@@ -1139,6 +1243,9 @@ sweet_ufs_init(bool probe_only)
+ #endif
+ 	sagit_ram_init();
+ 	sagit_state_init();
++#if SAGIT_DATA_VOLUME
++	sagit_data_init(want);
++#endif
+ 	if (su.ram && ram_wired < su.ram_max) {
+ 		thread_t worker;
+ 		if (kernel_thread_start(ram_worker, NULL, &worker) == KERN_SUCCESS) {
+@@ -1325,6 +1432,10 @@ sagit_ufs_quiesce(void)
+ {
+ 	if (su.ready) {
+ 		lck_mtx_lock(&sweet_ufs_lock);          /* never unlocked */
++#if SAGIT_DATA_VOLUME
++		(void)sd_sync();
++		sd.open = false;
++#endif
+ 	}
+ }
+ 
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index ae8dd69..403d941 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7032,6 +7032,16 @@ load_init_program(proc_t p)
+ #if DEBUG || DEVELOPMENT
+ 	/* Check for boot-arg suffix first */
+ 	char launchd_suffix[64];
++	extern bool sagit_data_wanted(void);
++	if (sagit_data_wanted()) {
++		/* Mounts the data volume, then becomes /sbin/launchd. */
++		error = load_init_program_at_path(p, (user_addr_t)scratch_addr, "/usr/libexec/sagit-start");
++		if (!error) {
++			return;
++		}
++		printf("load_init_program: no sagit-start (errno %d), changes stay in RAM\n", error);
++	}
++
+ 	if (PE_parse_boot_argn("launchdsuffix", launchd_suffix, sizeof(launchd_suffix))) {
+ 		char launchd_path[128];
+ 		boolean_t is_release_suffix = ((launchd_suffix[0] == 0) ||
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 683425d..1f47d8c 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -212,7 +212,7 @@ int sagit_safe_mode;
+ int sagit_cpu_only;
+ static const char *const sagit_safe_off[] = {
+ 	"sagit_vsync", "sagit_cpubw", "sagit_warm", "sagit_hapui",
+-	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest", "sagit_wifi", "sagit_wifidiag", "sagit_wifimode",
++	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest", "sagit_wifi", "sagit_wifidiag", "sagit_wifimode", "sagit_data",
+ 	"sagit_haptic", "sagit_haptic_ms", "sagit_wledtest", "sagit_burn",
+ 	"sagit_gpuui", "sagit_mtltest", "sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_gpuff", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
+ 	"sagit_cpuclk", "sagit_cputab", "sagit_cputest", "sagit_scan", "sagit_usb", "sagit_hwdiag", "sagit_dispdiag",
+-- 
+2.53.0
+
