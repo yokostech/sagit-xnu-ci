@@ -1,0 +1,35 @@
+From bf47af898a6e2351ef17a364c068e69185d8ed48 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:50:34 +0100
+Subject: [PATCH] Ask for the lower end of the allowed range on L25
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/SagitModem.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SagitModem.cpp b/iokit/Kernel/arm/SagitModem.cpp
+index bb13f7f..09fce80 100644
+--- a/iokit/Kernel/arm/SagitModem.cpp
++++ b/iokit/Kernel/arm/SagitModem.cpp
+@@ -3399,7 +3399,7 @@ static void
+ w_rails(void)
+ {
+ 	bool l5 = sweet_rpm_ldoa_load(5, 800000, 100), l7 = sweet_rpm_ldoa_load(7, 1800000, 100);
+-	bool l17 = sweet_rpm_ldoa_load(17, 1304000, 100), l25 = sweet_rpm_ldoa_load(25, 3312000, 100);
++	bool l17 = sweet_rpm_ldoa_load(17, 1304000, 100), l25 = sweet_rpm_ldoa_load(25, 3104000, 100);        /* sagit: 3.104 to 3.312 V */
+ 	/*
+ 	 * 0287: the IPA core clock (RPM "ipa" 0, clk_ipa_clk, the qcom,ipa node's core_clk). Boots 116-118:
+ 	 * 9.5 s after mission the modem dies on DOG_HB task starvation, with or without our CE/HTC/WMI;
+@@ -3421,7 +3421,7 @@ w_rails(void)
+ 	    rf2 ? "on" : "FAILED", rf2p ? "on" : "FAILED");
+ 	bool ipa = sweet_rpm_clk(0x617069u, 0, 150000);
+ 	LOG("M7: IPA core clock 150 MHz %s", ipa ? "ok" : "FAILED");
+-	LOG("M7: WLAN rails (100 mA each) L5 0.8 V %s, L7 1.8 V %s, L17 1.304 V %s, L25 3.312 V %s", l5 ? "ok" : "FAILED",
++	LOG("M7: WLAN rails (100 mA each) L5 0.8 V %s, L7 1.8 V %s, L17 1.304 V %s, L25 3.104 V %s", l5 ? "ok" : "FAILED",
+ 	    l7 ? "ok" : "FAILED", l17 ? "ok" : "FAILED", l25 ? "ok" : "FAILED");
+ }
+ 
+-- 
+2.53.0
+
