@@ -1,0 +1,77 @@
+From cdad93e8bcc18cb62eccacb9516791fa51b6dd3d Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:32:33 +0100
+Subject: [PATCH] sagit: all usage pairs go in before the list is published (a
+ later change panics)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h            |  2 +-
+ iokit/Kernel/arm/hid/SweetHID.cpp | 31 +++++++++++++------------------
+ 2 files changed, 14 insertions(+), 19 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 1ff7b88..848d1af 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "au0354"
++#define SAGIT_BUILD_TAG "au0355"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index e87c758..9610ba2 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -78,24 +78,16 @@ IOHIDEventService::start(IOService *provider)
+ 	OSSafeReleaseNULL(transport);
+ 	OSSafeReleaseNULL(product);
+ 
+-	OSDictionary *pair = OSDictionary::withCapacity(2);
+-	OSArray *pairs = OSArray::withCapacity(1);
+-	OSNumber *page = OSNumber::withNumber(getPrimaryUsagePage(), 32);
+-	OSNumber *usage = OSNumber::withNumber(getPrimaryUsage(), 32);
+-	if (pair && pairs && page && usage) {
+-		pair->setObject(kIOHIDDeviceUsagePageKey, page);
+-		pair->setObject(kIOHIDDeviceUsageKey, usage);
+-		pairs->setObject(pair);
+-		setProperty(kIOHIDDeviceUsagePairsKey, pairs);
+-	}
+-	OSSafeReleaseNULL(pair);
+-	OSSafeReleaseNULL(page);
+-	OSSafeReleaseNULL(usage);
+-	if (pairs && getSecondUsagePage()) {
+-		pair = OSDictionary::withCapacity(2);
+-		page = OSNumber::withNumber(getSecondUsagePage(), 32);
+-		usage = OSNumber::withNumber(getSecondUsage(), 32);
+-		if (pair && page && usage) {
++	/* setProperty() freezes the array: every pair goes in before it (a later setObject() panics). */
++	const UInt32 usages[2][2] = {
++		{ getPrimaryUsagePage(), getPrimaryUsage() }, { getSecondUsagePage(), getSecondUsage() },
++	};
++	OSArray *pairs = OSArray::withCapacity(2);
++	for (unsigned i = 0; pairs && i < 2; i++) {
++		OSDictionary *pair = OSDictionary::withCapacity(2);
++		OSNumber *page = OSNumber::withNumber(usages[i][0], 32);
++		OSNumber *usage = OSNumber::withNumber(usages[i][1], 32);
++		if (pair && page && usage && usages[i][0]) {
+ 			pair->setObject(kIOHIDDeviceUsagePageKey, page);
+ 			pair->setObject(kIOHIDDeviceUsageKey, usage);
+ 			pairs->setObject(pair);
+@@ -104,6 +96,9 @@ IOHIDEventService::start(IOService *provider)
+ 		OSSafeReleaseNULL(page);
+ 		OSSafeReleaseNULL(usage);
+ 	}
++	if (pairs && pairs->getCount()) {
++		setProperty(kIOHIDDeviceUsagePairsKey, pairs);
++	}
+ 	OSSafeReleaseNULL(pairs);
+ 
+ 	/* What IOHIDFamily's "IOHIDEventServiceUserClient" personality merges in. */
+-- 
+2.53.0
+
