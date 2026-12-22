@@ -1,0 +1,169 @@
+From 20e3caa5b96cb4a7cca80bdb6fae99a4db51b807 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:05:53 +0100
+Subject: [PATCH] sagit: the strip says what sound and the motor do, readable
+ before each risky step
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h          |  2 +-
+ bsd/dev/sagit_strip.h           | 28 ++++++++++++++++++++++++++++
+ bsd/dev/sweet_perf.c            | 10 ++++++++++
+ iokit/Kernel/arm/SagitAudio.cpp | 30 +++++++++++++++++++++++++++++-
+ 4 files changed, 68 insertions(+), 2 deletions(-)
+ create mode 100644 bsd/dev/sagit_strip.h
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 3060c5b..1239a9b 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "au0358"
++#define SAGIT_BUILD_TAG "au0359"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sagit_strip.h b/bsd/dev/sagit_strip.h
+new file mode 100644
+index 0000000..85166f0
+--- /dev/null
++++ b/bsd/dev/sagit_strip.h
+@@ -0,0 +1,28 @@
++/*
++ * SAGIT: the strip's second row for sound and the vibration motor. The strip's own Home button covers columns 33 to 54 of
++ * 88 (12 pixels each), so a message has 33 columns left of it and 33 right of it.
++ * tests/test-strip.py runs this on the PC.
++ */
++#ifndef SAGIT_STRIP_H
++#define SAGIT_STRIP_H
++static void
++sagit_strip_put(char *row, size_t size, const char *left, const char *right)
++{
++	snprintf(row, size, "%-33.33s%22s%.33s", left, "", right);
++}
++
++/* sound: 0 nothing, 1 ready, 2 playing, 3 starting or not working. Returns whether it wrote the row. */
++static bool
++sagit_strip_sound(char *row, size_t size, unsigned sec, int sound, const char *left, const char *right, const char *hap)
++{
++	if (strncmp(hap, "HAP!", 4) == 0 && sec % 6 == 5) {
++		sagit_strip_put(row, size, hap, strlen(hap) > 33 ? hap + 33 : "");
++		return true;
++	}
++	if ((sound == 1 && sec % 10 < 2) || (sound == 2 && sec % 3 != 2) || (sound == 3 && sec % 4 < 3)) {
++		sagit_strip_put(row, size, left, right);
++		return true;
++	}
++	return false;
++}
++#endif
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index e2c43d9..e365496 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -831,6 +831,9 @@ sagit_gauge_line(char *out)
+ 	}
+ 	return true;
+ }
++#include "sagit_strip.h"
++extern int sagit_audio_brief(char *left, size_t left_size, char *right, size_t right_size);     /* SagitAudio.cpp */
++
+ /* The compact strip: fps from the shown frames since the last call. */
+ static void
+ ov_compact(const char *extra2)
+@@ -907,6 +910,13 @@ ov_compact(const char *extra2)
+ 		n = 2;
+ 	}
+ 	if (watch_show) { strlcpy(rows[1],watch_rows[2],sizeof(rows[1])); }
++	{
++		/* Sound and the motor: without this a phone that stays silent does not say why (the full rows are off). */
++		char left[68] = "", right[68] = "", hap[68];
++		int sound = sagit_audio_brief(left, sizeof(left), right, sizeof(right));
++		sagit_haptic_line(hap, sizeof(hap));
++		if (sagit_strip_sound(rows[1], sizeof(rows[1]), (unsigned)sec, sound, left, right, hap)) { n = 2; }
++	}
+ 	{
+ 		/* first on row 1: the strip's Home button covers its middle columns */
+ 		char tagged[SAGIT_STATUS_COLS + 1];
+diff --git a/iokit/Kernel/arm/SagitAudio.cpp b/iokit/Kernel/arm/SagitAudio.cpp
+index f90246b..a3edb9e 100644
+--- a/iokit/Kernel/arm/SagitAudio.cpp
++++ b/iokit/Kernel/arm/SagitAudio.cpp
+@@ -59,6 +59,7 @@ extern "C" bool sagit_amp_flags(uint16_t *status, uint16_t *temperature);
+ extern "C" void sagit_amp_line(char *out, size_t size);
+ extern "C" void sagit_audio_init(void);
+ extern "C" bool sagit_audio_line(char *out, size_t size);
++extern "C" int sagit_audio_brief(char *left, size_t left_size, char *right, size_t right_size);
+ 
+ #define LOG(fmt, ...)           IOLog("SAGIT AUDIO: " fmt "\n", ##__VA_ARGS__)
+ 
+@@ -2172,6 +2173,7 @@ stream_open(void)
+ 
+ #define QUIET_MS                5000u           /* the next start takes about 60 ms: not between two sounds */
+ 
++static const char *au_left;              /* the step in which the last start ended, when sound is left out for that */
+ static const char *au_step = "off";     /* a string constant: what the strip and the page say */
+ static bool au_ok, sess_on;
+ static unsigned sess_fails;
+@@ -2287,6 +2289,7 @@ static bool
+ session_open(void)
+ {
+ 	if (sess_count++ == 0) {
++		au_step = "6 first sound";
+ 		mark_set("6 first sound");      /* the ADSP reads our memory for the first time */
+ 	}
+ 	LOG("t=%u.%03u session %u opens (%u frames waiting)", T, sess_count, ring_w - ring_r);
+@@ -2383,6 +2386,29 @@ sagit_audio_line(char *out, size_t size)
+ 	return true;
+ }
+ 
++/*
++ * The same for the compact strip (sweet_perf.c), the only one the owner sees: 33 columns left of its Home button, 33 right.
++ * 0: nothing to say, 1: ready, 2: playing, 3: starting, or it does not work. Reads only.
++ */
++int
++sagit_audio_brief(char *left, size_t left_size, char *right, size_t right_size)
++{
++	const char *step = au_step;
++	char amp[40];
++	if (strcmp(step, "off") == 0 || strcmp(step, "waiting for iOS") == 0 || strcmp(step, "test sink") == 0) {
++		return 0;
++	}
++	if (au_left != NULL) {
++		snprintf(left, left_size, "SOUND off once, it had stopped at");
++		snprintf(right, right_size, "%s", au_left);
++		return 3;
++	}
++	sagit_amp_line(amp, sizeof(amp));
++	snprintf(right, right_size, "%s %x %uC", amp, amp_status, amp_temp & 0x1ff);
++	snprintf(left, left_size, "SOUND %s", sess_on ? "playing" : step);
++	return sess_on ? 2 : strncmp(step, "ready", 5) == 0 ? 1 : 3;
++}
++
+ /* A step's name on the strip and in the log before it is tried. */
+ static void
+ au_say(const char *step)
+@@ -2393,7 +2419,8 @@ au_say(const char *step)
+ 	}
+ 	sagit_input_note("SOUND %s", step);
+ 	LOG("t=%llu %s", now_ms(), step);
+-	IOSleep(60);
++	/* the strip is drawn about once a second: before a step that could stop the phone, wait until it can be read there */
++	IOSleep(mark_on && (step[0] == '2' || step[0] == '4' || step[0] == '5') ? 1100 : 60);
+ }
+ 
+ /* ---------------------------------------------------------------- the threads */
+@@ -2452,6 +2479,7 @@ audio_run(int level)
+ 	const char *left = mark_take();
+ 	if (left != NULL) {
+ 		static char text[64];
++		au_left = left;
+ 		snprintf(text, sizeof(text), "left out once: the last start ended in \"%s\"", left);
+ 		au_say(text);
+ 		return;
+-- 
+2.53.0
+
