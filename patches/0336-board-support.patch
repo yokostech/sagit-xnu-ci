@@ -1,0 +1,118 @@
+From 8aeb81bf44782aca86866984545983d2319258e9 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:18:12 +0100
+Subject: [PATCH] Show on the status line whether changes are saved
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_data.h   | 24 ++++++++++++++++++++++--
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/dev/sweet_perf.c   |  5 ++++-
+ bsd/dev/sweet_ufs.c    |  5 +++++
+ 4 files changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/dev/sagit_data.h b/bsd/dev/sagit_data.h
+index 65d0cbc..9a89e0e 100644
+--- a/bsd/dev/sagit_data.h
++++ b/bsd/dev/sagit_data.h
+@@ -113,6 +113,7 @@ sd_label_test(void)
+ 		printf("SAGIT DATA: the write test read something else back\n");
+ 		return false;
+ 	}
++	sd.starts = starts;
+ 	printf("SAGIT DATA: write test passed, start %u of this volume\n", starts);
+ 	return true;
+ }
+@@ -127,7 +128,7 @@ sagit_data_init(const char *want)
+ 	if (mode == 0 || mode > 3) {
+ 		return;
+ 	}
+-	sd.mode = mode;
++	sd.mode = sd.asked = mode;
+ 	sd.secsize = DEV_BSIZE;
+ 	const char *why = NULL;
+ 	lck_mtx_lock(&sweet_ufs_lock);
+@@ -221,8 +222,27 @@ done:
+ 	buf_biodone(bp);
+ }
+ 
+-/* /usr/libexec/sagit-data asks what it is allowed to do. */
++/* /usr/libexec/sagit-data asks what it is allowed to do, and reports 1 (the volume is mounted) or 2 (it gave up). */
+ #define SAGITDATAMODE   _IOR('S', 77, uint32_t)
++#define SAGITDATARESULT _IOW('S', 78, uint32_t)
++
++/* For the strip: "SAVED#3 " (mounted, third start of this volume), "SAVE? " (not known yet), "NOT SAVED ", or nothing without sagit_data. */
++void sagit_data_code(char *out, size_t size);
++void
++sagit_data_code(char *out, size_t size)
++{
++	out[0] = 0;
++	if (sd.asked == 0) {
++		return;
++	}
++	if (sd.mode == 0 || !sd.open || sd.result == 2) {
++		strlcpy(out, "NOT SAVED ", size);
++	} else if (sd.result != 1) {
++		strlcpy(out, "SAVE? ", size);
++	} else {
++		snprintf(out, size, "SAVED#%u ", sd.starts);
++	}
++}
+ 
+ /* kern_exec.c: whether to start /usr/libexec/sagit-start before launchd. */
+ bool sagit_data_wanted(void);
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 1547061..1fe3f60 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "bu0330"
++#define SAGIT_BUILD_TAG "nt0336"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 18e9454..3f9e822 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -909,7 +909,10 @@ ov_compact(const char *extra2)
+ 		extern int sagit_cpu_only;
+ 		const char *mode = __atomic_load_n(&sagit_safe_mode, __ATOMIC_RELAXED) ? " SAFE" :
+ 		    __atomic_load_n(&sagit_cpu_only, __ATOMIC_RELAXED) ? " CPU" : "";
+-		snprintf(tagged, sizeof(tagged), "%s%s %s%s%s", SAGIT_BUILD_TAG, mode,
++		extern void sagit_data_code(char *out, size_t size);    /* sagit_data.h */
++		char saved[20];
++		sagit_data_code(saved, sizeof(saved));
++		snprintf(tagged, sizeof(tagged), "%s%s %s%s%s%s", SAGIT_BUILD_TAG, mode, saved,
+ 		    fshow ? fcode : "", fshow ? " " : "", rows[0]);
+ 		strlcpy(rows[0], tagged, sizeof(rows[0]));
+ 	}
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 4d26e9f..53dcf93 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -145,6 +145,7 @@ static struct {
+ static struct {
+ 	bool open;
+ 	unsigned mode;                          /* boot-arg sagit_data, 0 after a refusal */
++	unsigned asked, starts, result;         /* for the strip: the boot-arg, the label's counter, SAGITDATARESULT */
+ 	uint32_t secsize, errors;
+ 	uint64_t first, end;                    /* absolute 4 KiB blocks, label included */
+ 	uint64_t writes, blocks, syncs;
+@@ -1003,6 +1004,10 @@ sweet_ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 			*f = sd.mode;
+ 			return 0;
+ 		}
++		if (cmd == SAGITDATARESULT) {
++			sd.result = *f;
++			return 0;
++		}
+ 		if (cmd == DKIOCISWRITABLE) {
+ 			*f = sd.open;
+ 			return 0;
+-- 
+2.53.0
+

@@ -1,0 +1,855 @@
+From 791698050e0b05affcbdc22c1dde2ce99ed7c6ba Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:36:43 +0100
+Subject: [PATCH] Carry join, key and data frames between the modem client and
+ the network front end
+
+Off by default (sagit_wlan=1 with sagit_wifi=11).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_wlan.h            | 266 +++++++++++++++++++++++++++-----
+ bsd/dev/sailfish_wlan.c         |  61 +++++++-
+ iokit/Kernel/arm/SagitModem.cpp | 221 ++++++++++++++++++++++++--
+ 3 files changed, 494 insertions(+), 54 deletions(-)
+
+diff --git a/bsd/dev/sagit_wlan.h b/bsd/dev/sagit_wlan.h
+index e9eb1a6..fb0dcb3 100644
+--- a/bsd/dev/sagit_wlan.h
++++ b/bsd/dev/sagit_wlan.h
+@@ -3,35 +3,129 @@
+  * sailfish_wlan.c. Included once, by sailfish_wlan.c.
+  *
+  * Boot-args: sagit_wlan=1 (this front end, interface en0) and sagit_wifi=11 (the modem client, stays up). Without a radio the
+- * interface is there and every scan answers "busy". Networks appear in Settings after the first scan. Joining is refused for now.
++ * interface is there and every scan answers "busy".
+  *
+- * The modem thread calls sagit_wlan_ready / _frame / _scan_done, iOS's threads read wl_nets under wl_api_lock. A scan is collected
+- * in sw_new and becomes visible in one step when it is complete, so iOS never sees half a list.
++ * Two threads, two queues with one writer and one reader each, no locks:
++ *   out: WMI commands and 802.11 frames of the front end's thread (scan aside), taken by the modem thread between two polls;
++ *   in:  WMI events, completions and received frames, taken by the front end's thread (sw_poll, in place of the PCIe rings).
++ * Scans: the modem thread collects a list in sw_new, and only the front end's thread publishes it, so nobody sees half a list.
+  */
+ void sagit_wlan_ready(void);
++void sagit_wlan_gone(void);
+ void sagit_wlan_frame(const uint8_t *f, uint32_t len, uint32_t ch, uint32_t snr);
+ void sagit_wlan_scan_done(void);
+ bool sagit_wlan_scan_wanted(void);
++void sagit_wlan_event(const uint8_t *wmi, uint32_t len);
++void sagit_wlan_sent(uint32_t slot, uint32_t status);
++void sagit_wlan_rx(const uint8_t *f, uint32_t len, bool protect);
++const uint8_t *sagit_wlan_out_peek(uint32_t *kind, uint32_t *len, uint32_t *slot);
++void sagit_wlan_out_done(void);
+ extern void sagit_modem_wlan_mac(uint8_t mac[6]);
+ 
++#define SW_OUT_WMI      0u                      /* the same numbers in SagitModem.cpp */
++#define SW_OUT_MGMT     1u
++#define SW_OUT_DATA     2u
++#define SW_IN_EVENT     0u
++#define SW_IN_SENT      1u
++#define SW_IN_FRAME     2u
++#define SW_IN_PROTECT   3u                      /* a frame that came encrypted */
++#define SW_MAX          2040u
++#define SW_OUT_N        32u
++#define SW_IN_N         256u
++#define SW_IN_SPARE     32u                     /* places that frames must leave free for events and completions */
++struct sw_msg { uint16_t kind, len; uint32_t a; uint8_t d[SW_MAX]; };
++
++static struct sw_msg *sw_out, *sw_in;
++static uint32_t sw_out_w, sw_out_r, sw_in_w, sw_in_r;
+ static struct wl_net sw_new[WL_NETS];
+ static uint32_t sw_nnew;
+-static volatile bool sw_radio, sw_want, sw_done;
++static bool sw_radio, sw_want, sw_done;         /* atomics */
++static bool sw_scanning = true;                 /* modem thread only; its first scan starts by itself */
++static uint64_t sw_since;                       /* front end only: when iOS's scan was asked for */
++
++#define SW_GET(x)       __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
++#define SW_SET(x, v)    __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
++
++/* ---- modem thread ---- */
+ 
+ /* WMI READY: scans can be asked for. */
+ void
+ sagit_wlan_ready(void)
+ {
+-	sw_radio = true;
++	SW_SET(sw_radio, true);
++	wl_kick();
++}
++
++/* The modem stopped. For good: it needs a reset. */
++void
++sagit_wlan_gone(void)
++{
++	SW_SET(sw_radio, false);
+ 	wl_kick();
+ }
+ 
++static void
++sw_in_put(uint32_t kind, const uint8_t *d, uint32_t len, uint32_t a)
++{
++	uint32_t w = sw_in_w, room = SW_IN_N - (w - SW_GET(sw_in_r));
++	if (!sw_in || len > SW_MAX || room == 0 || (kind >= SW_IN_FRAME && room <= SW_IN_SPARE)) {
++		sw_in_lost++;
++		return;
++	}
++	struct sw_msg *m = &sw_in[w % SW_IN_N];
++	m->kind = (uint16_t)kind;
++	m->len = (uint16_t)len;
++	m->a = a;
++	memcpy(m->d, d, len);
++	SW_SET(sw_in_w, w + 1);
++	wl_kick();
++}
++
++/* A WMI event with its 4-byte header. */
++void
++sagit_wlan_event(const uint8_t *wmi, uint32_t len)
++{
++	sw_in_put(SW_IN_EVENT, wmi, len, 0);
++}
++
++void
++sagit_wlan_sent(uint32_t slot, uint32_t status)
++{
++	sw_in_put(SW_IN_SENT, (const uint8_t *)&status, sizeof(status), slot);
++}
++
++/* A received frame: 802.11 header without QoS, then LLC/SNAP. */
++void
++sagit_wlan_rx(const uint8_t *f, uint32_t len, bool protect)
++{
++	sw_in_put(protect ? SW_IN_PROTECT : SW_IN_FRAME, f, len, 0);
++}
++
++const uint8_t *
++sagit_wlan_out_peek(uint32_t *kind, uint32_t *len, uint32_t *slot)
++{
++	if (!sw_out || SW_GET(sw_out_w) == sw_out_r) {
++		return NULL;
++	}
++	const struct sw_msg *m = &sw_out[sw_out_r % SW_OUT_N];
++	*kind = m->kind;
++	*len = m->len;
++	*slot = m->a;
++	return m->d;
++}
++
++void
++sagit_wlan_out_done(void)
++{
++	SW_SET(sw_out_r, sw_out_r + 1);
++}
++
+ /* A beacon or probe response of the running scan: header, 12 fixed bytes, then the elements. ch and snr come from the firmware. */
+ void
+ sagit_wlan_frame(const uint8_t *f, uint32_t len, uint32_t ch, uint32_t snr)
+ {
+ 	struct wl_net *n = NULL;
+-	if (len < 36 || (f[0] != 0x80 && f[0] != 0x50)) {
++	if (len < 36 || !sw_scanning || (f[0] != 0x80 && f[0] != 0x50)) {
+ 		return;
+ 	}
+ 	for (uint32_t i = 0; i < sw_nnew && !n; i++) {
+@@ -81,13 +175,8 @@ sagit_wlan_frame(const uint8_t *f, uint32_t len, uint32_t ch, uint32_t snr)
+ void
+ sagit_wlan_scan_done(void)
+ {
+-	lck_mtx_lock(wl_api_lock);
+-	memcpy(wl_nets, sw_new, sizeof(wl_nets));
+-	wl_nnets = sw_nnew;
+-	wl_scan_next = 0;
+-	lck_mtx_unlock(wl_api_lock);
+-	sw_nnew = 0;
+-	sw_done = true;
++	sw_scanning = false;                            /* sw_new belongs to the front end now, until it wants the next scan */
++	SW_SET(sw_done, true);
+ 	wl_kick();
+ }
+ 
+@@ -95,41 +184,148 @@ sagit_wlan_scan_done(void)
+ bool
+ sagit_wlan_scan_wanted(void)
+ {
+-	bool want = sw_want;
+-	sw_want = false;
+-	return want;
++	if (!SW_GET(sw_want)) {
++		return false;
++	}
++	SW_SET(sw_want, false);
++	sw_scanning = true;
++	return true;
++}
++
++/* ---- front end's thread ---- */
++
++static bool
++sw_alive(void)
++{
++	return SW_GET(sw_radio);
++}
++
++static bool
++sw_put_out(uint32_t kind, const uint8_t *d, uint32_t len, uint32_t slot)
++{
++	if (len > SW_MAX) {
++		return false;
++	}
++	for (uint32_t t = 0; sw_out_w - SW_GET(sw_out_r) >= SW_OUT_N; t++) {
++		if (t >= 100 || !sw_alive()) {
++			printf("SAGIT WIFI: the radio takes nothing\n");
++			return false;
++		}
++		wl_msleep(1);
++	}
++	struct sw_msg *m = &sw_out[sw_out_w % SW_OUT_N];
++	m->kind = (uint16_t)kind;
++	m->len = (uint16_t)len;
++	m->a = slot;
++	memcpy(m->d, d, len);
++	SW_SET(sw_out_w, sw_out_w + 1);
++	return true;
++}
++
++/* In place of wl_htc_poll: one message, or 0xff after ms. Same results in the same variables. */
++static uint8_t
++sw_poll(uint32_t ms)
++{
++	for (uint64_t end = wl_ms() + ms; SW_GET(sw_in_w) == sw_in_r;) {
++		if (wl_ms() >= end || !sw_alive()) {
++			return 0xff;
++		}
++		(void)assert_wait_timeout((event_t)&wl_irq_chan, THREAD_UNINT, 5, NSEC_PER_MSEC);
++		if (SW_GET(sw_in_w) != sw_in_r) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			break;
++		}
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++	const struct sw_msg *m = &sw_in[sw_in_r % SW_IN_N];
++	uint8_t eid = wl_htt_ep;
++	wl_msg_len = 0;
++	switch (m->kind) {
++	case SW_IN_EVENT:
++		wl_msg_len = m->len;                    /* SW_MAX < sizeof(wl_msg) */
++		memcpy(wl_msg, m->d, m->len);
++		bzero(wl_msg + m->len, sizeof(wl_msg) - m->len);
++		eid = wl_wmi_ep;
++		break;
++	case SW_IN_SENT:
++		memcpy(&wl_txc_status, m->d, 4);
++		wl_txc_id = (int32_t)m->a;
++		wl_txc_n++;
++		break;
++	default:
++		wl_rx_clear = m->kind == SW_IN_FRAME;
++		wl_rx_msdu(m->d, m->len, 0);
++		break;
++	}
++	wl_msg_eid = eid;
++	SW_SET(sw_in_r, sw_in_r + 1);
++	return eid;
++}
++
++/* Between two frames of the data loop: start the scan that iOS asked for, hand in the finished one. */
++static void
++sw_scan_step(void)
++{
++	if (SW_GET(sw_done)) {
++		lck_mtx_lock(wl_api_lock);
++		memcpy(wl_nets, sw_new, sizeof(wl_nets));
++		wl_nnets = sw_nnew;
++		wl_scan_next = 0;
++		lck_mtx_unlock(wl_api_lock);
++		sw_nnew = 0;
++		SW_SET(sw_done, false);
++		printf("SAGIT WIFI: scan done, %u networks\n", wl_nnets);
++		if (sw_since) {
++			sw_since = 0;
++			sailfish_wlan_iokit_event(A80211_EV_SCAN_DONE, NULL, 0);
++		}
++		return;
++	}
++	if (wl_scan_req && !sw_since) {
++		wl_scan_req = false;
++		sw_since = wl_ms();
++		SW_SET(sw_want, wl_power);
++	}
++	/* 37 channels at 150 ms, then some: 30 s means the radio is gone. iOS gets its answer either way. */
++	if (sw_since && (!wl_power || wl_ms() - sw_since > 30000)) {
++		printf("SAGIT WIFI: no scan (%s)\n", wl_power ? "TIMEOUT" : "radio off");
++		sw_since = 0;
++		sailfish_wlan_iokit_event(A80211_EV_SCAN_DONE, NULL, 0);
++	}
++}
++
++/* A join needs the radio on one channel: let a running scan finish. */
++static void
++sw_scan_wait(void)
++{
++	for (uint32_t t = 0; t < 100 && (sw_since || SW_GET(sw_want)) && sw_alive(); t++) {
++		(void)sw_poll(100);
++		sw_scan_step();
++	}
+ }
+ 
+ /* The front end's thread with the real radio. Does not return. */
+ static void
+ sw_run(void)
+ {
+-	uint64_t since = 0;
+ 	sagit_modem_wlan_mac(wl_mac);
++	sw_out = kalloc_data(SW_OUT_N * sizeof(*sw_out), Z_WAITOK | Z_ZERO);
++	struct sw_msg *in = kalloc_data(SW_IN_N * sizeof(*in), Z_WAITOK | Z_ZERO);
++	bool ok = sw_out && in && wl_crypto_selftest();
++	SW_SET(sw_in, in);
++	wl_wmi_ep = 1;                                  /* only names here: the modem client knows the real endpoints */
++	wl_htt_ep = 2;
++	wl_fast = true;
+ 	sw_on = true;
+ 	if (!sailfish_wlan_iokit_attach(wl_mac)) {
+ 		printf("SAGIT WIFI: no IOKit service\n");
+ 	}
+-	for (;;) {
+-		if (sw_radio && !wl_ready) {
+-			wl_ready = true;
+-			printf("SAGIT WIFI: the radio is up, iOS may scan\n");
+-		}
++	while (!ok || !sw_alive()) {
+ 		if (wl_req.join || wl_req.leave || wl_req.power_set) {
+ 			wl_requests();
+ 		}
+-		if (wl_scan_req && !since) {
+-			wl_scan_req = false;
+-			since = wl_ms();
+-			sw_done = false;
+-			sw_want = true;
+-		}
+-		/* 37 channels at 150 ms, then some: 30 s means the radio is gone. iOS gets its answer either way. */
+-		if (since && (sw_done || wl_ms() - since > 30000)) {
+-			printf("SAGIT WIFI: scan %s, %u networks\n", sw_done ? "done" : "TIMEOUT", wl_nnets);
+-			since = 0;
+-			sailfish_wlan_iokit_event(A80211_EV_SCAN_DONE, NULL, 0);
+-		}
+-		wl_msleep(50);
++		wl_msleep(100);
+ 	}
++	printf("SAGIT WIFI: the radio is up, iOS may scan\n");
++	wl_run();
+ }
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 8035e84..53948b7 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -148,6 +148,13 @@ wl_msleep(uint32_t ms)
+  * unclocked register resets the phone (and ABL then boots Android, so the
+  * RAM console is lost): the persistent log is the only trace.
+  */
++static bool sw_on;                              /* the radio belongs to the modem client (sagit_wlan.h) */
++static bool wl_rx_clear;                        /* the frame in wl_rx_msdu came without encryption (known with sw_on only) */
++static bool sw_alive(void), sw_put_out(uint32_t kind, const uint8_t *d, uint32_t len, uint32_t slot);
++static uint8_t sw_poll(uint32_t ms);
++static void sw_scan_step(void), sw_scan_wait(void);
++static uint32_t sw_in_lost;
++
+ static bool wl_fast;    /* chip on: no pauses until PERST (TWRP: WLAN_EN -> PERST ~0.1-0.2 s) */
+ 
+ static void
+@@ -783,6 +790,9 @@ wl_ce_dump(const char *why, struct wl_ce *c)
+ static bool
+ wl_link(const char *where)
+ {
++	if (sw_on) {
++		return sw_alive();
++	}
+ 	uint32_t sts = rd(wl_dbi, ELBI_SYS_STTS), lnk = rd(wl_dbi, DBI_LINK_STATUS);
+ 	bool up = (sts & XMLH_LINK_UP) && (lnk & (1u << 29));
+ 	if (!up) {
+@@ -1463,7 +1473,6 @@ static bool wl_net_up;                          /* connected: data frames go to
+ static bool wl_sagit;                           /* boot-arg sagit_wlan: this phone's chip, or the simulated radio */
+ static bool vs_on;                              /* the simulated radio runs (sagit_wifisim.h, virtual machine only) */
+ static bool vs_scan(void), vs_join(void), vs_run(void);
+-static bool sw_on;                              /* the radio belongs to the modem client (sagit_wlan.h) */
+ static lck_mtx_t *wl_api_lock;                  /* one Apple80211 request at a time; also guards the scan list */
+ extern bool sailfish_wlan_iokit_attach(const uint8_t *mac);    /* iokit/Kernel/arm/SailfishWLAN.cpp */
+ extern void sailfish_wlan_iokit_link(bool up);
+@@ -1518,6 +1527,9 @@ wl_rx_msdu(const volatile uint8_t *p, uint32_t len, uint32_t att)
+ 		}
+ 		uint16_t type = (uint16_t)(p[o + 6] << 8 | p[o + 7]);
+ 		if (wl_net_up && type != 0x888e && (p[0] & 0x0c) == 0x08) {
++			if (wl_rx_clear) {
++				return;                 /* a WPA2 network sends no data in the clear: forged */
++			}
+ 			wl_if_input(p, len, o);
+ 			return;
+ 		}
+@@ -1532,10 +1544,15 @@ wl_rx_msdu(const volatile uint8_t *p, uint32_t len, uint32_t att)
+ 	}
+ }
+ 
++static uint8_t *wl_htc_tx_payload(struct wl_ce *c);
++
+ /* Send an HTC frame (payload already at D_TX + 8 + CE slot) on eid through CE c. */
+ static bool
+ wl_htc_send(struct wl_ce *c, uint8_t eid, uint32_t len)
+ {
++	if (sw_on) {
++		return sw_put_out(0, wl_htc_tx_payload(c), len, 0);     /* only WMI commands come this way, frames: wl_htt_tx */
++	}
+ 	uint32_t off = D_TX + (c == &ce3 ? 0x800u : c == &ce4 ? 0x1000u : 0);
+ 	volatile uint8_t *h = (volatile uint8_t *)(wl_dma + off);
+ 	if (eid == wl_wmi_ep) {
+@@ -1568,6 +1585,10 @@ wl_htc_send(struct wl_ce *c, uint8_t eid, uint32_t len)
+ static uint8_t *
+ wl_htc_tx_payload(struct wl_ce *c)
+ {
++	static uint8_t cmd[2048] __attribute__((aligned(8)));
++	if (sw_on) {
++		return cmd;
++	}
+ 	return (uint8_t *)(wl_dma + D_TX + (c == &ce3 ? 0x800u : c == &ce4 ? 0x1000u : 0) + 8);
+ }
+ 
+@@ -1584,6 +1605,9 @@ static uint8_t wl_msg_eid;
+ static uint8_t
+ wl_htc_poll(uint32_t ms)
+ {
++	if (sw_on) {
++		return sw_poll(ms);
++	}
+ 	for (uint32_t t = 0; t <= ms; t++) {
+ 		struct wl_ce *cs[2] = { &ce2, &ce1 };
+ 		for (int k = 0; k < 2; k++) {
+@@ -2446,6 +2470,10 @@ wl_htt_tx(const uint8_t *fr, uint32_t len, bool mgmt)
+ 		(void)wl_htc_poll(1);
+ 	}
+ 	uint16_t flags1 = (uint16_t)((mgmt ? 17u : 16u) << 6 | 1u << 11), id = ++wl_tx_id;
++	if (sw_on) {
++		wl_txc_id = -1;
++		return sw_put_out(mgmt ? 1 : 2, fr, len, id % WL_TXSLOTS);
++	}
+ 	uint32_t slot = id % WL_TXSLOTS, fo = D_TXF + 2048 * slot, lo = D_TXFRAG + 16 * slot;
+ 	uint8_t *f = (uint8_t *)(wl_dma + fo), *p = wl_htc_tx_payload(&ce4);
+ 	volatile uint32_t *frag = (volatile uint32_t *)(wl_dma + lo);
+@@ -3267,11 +3295,14 @@ wl_run(void)
+ 	uint32_t events = 0, tx = 0, txdrop = 0, rx0 = wl_htt_rx;
+ 	uint64_t next = wl_ms() + 10000, drop = wl_drop_test ? wl_ms() + 1000ull * wl_drop_test : 0, bmiss = 0;
+ 	uint32_t bmiss_rx = 0;
+-	wl_aspm_off("data path");
++	if (!sw_on) {
++		wl_aspm_off("data path");
++	}
+ 	wl_fast = true;                                 /* joins from here on: no step pauses */
+ 	wl_ready = true;
+ 	int irq = 1;
+ 	(void)PE_parse_boot_argn("sailfishirq", &irq, sizeof(irq));
++	irq = irq && !sw_on;
+ 	if (irq) {
+ 		wr(wl_bar, ce1.reg + CE_HOST_IE, 1u);   /* copy complete: HTT/HTC messages, WMI events */
+ 		wr(wl_bar, ce2.reg + CE_HOST_IE, 1u);
+@@ -3283,12 +3314,22 @@ wl_run(void)
+ 		/* A BAR access over a dead link hangs the bus until the SoC resets: check first. */
+ 		if (!wl_link("data path")) {
+ 			printf("SAILFISH WLAN: data path stopped (tx %u, rx %u)\n", tx, wl_htt_rx - rx0);
++			if (sw_on) {                    /* iOS sees the network go, scans answer "busy" from now on */
++				wl_ready = false;
++				if (wl_net_up) {
++					wl_link_changed(false, true);
++				}
++			}
+ 			sweet_log_kick();
+ 			for (;;) {
+ 				wl_msleep(1000);
+ 			}
+ 		}
+-		if (wl_ms() >= next) {                  /* status every 10 s */
++		if (sw_on && wl_ms() >= next) {
++			next += 10000;
++			printf("SAGIT WIFI: tx %u (drop %u, out %u) rx %u, lost %u\n", tx, txdrop, (uint16_t)(wl_tx_id - wl_txc_n), wl_htt_rx - rx0,
++			    sw_in_lost);
++		} else if (wl_ms() >= next) {           /* status every 10 s */
+ 			next += 10000;
+ 			printf("SAILFISH WLAN: run: tx %u (drop %u) rx %u, irqs %u, tx out %u, ifq %u, fw_ind %#x, ltssm %#x lnk %#x, %d.%d C (sensor %d.%d)\n", tx, txdrop,
+ 			    wl_htt_rx - rx0, wl_irqs, (uint16_t)(wl_tx_id - wl_txc_n), wl_ifq_count, rd(wl_bar, Q_FW_IND),
+@@ -3327,7 +3368,9 @@ wl_run(void)
+ 			wl_requests();
+ 			bmiss = 0;
+ 		}
+-		if (wl_scan_req) {                      /* wifid (Settings) wants fresh results */
++		if (sw_on) {
++			sw_scan_step();
++		} else if (wl_scan_req) {               /* wifid (Settings) wants fresh results */
+ 			wl_scan_req = false;
+ 			if (wl_power) {
+ 				(void)wl_scan();
+@@ -3335,6 +3378,9 @@ wl_run(void)
+ 			sailfish_wlan_iokit_event(A80211_EV_SCAN_DONE, NULL, 0);
+ 		}
+ 		uint8_t eid = wl_htc_poll(0);
++		if (sw_on && !m && eid == 0xff) {
++			eid = wl_htc_poll(wl_ifq_count ? 0 : 20);       /* sleeps until the modem client, the stack or iOS has something */
++		}
+ 		const char *lost = NULL;
+ 		if (eid == wl_wmi_ep && wl_msg_len >= 4) {
+ 			uint32_t ev = le32(wl_msg) & 0xffffffu, flen = 0;
+@@ -3380,7 +3426,7 @@ wl_run(void)
+ 		if (!m && eid == 0xff) {
+ 			if (wl_irq_on) {
+ 				wl_idle();
+-			} else {
++			} else if (!sw_on) {
+ 				wl_msleep(1);
+ 			}
+ 		}
+@@ -3392,7 +3438,7 @@ static void
+ wl_leave(void)
+ {
+ 	uint32_t v[3] = { 0, 0, 0 };
+-	if (vs_on || sw_on) {
++	if (vs_on) {
+ 		return;
+ 	}
+ 	(void)wl_wmi_simple(WMI_VDEV_DOWN_CMDID, TAG_VDEV_DOWN, v, 1);
+@@ -3414,8 +3460,7 @@ wl_join(void)
+ 		return vs_join();
+ 	}
+ 	if (sw_on) {
+-		printf("SAGIT WIFI: joining is not there yet\n");
+-		return false;
++		sw_scan_wait();
+ 	}
+ 	printf("SAILFISH WLAN: joining \"%s\": ch %u (%u MHz) snr %u cap %#x\n", wl_ssid, ch, freq, wl_bss.snr, wl_bss.cap);
+ 	wl_eapol_len = 0;
+diff --git a/iokit/Kernel/arm/SagitModem.cpp b/iokit/Kernel/arm/SagitModem.cpp
+index 901b90f..bb13f7f 100644
+--- a/iokit/Kernel/arm/SagitModem.cpp
++++ b/iokit/Kernel/arm/SagitModem.cpp
+@@ -53,6 +53,15 @@ extern "C" void sagit_wlan_frame(const uint8_t *f, uint32_t len, uint32_t ch, ui
+ extern "C" void sagit_wlan_scan_done(void);
+ extern "C" bool sagit_wlan_scan_wanted(void);
+ extern "C" void sagit_modem_wlan_mac(uint8_t mac[6]);
++extern "C" void sagit_wlan_gone(void);
++extern "C" void sagit_wlan_event(const uint8_t *wmi, uint32_t len);
++extern "C" void sagit_wlan_sent(uint32_t slot, uint32_t status);
++extern "C" void sagit_wlan_rx(const uint8_t *f, uint32_t len, bool protect);
++extern "C" const uint8_t *sagit_wlan_out_peek(uint32_t *kind, uint32_t *len, uint32_t *slot);
++extern "C" void sagit_wlan_out_done(void);
++#define SW_OUT_WMI      0                       /* the same numbers in sagit_wlan.h */
++#define SW_OUT_MGMT     1
++#define SW_OUT_DATA     2
+ static bool m11_on;                             /* sagit_wifi=11: stay up and scan when iOS asks */
+ extern "C" bool sagit_rpm_select(void);
+ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
+@@ -3713,6 +3722,14 @@ ce_poll(void)
+ 	return any;
+ }
+ 
++static bool
++ce_room(uint32_t c)
++{
++	struct ce_state *s = &ce[c];
++	uint32_t mask = s->src_n - 1, sw = ce_rri[c] & 0xFFFF;
++	return ce_up && ((sw - 1 - s->src_wr) & mask) != 0 && ((s->src_wr - sw) & mask) < ce_tx_slots(c) - 1;
++}
++
+ static bool
+ ce_send(uint32_t c, const void *data, uint32_t len, uint32_t transfer_id)
+ {
+@@ -3720,8 +3737,8 @@ ce_send(uint32_t c, const void *data, uint32_t len, uint32_t transfer_id)
+ 		return false;
+ 	}
+ 	struct ce_state *s = &ce[c];
+-	uint32_t mask = s->src_n - 1, sw = ce_rri[c] & 0xFFFF;
+-	if (((sw - 1 - s->src_wr) & mask) == 0 || ((s->src_wr - sw) & mask) >= ce_tx_slots(c) - 1) {
++	uint32_t mask = s->src_n - 1;
++	if (!ce_room(c)) {
+ 		s->tx_full++;
+ 		return false;
+ 	}
+@@ -3850,13 +3867,11 @@ htc_rx(uint32_t c, const uint8_t *d, uint32_t len)
+ 	}
+ 	uint32_t plen = MIN((uint32_t)h->len, len - (uint32_t)sizeof(*h));
+ 	if ((h->flags & HTC_FLAG_TRAILER) != 0 && h->trailer <= plen) {
+-		const uint8_t *t = p + plen - h->trailer;   /* records {id, len, data}; id 1 = credits */
+-		for (uint32_t o = 0; o + 2 <= h->trailer && o + 2 + t[o + 1] <= h->trailer; o += 2 + t[o + 1]) {
+-			if (t[o] == 1) {
+-				for (uint32_t i = 0; i + 1 < t[o + 1]; i += 2) {
+-					if (t[o + 2 + i] < EP_MAX) {
+-						ep[t[o + 2 + i]].credits = (uint8_t)(ep[t[o + 2 + i]].credits + t[o + 3 + i]);
+-					}
++		const uint8_t *t = p + plen - h->trailer;   /* records {id, len, pad, pad, data}; id 1: {endpoint, credits, pad, pad} */
++		for (uint32_t o = 0; o + 4 <= h->trailer && o + 4 + t[o + 1] <= h->trailer; o += 4 + t[o + 1]) {
++			for (uint32_t i = 0; t[o] == 1 && i + 4 <= t[o + 1]; i += 4) {
++				if (t[o + 4 + i] < EP_MAX) {
++					ep[t[o + 4 + i]].credits = (uint8_t)(ep[t[o + 4 + i]].credits + t[o + 5 + i]);
+ 				}
+ 			}
+ 		}
+@@ -4014,7 +4029,7 @@ wmi_svc_ready(const uint8_t *p, uint32_t len)
+ 			break;
+ 		}
+ 		const uint8_t *v = p + o + 4;
+-		if (tag == TAG_SERVICE_READY && l >= 16) {
++		if (tag == TAG_SERVICE_READY && l >= 40) {
+ 			uint32_t fw, a0, rf;
+ 			memcpy(&fw, v, 4);
+ 			memcpy(&a0, v + 4, 4);
+@@ -4243,6 +4258,8 @@ scan_start(void)
+ #define H2T_FRAG_DESC_BANK_CFG 6
+ #define T2H_VERSION_CONF    0x00
+ #define T2H_RX_IN_ORD_PADDR_IND 0x12
++#define T2H_TX_COMPL_IND    0x07
++#define T2H_MGMT_TX_COMPL   0x0E
+ #define HTT_RING_SIZE       256
+ #define HTT_BUF_SIZE        2048
+ #define HTT_MAX_PENDING_TX  (1024 + 32)
+@@ -4286,6 +4303,113 @@ htt_publish(void)
+ static uint8_t *put16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); return p + 2; }
+ static uint8_t *put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); return p + 8; }
+ 
++/*
++ * M11: frames of the front end. The frame lies in tx_blk (2 KB per slot, slot = msdu id < TX_SLOTS), its fragment descriptor
++ * in the bank that htt_configure announced (ath10k_htt_tx_64 with continuous_frag_desc). The slot comes back with sagit_wlan_sent().
++ */
++#define H2T_TX_FRM          1
++#define TX_SLOTS            32u
++#define TX_SLOT_SIZE        2048u
++#define TX_PREFETCH         50u                 /* the firmware's classifier looks at the first bytes */
++#define TAG_MGMT_TX_CMD     0x1A6
++#define CMD_MGMT_TX         0x7008
++#define SVC_MGMT_TX_WMI     76
++static uint8_t *tx_blk;
++static uint64_t tx_pa;
++static uint32_t tx_frames, rx_frames, rx_bad;
++
++static bool
++air_send(const uint8_t *f, uint32_t len, bool mgmt, uint32_t slot)
++{
++	uint64_t pa = tx_pa + slot * TX_SLOT_SIZE;
++	uint8_t *b = tx_blk + slot * TX_SLOT_SIZE, m[112] = {}, *p = m;
++
++	if (len < 24 || len > TX_SLOT_SIZE - 4) {
++		return true;                            /* never: dropped, its slot times out */
++	}
++	memcpy(b, f, len);
++	bzero(b + len, 4);
++	if (mgmt && wmi_svc(SVC_MGMT_TX_WMI)) {         /* ath10k_wmi_tlv_op_gen_mgmt_tx_send: by reference, the first 64 bytes inline */
++		uint32_t n = (MIN(len, 64u) + 3) & ~3u;
++		p = wmi_put_tlv(p, TAG_MGMT_TX_CMD, 28);
++		p = put32(p, 0);                        /* vdev */
++		p = put32(p, slot);
++		p = put32(p, 0);                        /* home channel */
++		p = put64(p, pa);
++		p = put32(p, len);
++		p = put32(p, n);
++		p = wmi_put_tlv(p, TAG_ARRAY_BYTE, n);
++		memcpy(p, f, MIN(len, n));
++		mb();
++		return wmi_send(CMD_MGMT_TX, m, (uint32_t)(p - m) + n);
++	}
++	uint32_t pre = (MIN(len, TX_PREFETCH) + 3) & ~3u;
++	uint64_t frag = pa;
++	if (!mgmt) {
++		uint8_t *d = htt_bank + slot * HTT_EXT_DESC_SIZE;
++		bzero(d, HTT_EXT_DESC_SIZE);
++		uint8_t *q = put32(d + 24, (uint32_t)pa);       /* frags[0]: low, high, length */
++		q = put16(q, (uint16_t)(pa >> 32));
++		put16(q, (uint16_t)len);
++		frag = htt_bank_pa + slot * HTT_EXT_DESC_SIZE;
++	}
++	*p++ = H2T_TX_FRM;
++	*p++ = (uint8_t)(1u | (mgmt ? 3u : 1u) << 5);   /* MAC header present, management or native Wi-Fi */
++	p = put16(p, (uint16_t)((mgmt ? 17u : 16u) << 6 | 1u << 11));   /* vdev 0, tid, POSTPONED */
++	p = put16(p, (uint16_t)len);
++	p = put16(p, (uint16_t)slot);
++	p = put64(p, frag);
++	p = put32(p, 0xFFFF);                           /* no peer id, home channel */
++	memcpy(p, f, MIN(len, pre));
++	mb();
++	return htt_send(m, (uint32_t)(p - m) + pre);
++}
++
++/* Everything the front end has queued, as long as the rings have room. */
++static void
++air_pump(void)
++{
++	uint32_t kind, len, slot;
++	const uint8_t *d;
++	while (tx_blk != NULL && htt_state == 2 && (d = sagit_wlan_out_peek(&kind, &len, &slot)) != NULL) {
++		if (kind == SW_OUT_DATA || (kind == SW_OUT_MGMT && !wmi_svc(SVC_MGMT_TX_WMI))) {
++			if (!ce_room(4)) {
++				return;
++			}
++		} else if (wmiq_tail - wmiq_head >= WMIQ_LEN) {
++			return;
++		}
++		if (kind == SW_OUT_WMI) {
++			(void)htc_wmi_send(d, len);
++		} else if (slot < TX_SLOTS) {
++			(void)air_send(d, len, kind == SW_OUT_MGMT, slot);
++			tx_frames++;
++		}
++		sagit_wlan_out_done();
++	}
++}
++
++/*
++ * One received frame (htt_rx_desc_v2 in front of it). Only frames whose descriptor says done, native Wi-Fi and free of errors go up,
++ * together with the hardware's word on whether they came encrypted.
++ */
++#define RX_ATT_DONE         (1u << 31)
++#define RX_ATT_BAD          (1u << 30 | 1u << 29 | 1u << 28 | 1u << 27 | 1u << 17 | 1u << 16)      /* FCS, decrypt, MIC, lengths, overflow */
++static void
++air_rx(uint64_t pa, uint32_t len)
++{
++	const uint8_t *b = htt_buf + (pa - htt_buf_pa);
++	const volatile uint32_t *d = (const volatile uint32_t *)b;
++	uint32_t att = d[OFF_ATTENTION], n = d[OFF_MSDU_START] & 0x3FFF;
++	n = MIN(MIN(n, len), (uint32_t)HTT_BUF_SIZE - 4 * OFF_MSDU_PAYLOAD);
++	if ((att & RX_ATT_DONE) == 0 || (att & RX_ATT_BAD) != 0 || ((d[OFF_MSDU_START + 2] >> 8) & 3) != 1 || n < 32) {
++		rx_bad++;
++		return;
++	}
++	rx_frames++;
++	sagit_wlan_rx(b + 4 * OFF_MSDU_PAYLOAD, n, (d[OFF_MPDU_START] & (1u << 13)) != 0);
++}
++
+ static void
+ htt_configure(const char *why)
+ {
+@@ -4368,6 +4492,9 @@ htt_start(void)
+ 	htt_bank_pa = pa + ring;
+ 	htt_buf = htt_blk + ring + bank;
+ 	htt_buf_pa = pa + ring + bank;
++	if (m11_on && (tx_blk = (uint8_t *)pool_alloc(TX_SLOTS * TX_SLOT_SIZE, &tx_pa)) == NULL) {
++		LOG("M11: no memory for frames, scanning only");
++	}
+ 	htt_state = 1;
+ 	htt_req_ms = g_ms;
+ 	uint8_t m[4] = { H2T_VERSION_REQ, 0, 0, 0 };
+@@ -4398,10 +4525,27 @@ htt_rx(const uint8_t *p, uint32_t len)
+ 				continue;
+ 			}
+ 			htt_msdus++;
+-			htt_post(pa);                       /* recycle: data frames are for later */
++			if (m11_on && (p[1] & 0x20) == 0) {     /* not the firmware's own offload buffers */
++				uint16_t ml;
++				memcpy(&ml, d + 8, 2);
++				air_rx(pa, ml);
++			}
++			htt_post(pa);
+ 		}
+ 		htt_publish();
+ 	}
++	if (m11_on && type == T2H_TX_COMPL_IND && len >= 4) {
++		for (uint32_t i = 0; i < p[2] && 4 + 2 * (i + 1) <= len; i++) {
++			uint16_t id;
++			memcpy(&id, p + 4 + 2 * i, 2);
++			sagit_wlan_sent(id, p[1] & 7);
++		}
++	}
++	if (m11_on && type == T2H_MGMT_TX_COMPL && len >= 12) {
++		uint32_t v[2];
++		memcpy(v, p + 4, 8);
++		sagit_wlan_sent(v[0], v[1]);
++	}
+ }
+ 
+ static void
+@@ -4472,6 +4616,10 @@ scan_mgmt_rx(const uint8_t *t, uint32_t len)
+ 		return;
+ 	}
+ 	flen = MIN(hdr[4], flen);
++	if (m11_on && flen >= 24 && (f[0] & 0x0C) == 0 && (f[0] >> 4) != 8 && (f[0] >> 4) != 5) {
++		sagit_wlan_event(t - 4, len + 4);       /* authentication, association, deauthentication: for the join code */
++		return;
++	}
+ 	if (flen < 36 || (f[0] & 0x0C) != 0 || ((f[0] >> 4) != 8 && (f[0] >> 4) != 5)) {
+ 		return;                                 /* beacons and probe responses only */
+ 	}
+@@ -4518,6 +4666,41 @@ scan_mgmt_rx(const uint8_t *t, uint32_t len)
+ 	LOG("M9: t=%u ms: net %2u: ch %3u %4d dBm", g_ms, nbss, b->chan, b->rssi);   /* no names or addresses logged */
+ }
+ 
++/* Management frames that went out over WMI: one report, or a bundle of them (host_capab bit 9 asks for bundles). */
++#define WMI_EV_MGMT_TX_COMPL        0x7006
++#define WMI_EV_MGMT_TX_BUNDLE       0x7007
++#define TAG_MGMT_TX_COMPL           0x1A7
++#define TAG_MGMT_TX_BUNDLE          0x228
++static void
++mgmt_sent(const uint8_t *t, uint32_t len)
++{
++	const uint8_t *arr[2] = {};
++	uint32_t n = 0, arrs = 0, max = ~0u, v[2];
++	for (uint32_t o = 0; o + 4 <= len;) {
++		uint16_t l, tag;
++		memcpy(&l, t + o, 2);
++		memcpy(&tag, t + o + 2, 2);
++		if (o + 4 + l > len) {
++			break;
++		}
++		if (tag == TAG_MGMT_TX_COMPL && l >= 8) {
++			memcpy(v, t + o + 4, 8);
++			sagit_wlan_sent(v[0], v[1]);
++		} else if (tag == TAG_MGMT_TX_BUNDLE && l >= 4) {
++			memcpy(&n, t + o + 4, 4);
++		} else if (tag == TAG_ARRAY_UINT32 && arrs < 2) {       /* the slots, then their status */
++			arr[arrs++] = t + o + 4;
++			max = MIN(max, l / 4u);
++		}
++		o += 4 + l;
++	}
++	for (uint32_t i = 0; arrs == 2 && i < MIN(n, max); i++) {
++		memcpy(&v[0], arr[0] + 4 * i, 4);
++		memcpy(&v[1], arr[1] + 4 * i, 4);
++		sagit_wlan_sent(v[0], v[1]);
++	}
++}
++
+ static void
+ wmi_rx(const uint8_t *d, uint32_t len)
+ {
+@@ -4569,7 +4752,16 @@ wmi_rx(const uint8_t *d, uint32_t len)
+ 	case WMI_EV_MGMT_RX:
+ 		scan_mgmt_rx(d + 4, len - 4);
+ 		break;
++	case WMI_EV_MGMT_TX_COMPL:
++	case WMI_EV_MGMT_TX_BUNDLE:
++		if (m11_on) {
++			mgmt_sent(d + 4, len - 4);
++		}
++		break;
+ 	default:
++		if (m11_on) {
++			sagit_wlan_event(d, len);
++		}
+ 		break;
+ 	}
+ }
+@@ -4584,6 +4776,9 @@ radio_poll(unsigned ms)
+ 	}
+ 	(void)ce_poll();
+ 	htt_poll();
++	if (m11_on) {
++		air_pump();
++	}
+ 	if (m11_on && scan_started && !scanning && sagit_wlan_scan_wanted()) {
+ 		next_scan_ms = g_ms;
+ 	}
+@@ -4911,6 +5106,10 @@ m4(unsigned watch_s)
+ 			IOSleep(step);
+ 			ms += step;
+ 		}
++		if (m11_on) {
++			sagit_wlan_gone();
++			LOG("M11: %u frames out, %u in, %u damaged or not ours", tx_frames, rx_frames, rx_bad);
++		}
+ 		if (glink) {
+ 			m5_ok = glink_summary();
+ 			for (unsigned i = 0; i < q_srv_count; i++) {
+-- 
+2.53.0
+

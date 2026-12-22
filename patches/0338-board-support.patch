@@ -1,0 +1,167 @@
+From 79bf5f58ff6df31f348aea2f86344ebd32747cca Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:35:05 +0100
+Subject: [PATCH] Copy raw reads and writes of the second volume through a
+ kernel buffer
+
+The raw device handed the caller's address to the strategy function, which
+copied to it while it held the storage lock. The first read never returned.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_data.h | 92 ++++++++++++++++++++++++++++++++++----------
+ bsd/dev/sweet_ufs.c  | 10 +++++
+ 2 files changed, 81 insertions(+), 21 deletions(-)
+
+diff --git a/bsd/dev/sagit_data.h b/bsd/dev/sagit_data.h
+index 9a89e0e..8350020 100644
+--- a/bsd/dev/sagit_data.h
++++ b/bsd/dev/sagit_data.h
+@@ -170,28 +170,15 @@ sagit_data_init(const char *want)
+ 	printf("SAGIT DATA: mode %u, %llu MiB at partition block 0x%llx\n", mode, SD_BLOCKS >> 8, SD_LABEL + 1);
+ }
+ 
+-static void
+-sd_strategy(buf_t bp)
++/* count bytes at off of the volume, to or from kernel memory. *done: how much of it happened. The caller has checked the range. */
++static int
++sd_transfer(uint64_t off, uint8_t *mem, uint32_t count, bool rd, uint32_t *done)
+ {
+ 	int error = 0;
+-	caddr_t vaddr = NULL;
+-	uint64_t off = (uint64_t)buf_blkno(bp) * sd.secsize, bytes = SD_BLOCKS * UFS_BLOCK;
+-	uint32_t count = buf_count(bp);
+-	bool rd = buf_flags(bp) & B_READ;
++	uint32_t at = 0;
+ 
+-	buf_setresid(bp, count);
+-	if (sd.mode == 0 || (!rd && !sd.open)) {
+-		error = sd.mode == 0 ? ENXIO : EIO;
+-	} else if (off > bytes || count > bytes - off) {
+-		error = EINVAL;
+-	} else if (count != 0 && buf_map(bp, &vaddr)) {
+-		error = EIO;
+-	}
+-	if (error || count == 0) {
+-		goto done;
+-	}
+ 	lck_mtx_lock(&sweet_ufs_lock);
+-	for (uint32_t at = 0; at < count && !error;) {
++	while (at < count && !error) {
+ 		uint64_t pos = off + at, lba = sd.first + 1 + pos / UFS_BLOCK;
+ 		uint32_t skip = (uint32_t)(pos % UFS_BLOCK), n = MIN(count - at, BOUNCE_SIZE - skip);
+ 		uint32_t blocks = (skip + n + UFS_BLOCK - 1) / UFS_BLOCK;
+@@ -203,17 +190,80 @@ sd_strategy(buf_t bp)
+ 			break;
+ 		}
+ 		if (rd) {
+-			memcpy(vaddr + at, bounce + skip, n);
++			memcpy(mem + at, bounce + skip, n);
+ 		} else {
+-			memcpy(bounce + skip, vaddr + at, n);
++			memcpy(bounce + skip, mem + at, n);
+ 			error = sd_write(lba, blocks);
+ 		}
+ 		if (!error) {
+ 			at += n;
+-			buf_setresid(bp, count - at);
+ 		}
+ 	}
+ 	lck_mtx_unlock(&sweet_ufs_lock);
++	*done = at;
++	return error;
++}
++
++/*
++ * /dev/rsagitdata. Not through physio(): that hands the caller's own address to the strategy function, which copies as if it were
++ * kernel memory. The first read of the volume hung in that copy (22 December, virtual machine).
++ */
++#define SD_RAW          0x10000u
++static int
++sd_raw(struct uio *uio, bool rd)
++{
++	const uint64_t bytes = SD_BLOCKS * UFS_BLOCK;
++	int error = 0;
++
++	if (sd.mode == 0 || (!rd && !sd.open)) {
++		return sd.mode == 0 ? ENXIO : EIO;
++	}
++	if (uio_offset(uio) < 0 || uio_resid(uio) < 0 || ((uint64_t)uio_offset(uio) | (uint64_t)uio_resid(uio)) % sd.secsize) {
++		return EINVAL;
++	}
++	uint8_t *mem = kalloc_data(SD_RAW, Z_WAITOK | Z_ZERO);
++	if (!mem) {
++		return ENOMEM;
++	}
++	while (!error && uio_resid(uio) > 0) {
++		uint64_t off = (uint64_t)uio_offset(uio);
++		if (off >= bytes) {
++			error = rd ? 0 : ENOSPC;        /* reading at the end: nothing more */
++			break;
++		}
++		uint32_t n = (uint32_t)MIN(MIN((uint64_t)uio_resid(uio), bytes - off), SD_RAW), done;
++		error = rd ? sd_transfer(off, mem, n, true, &done) : uiomove((const char *)mem, (int)n, uio);
++		if (!error) {
++			error = rd ? uiomove((const char *)mem, (int)n, uio) : sd_transfer(off, mem, n, false, &done);
++		}
++	}
++	kfree_data(mem, SD_RAW);
++	return error;
++}
++
++static void
++sd_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * sd.secsize, bytes = SD_BLOCKS * UFS_BLOCK;
++	uint32_t count = buf_count(bp);
++	bool rd = buf_flags(bp) & B_READ;
++
++	buf_setresid(bp, count);
++	if (sd.mode == 0 || (!rd && !sd.open)) {
++		error = sd.mode == 0 ? ENXIO : EIO;
++	} else if (off > bytes || count > bytes - off) {
++		error = EINVAL;
++	} else if (count != 0 && buf_map(bp, &vaddr)) {
++		error = EIO;
++	}
++	if (error || count == 0) {
++		goto done;
++	}
++	uint32_t moved = 0;
++	error = sd_transfer(off, (uint8_t *)vaddr, count, rd, &moved);
++	buf_setresid(bp, count - moved);
+ 	buf_unmap(bp);
+ done:
+ 	if (error) {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 53dcf93..a4f36b1 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1114,12 +1114,22 @@ sweet_ufs_psize(__unused dev_t dev)
+ static int
+ sweet_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
++#if SAGIT_DATA_VOLUME
++	if (minor(dev) == 1) {
++		return sd_raw(uio, true);
++	}
++#endif
+ 	return physio(sweet_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)UFS_SECSIZE(dev));
+ }
+ 
+ static int
+ sweet_ufs_write(dev_t dev, struct uio *uio, __unused int ioflag)
+ {
++#if SAGIT_DATA_VOLUME
++	if (minor(dev) == 1) {
++		return sd_raw(uio, false);
++	}
++#endif
+ 	if (!sagit_ufs_accepts_writes()) {
+ 		return EROFS;
+ 	}
+-- 
+2.53.0
+
