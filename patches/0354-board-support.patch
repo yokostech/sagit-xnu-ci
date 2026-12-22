@@ -1,0 +1,134 @@
+From d7989421b016bb5fe8c6c95c5e4dfd7edc57831a Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:16:58 +0100
+Subject: [PATCH] sagit: volume down is a volume key once the pad has proven
+ itself as Home
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_home.h   |  9 +++++++++
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/dev/sweet_keys.c   | 23 +++++++++++++++++++++--
+ bsd/dev/sweet_touch.c  | 10 ++++++++++
+ 4 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sagit_home.h b/bsd/dev/sagit_home.h
+index cb3aa99..8f6752a 100644
+--- a/bsd/dev/sagit_home.h
++++ b/bsd/dev/sagit_home.h
+@@ -4,6 +4,7 @@
+ struct sagit_home {
+ 	unsigned mode; /* 0 automatic, 1 side, 2 center */
+ 	bool center, down;
++	unsigned good; /* complete presses of the pad since it took over */
+ };
+ static inline int
+ home_change(struct sagit_home *h, bool center, bool down)
+@@ -11,13 +12,21 @@ home_change(struct sagit_home *h, bool center, bool down)
+ 	if (center && down && !h->mode) { h->center = true; }
+ 	if (center != (h->mode == 2 || h->center) || down == h->down) { return -1; }
+ 	h->down = down;
++	if (center && !down && h->good < 1000) { h->good++; }
+ 	return down;
+ }
++/* The pad is Home and has shown three presses: the side key may be a volume key. */
++static inline bool
++home_proven(const struct sagit_home *h)
++{
++	return (h->center || h->mode == 2) && h->good >= 3;
++}
+ static inline int
+ home_retire(struct sagit_home *h)
+ {
+ 	int edge = home_change(h, true, false);
+ 	h->center = false;
++	h->good = 0;
+ 	return edge;
+ }
+ #endif
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index c12d390..1ff7b88 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "au0353"
++#define SAGIT_BUILD_TAG "au0354"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 2782dab..809451d 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -32,6 +32,8 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
++extern bool sagit_home_proven(void);                            /* sweet_touch.c */
++extern void sagit_home_retire(void);
+ extern void sagit_input_note(const char *fmt, ...) __printflike(1, 2);
+ extern void sagit_scan_rescue(void);
+ extern void sagit_overlay_toggle(void);         /* sweet_perf.c */
+@@ -680,9 +682,9 @@ keys_wait(void)
+ static void
+ keys_thread(void *arg, wait_result_t result)
+ {
+-	const int code[3] = {KEY_POWER, KEY_VOLUP, sagit_volume_down ? KEY_VOLDOWN : KEY_HOME};
++	int code[3] = {KEY_POWER, KEY_VOLUP, sagit_volume_down ? KEY_VOLDOWN : KEY_HOME};
+ 	int state[3] = {0, 0, 0};
+-	unsigned errors = 0, volup_polls = 0;
++	unsigned errors = 0, volup_polls = 0, voldn_polls = 0;
+ 	(void)arg;
+ 	(void)result;
+ 	for (;;) {
+@@ -708,6 +710,23 @@ keys_thread(void *arg, wait_result_t result)
+ 		} else {
+ 			volup_polls = 0;
+ 		}
++		/*
++		 * Volume down is Home until the pad under the glass has proven itself as Home (three presses); from then on it is
++		 * a volume key, as on an iPhone 8. What it is, is decided when it goes down. Held 2 s it is Home again, until the
++		 * pad has proven itself once more: the way out when the pad dies without a word.
++		 */
++		if (sagit_keys && !sagit_volume_down && pok) {
++			if (now[2] && !state[2]) {
++				code[2] = sagit_home_proven() ? KEY_VOLDOWN : KEY_HOME;
++				voldn_polls = 0;
++			} else if (now[2] && code[2] == KEY_VOLDOWN && ++voldn_polls == 100) {
++				sweet_hid_key(KEY_VOLDOWN, 0);
++				sagit_home_retire();
++				code[2] = KEY_HOME;
++				sweet_hid_key(KEY_HOME, 1);
++				sagit_input_note("Home is the side key again");
++			}
++		}
+ 		if (!pok && keys_pon_apid != KEYS_NO_APID && (errors++ % 250u) == 0) {
+ 			printf("SWEET KEYS: PON read error arb-status=%#x\n", status);
+ 		}
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 5c4da43..a83e7cc 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -422,6 +422,16 @@ sagit_home_event(bool center, bool down)
+ 	lck_mtx_unlock(&home_lock);
+ }
+ 
++bool sagit_home_proven(void);                                   /* sweet_keys.c: what Volume down is */
++bool
++sagit_home_proven(void)
++{
++	lck_mtx_lock(&home_lock);
++	bool result = home_proven(&home);
++	lck_mtx_unlock(&home_lock);
++	return result;
++}
++
+ void sagit_home_retire(void);
+ void
+ sagit_home_retire(void)
+-- 
+2.53.0
+
