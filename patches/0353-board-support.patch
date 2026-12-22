@@ -1,0 +1,509 @@
+From be4c01a6f79b5780cf14c835713b692ce335d51d Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:28:09 +0100
+Subject: [PATCH] sagit: buttons described like the phone's own, one lock for
+ secure calls, sound start mark, pad loop that recovers
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_fpc.c                      |  37 +++++--
+ bsd/dev/sagit_status.h                   |   2 +-
+ bsd/dev/sweet_gpu.c                      |  23 +++++
+ iokit/Kernel/arm/SagitAudio.cpp          | 124 +++++++++++++++++------
+ iokit/Kernel/arm/SagitClick.h            |   8 +-
+ iokit/Kernel/arm/SagitModem.cpp          |   5 +
+ iokit/Kernel/arm/hid/IOHIDEventService.h |   3 +
+ iokit/Kernel/arm/hid/SweetHID.cpp        |  26 ++++-
+ pexpert/gen/bootargs.c                   |   4 +-
+ 9 files changed, 185 insertions(+), 47 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index b91ee98..8274b73 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -43,6 +43,7 @@ fpc_trail_add(const char *c)
+ 	if (!*c || !strncmp(c, "own", 3) || !strncmp(c, "pub", 3)) { return; }
+ 	char *last = strrchr(t, ' ');
+ 	last = last ? last + 1 : t;
++	if (*t && !strcmp(c, last)) { return; } /* the same again: once is enough */
+ 	if (*t && !strncmp(c, "nav", 3) && !strncmp(last, "nav", 3)) {
+ 		*last = 0;              /* the navigation counter replaces its last value */
+ 	}
+@@ -666,30 +667,52 @@ nav_run(void)
+ 			why = result;
+ 		}
+ 		if (ready) {
++			/*
++			 * The pad is Home for the rest of the boot. Not its end: a finger that rests on it for 7 s (Home is let go,
++			 * the side key works, and the pad again after it was free once), a burst of edges (a pause), one bad answer.
++			 */
+ 			bool down = false, armed = g != 0;
+-			unsigned active = 0, count = 0, idle = 0, storm = 0, marked = ~0u;
++			unsigned active = 0, count = 0, idle = 0, storm = 0, pauses = 0, bad = 0, marked = ~0u;
+ 			irq[2] = (3 << 5) | (1 << 4) | (1 << 2) | 2;
+ 			irq[3] = 0;
+ 			for (;;) {
+ 				fpc_status("%s nav %u", g ? "Goodix" : "FPC", count);
+ 				if (count != marked) { marked = count; fpc_mark("Fnav%u", count); }
+-				fpc_sleep_ms(12);
+-				if (!(irq[3] & 1) && (armed || g) && ++idle < (down ? 5u : 80u)) { storm = 0; continue; }
+-				if (++storm > 32 || !nav_sample(g != 0, &down)) { break; }
++				fpc_sleep_ms(armed ? 12 : 60);
++				if (!(irq[3] & 1)) {
++					storm = 0;
++					if (++idle < (!armed ? 1u : down ? 5u : 80u)) { continue; }
++					pauses = 0;
++				} else if (++storm > 32) {
++					if (++pauses > 20) { break; }
++					fpc_sleep_ms(250);
++					storm = 0;
++					continue;
++				}
+ 				idle = 0;
+ 				irq[3] = 0;
++				if (!nav_sample(g != 0, &down)) {
++					if (quarantine || ++bad > 3) { break; }
++					fpc_sleep_ms(100);
++					continue;
++				}
++				bad = 0;
+ 				if (!down) { armed = true; }
+ 				if (armed) {
+ 					if (down && !active) { count++; }
+ 					sagit_home_event(true, down);
+ 				}
+ 				active = down ? active + 1 : 0;
+-				if (active > 120) { break; }
++				if (active > 120) {
++					sagit_home_retire();
++					armed = false;
++					active = 0;
++				}
+ 			}
+ 			sagit_home_retire();
+-			fpc_mark("Fstop%u%s", count, storm > 32 ? "st" : active > 120 ? "hd" : "");
++			fpc_mark("Fstop%u%s", count, storm > 32 ? "st" : "");
+ 			snprintf(result, sizeof(result), "%c stop %u %.18s", g ? 'G' : 'F', count,
+-			    storm > 32 ? "storm" : active > 120 ? "held" : nav_detail[0] ? nav_detail : fpc_state);
++			    storm > 32 ? "storm" : nav_detail[0] ? nav_detail : fpc_state);
+ 			why = result;
+ 		}
+ 		if (appid && !quarantine) {
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 9fd0f9b..c12d390 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "au0352"
++#define SAGIT_BUILD_TAG "au0353"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 7873c7b..e9cc745 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1512,6 +1512,29 @@ scm_call_fn(uint64_t fn, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, u
+ 	return scm_extra(fn, arginfo, a, b, c, 0, r);
+ }
+ 
++/* For the modem driver, which makes its own calls. */
++void sagit_secure_lock(bool on);
++void
++sagit_secure_lock(bool on)
++{
++	if (on) {
++		lck_mtx_lock(&sagit_scm_lock);
++	} else {
++		lck_mtx_unlock(&sagit_scm_lock);
++	}
++}
++
++/* The sound driver's (SagitAudio.cpp): only the ADSP (PAS id 1), and only what Android calls for it. */
++int64_t sagit_pas_call(uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1);
++int64_t
++sagit_pas_call(uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1)
++{
++	if (a != 1 || (cmd != 1 && cmd != 2 && cmd != 5 && cmd != 7)) {
++		return -1;
++	}
++	return scm_call(2, cmd, arginfo, a, b, c, r1);
++}
++
+ int64_t sagit_nav_call(unsigned op, uint32_t id, uint32_t len, uint64_t r[3]);
+ int64_t
+ sagit_nav_call(unsigned op, uint32_t id, uint32_t len, uint64_t r[3])
+diff --git a/iokit/Kernel/arm/SagitAudio.cpp b/iokit/Kernel/arm/SagitAudio.cpp
+index de239f4..f90246b 100644
+--- a/iokit/Kernel/arm/SagitAudio.cpp
++++ b/iokit/Kernel/arm/SagitAudio.cpp
+@@ -41,6 +41,7 @@
+ #include <sys/param.h>
+ #include <sys/uio.h>
+ 
++extern "C" int64_t sagit_pas_call(uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" bool sagit_rpm_select(void);                                 /* sweet_rpm.c */
+ extern "C" bool sweet_rpm_rail_level(uint32_t type, uint32_t level);
+@@ -178,36 +179,14 @@ pool_alloc(uint64_t size, uint64_t *pa)
+ 
+ /* ---------------------------------------------------------------- TrustZone */
+ 
+-static uint64_t
+-smc(uint64_t a[8])
+-{
+-	register uint64_t x0 __asm__("x0") = a[0], x1 __asm__("x1") = a[1], x2 __asm__("x2") = a[2],
+-	    x3 __asm__("x3") = a[3], x4 __asm__("x4") = a[4], x5 __asm__("x5") = a[5], x6 __asm__("x6") = a[6],
+-	    x7 __asm__("x7") = a[7];
+-	__asm__ volatile ("smc #0"
+-            : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+-            :
+-            : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+-	a[0] = x0; a[1] = x1; a[2] = x2; a[3] = x3; a[4] = x4; a[5] = x5; a[6] = x6; a[7] = x7;
+-	return x0;
+-}
+-
+-/* A standard SCM call; long calls return INTERRUPTED (1): resume with x0 = 1 and x6. */
++/*
++ * A peripheral loader call (PAS), under the one lock of all secure calls (sweet_gpu.c): the GPU's and the fingerprint
++ * sensor's calls may come at the same time from another core. Interrupted and busy answers are handled there.
++ */
+ static uint64_t
+ scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *res1)
+ {
+-	uint64_t args[8] = { fn, arginfo, a, b, c, 0, 0, 0 };
+-
+-	smc(args);
+-	for (unsigned n = 0; args[0] == 1 && n < 100000; n++) {
+-		uint64_t again[8] = { 1, arginfo, a, b, c, 0, args[6], 0 };
+-		memcpy(args, again, sizeof(args));
+-		smc(args);
+-	}
+-	if (res1 != NULL) {
+-		*res1 = args[1];
+-	}
+-	return args[0];
++	return (uint64_t)sagit_pas_call(fn & 0xff, (uint32_t)arginfo, a, b, c, res1);
+ }
+ 
+ /* ---------------------------------------------------------------- SMEM and SMP2P */
+@@ -2203,6 +2182,66 @@ static uint8_t *amp_file[2];            /* with speaker protection, plain */
+ static uint32_t amp_file_len[2];
+ static unsigned amp_which;
+ 
++/*
++ * The mark of a start that was cut off. If starting the ADSP takes the phone down, the same image would do it again at every
++ * boot. So the step in progress stands in memory that Linux, too, reads after a reset: the last page of Android's crash log
++ * (ramoops, 0xb0000000 + 2 MB, its pmsg part; the console part before it is sweet_early.c's). A start that finds one leaves
++ * the sound off once, says where it stopped and clears it; the start after that tries again. Device memory: words only.
++ */
++#define MARK_PA         0xb01ff000ull
++#define MARK_MAGIC      0x31444e53u             /* SND1 */
++static volatile uint32_t *mark;                 /* magic, the step (24 bytes), the sum of these seven words */
++static bool mark_on;
++
++static void
++mark_set(const char *step)
++{
++	uint32_t w[7] = { MARK_MAGIC }, sum = 0;
++	if (mark == NULL || (step == NULL && !mark_on)) {
++		return;
++	}
++	mark_on = step != NULL;
++	mark[7] = 0;                            /* not valid while it changes */
++	mb();
++	if (step == NULL) {
++		mark[0] = 0;
++		mb();
++		return;
++	}
++	strlcpy((char *)&w[1], step, sizeof(w) - 4);
++	for (unsigned i = 0; i < 7; i++) {
++		mark[i] = w[i];
++		sum += w[i];
++	}
++	mb();
++	mark[7] = ~sum;
++	mb();
++}
++
++/* What the last start left, or NULL. Cleared by this. */
++static const char *
++mark_take(void)
++{
++	static uint32_t w[8];
++	uint32_t sum = 0;
++	mark = (volatile uint32_t *)ml_io_map(MARK_PA, 0x1000);
++	if (mark == NULL) {
++		return NULL;
++	}
++	for (unsigned i = 0; i < 8; i++) {
++		w[i] = mark[i];
++		sum += i < 7 ? w[i] : 0;
++	}
++	bool left = w[0] == MARK_MAGIC && w[7] == ~sum;
++	w[7] = 0;
++	mark_on = true;
++	mark_set(NULL);
++	for (char *c = (char *)&w[1]; *c != 0; c++) {
++		*c = *c < ' ' || *c > '~' ? '?' : *c;
++	}
++	return left ? (const char *)&w[1] : NULL;
++}
++
+ static void
+ session_close(const char *why)
+ {
+@@ -2210,6 +2249,7 @@ session_close(const char *why)
+ 	stream_close();
+ 	afe_stop();
+ 	sess_on = false;
++	mark_set(NULL);
+ 	LOG("t=%u.%03u session %u closed (%s): %llu frames played, %u gaps, %u underflows; in %llu, dropped %llu, silence left out %llu",
+ 	    T, sess_count, why, sess_frames, ring_gaps, underflows, frames_in, frames_dropped, frames_skipped);
+ }
+@@ -2246,7 +2286,9 @@ amp_up(void)
+ static bool
+ session_open(void)
+ {
+-	sess_count++;
++	if (sess_count++ == 0) {
++		mark_set("6 first sound");      /* the ADSP reads our memory for the first time */
++	}
+ 	LOG("t=%u.%03u session %u opens (%u frames waiting)", T, sess_count, ring_w - ring_r);
+ 	if (!afe_start()) {
+ 		au_step = "session failed (port)";
+@@ -2310,6 +2352,9 @@ session_poll(void)
+ 		(void)period_send(sess_next);
+ 		sess_next = (sess_next + 1) % PERIODS;
+ 	}
++	if (mark_on && sess_frames > 2 * RATE) {
++		mark_set(NULL);
++	}
+ 	if (now - amp_looked_ms > 5000) {
+ 		amp_looked_ms = now;
+ 		(void)sagit_amp_flags(&amp_status, &amp_temp);
+@@ -2343,6 +2388,9 @@ static void
+ au_say(const char *step)
+ {
+ 	au_step = step;
++	if (mark_on) {
++		mark_set(step);
++	}
+ 	sagit_input_note("SOUND %s", step);
+ 	LOG("t=%llu %s", now_ms(), step);
+ 	IOSleep(60);
+@@ -2385,9 +2433,8 @@ sink_run(void)
+ }
+ 
+ static void
+-audio_thread(void *arg, wait_result_t)
++audio_run(int level)
+ {
+-	int level = (int)(intptr_t)arg;
+ 	if (!audio_dev_init()) {                /* early: mediaserverd's plug-in opens it when the first sound plays */
+ 		return;
+ 	}
+@@ -2402,6 +2449,14 @@ audio_thread(void *arg, wait_result_t)
+ 	while (!sweet_gpu_ready() && now_ms() - t < 20000) {
+ 		IOSleep(100);
+ 	}
++	const char *left = mark_take();
++	if (left != NULL) {
++		static char text[64];
++		snprintf(text, sizeof(text), "left out once: the last start ended in \"%s\"", left);
++		au_say(text);
++		return;
++	}
++	mark_set("0");
+ 	au_say("1 firmware");
+ 	if (!fw_find()) {
+ 		au_say("no firmware");
+@@ -2478,12 +2533,14 @@ audio_thread(void *arg, wait_result_t)
+ 			}
+ 			au_say(au_ok ? (amp_which == 0 ? "ready" : "ready (plain)") : amp ? "no memory access" : port ? "amplifier does not start" :
+ 			    "the port does not start");
++			mark_set(NULL);
+ 			ring_r = ring_w;        /* what iOS played before there was sound */
+ 		} else if (!tried && now_ms() - t3 > 20000) {
+ 			tried = true;
+ 			LOG("3: APR %s, core state %d", glink_chan_up(ACHAN) ? "up" : "down", adsp_core_state);
+ 			glink_summary();
+ 			au_say("ADSP services silent");
++			mark_set(NULL);
+ 		}
+ 		if (slave != NULL && (*slave & SLAVE_ERR_FATAL) != 0) {
+ 			LOG("the ADSP crashed (slave-kernel %#x)", *slave);
+@@ -2501,6 +2558,13 @@ audio_thread(void *arg, wait_result_t)
+ 	}
+ }
+ 
++static void
++audio_thread(void *arg, wait_result_t)
++{
++	audio_run((int)(intptr_t)arg);
++	mark_set(NULL);                         /* it gave up by itself: the phone lives */
++}
++
+ void
+ sagit_audio_init(void)
+ {
+diff --git a/iokit/Kernel/arm/SagitClick.h b/iokit/Kernel/arm/SagitClick.h
+index 1ef169a..bbdc956 100644
+--- a/iokit/Kernel/arm/SagitClick.h
++++ b/iokit/Kernel/arm/SagitClick.h
+@@ -64,11 +64,13 @@ click_load(struct click *c, const struct click_wave *w)
+ 	return true;
+ }
+ 
+-/* One entry of iOS's state list. All numbers come from user space. */
++/* One entry of iOS's state list. All numbers come from user space. Slot -1 (iOS's first list, before the recordings) is the
++ * driver's built-in click: nothing of iOS's is set for that state, so the caller plays its own. */
+ static inline bool
+ click_set(struct click *c, uint64_t state, bool on, bool have_speed, uint64_t speed, uint64_t slot, uint64_t gain, uint64_t max_us)
+ {
+-	if (state >= CLICK_STATES || (have_speed && speed >= CLICK_SPEEDS) || (on && have_speed && slot >= CLICK_SLOTS)) {
++	bool own = slot == ~0ULL || slot == 0xffffffffu;
++	if (state >= CLICK_STATES || (have_speed && speed >= CLICK_SPEEDS) || (on && have_speed && !own && slot >= CLICK_SLOTS)) {
+ 		return false;
+ 	}
+ 	for (uint32_t s = 0; s < CLICK_SPEEDS; s++) {
+@@ -76,7 +78,7 @@ click_set(struct click *c, uint64_t state, bool on, bool have_speed, uint64_t sp
+ 			continue;
+ 		}
+ 		struct click_state *e = &c->state[state][s];
+-		if (!on) {
++		if (!on || own) {
+ 			e->on = false;
+ 		} else if (have_speed) {
+ 			e->on = true;
+diff --git a/iokit/Kernel/arm/SagitModem.cpp b/iokit/Kernel/arm/SagitModem.cpp
+index dcacfeb..a58e436 100644
+--- a/iokit/Kernel/arm/SagitModem.cpp
++++ b/iokit/Kernel/arm/SagitModem.cpp
+@@ -44,6 +44,7 @@
+ #include <sys/errno.h>
+ #include <sys/param.h>
+ 
++extern "C" void sagit_secure_lock(bool on);                      /* sweet_gpu.c: one secure call at a time */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" vm_map_address_t phystokv(uint64_t pa);
+ extern "C" void sagit_modem_init(void);
+@@ -208,12 +209,14 @@ scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t
+ {
+ 	uint64_t args[8] = { fn, arginfo, a, b, c, 0, 0, 0 };
+ 
++	sagit_secure_lock(true);        /* the GPU's, the ADSP's and the sensor's calls come from other threads */
+ 	smc(args);
+ 	for (unsigned n = 0; args[0] == 1 && n < 100000; n++) {
+ 		uint64_t again[8] = { 1, arginfo, a, b, c, 0, args[6], 0 };
+ 		memcpy(args, again, sizeof(args));
+ 		smc(args);
+ 	}
++	sagit_secure_lock(false);
+ 	if (res1 != NULL) {
+ 		*res1 = args[1];
+ 	}
+@@ -253,12 +256,14 @@ scm_assign(uint64_t addr, uint64_t size, const uint32_t *src, unsigned nsrc, con
+ 	mb();
+ 	const uint64_t info = 7 | (1 << 4) | (1 << 8) | (1 << 12);
+ 	uint64_t args[8] = { SCM_FN(0x0C, 0x16), info, pa, 16, pa + 0x40, pa + 0x100, 0, 0 };
++	sagit_secure_lock(true);
+ 	smc(args);
+ 	for (unsigned n = 0; args[0] == 1 && n < 100000; n++) {
+ 		uint64_t again[8] = { 1, info, pa, 16, pa + 0x40, pa + 0x100, args[6], 0 };
+ 		memcpy(args, again, sizeof(args));
+ 		smc(args);
+ 	}
++	sagit_secure_lock(false);
+ 	return args[0] != 0 ? args[0] : args[1];
+ }
+ 
+diff --git a/iokit/Kernel/arm/hid/IOHIDEventService.h b/iokit/Kernel/arm/hid/IOHIDEventService.h
+index 4e79ad5..9230476 100644
+--- a/iokit/Kernel/arm/hid/IOHIDEventService.h
++++ b/iokit/Kernel/arm/hid/IOHIDEventService.h
+@@ -65,6 +65,9 @@ protected:
+ 	virtual UInt32          getVendorID();
+ 	virtual UInt32          getProductID();
+ 	virtual UInt32          getReportInterval();
++	/* A second usage pair for DeviceUsagePairs; page 0: none. */
++	virtual UInt32          getSecondUsagePage() { return 0; }
++	virtual UInt32          getSecondUsage() { return 0; }
+ 
+ 	IOWorkLoop *            _hidWorkLoop;
+ 	IOCommandGate *         _hidGate;
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 92ef0a2..e87c758 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -89,9 +89,22 @@ IOHIDEventService::start(IOService *provider)
+ 		setProperty(kIOHIDDeviceUsagePairsKey, pairs);
+ 	}
+ 	OSSafeReleaseNULL(pair);
+-	OSSafeReleaseNULL(pairs);
+ 	OSSafeReleaseNULL(page);
+ 	OSSafeReleaseNULL(usage);
++	if (pairs && getSecondUsagePage()) {
++		pair = OSDictionary::withCapacity(2);
++		page = OSNumber::withNumber(getSecondUsagePage(), 32);
++		usage = OSNumber::withNumber(getSecondUsage(), 32);
++		if (pair && page && usage) {
++			pair->setObject(kIOHIDDeviceUsagePageKey, page);
++			pair->setObject(kIOHIDDeviceUsageKey, usage);
++			pairs->setObject(pair);
++		}
++		OSSafeReleaseNULL(pair);
++		OSSafeReleaseNULL(page);
++		OSSafeReleaseNULL(usage);
++	}
++	OSSafeReleaseNULL(pairs);
+ 
+ 	/* What IOHIDFamily's "IOHIDEventServiceUserClient" personality merges in. */
+ 	setProperty("HIDServiceSupport", kOSBooleanTrue);
+@@ -323,7 +336,10 @@ IOHIDEventService::newUserClient(task_t owningTask, void *securityID, UInt32 typ
+ 
+ /*
+  * Buttons. iOS takes the side/volume/home buttons as consumer-control
+- * keyboard events (AppleM68Buttons publishes the same usage pair).
++ * keyboard events. The device itself is the phone's key block: iOS looks for
++ * a built-in service with primary usage telephony/phone (ButtonResolver holds
++ * the home button's clicks back until there is one; SpringBoard asks for the
++ * pair too), so that comes first and consumer control is the second pair.
+  */
+ class SweetHIDButtons : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDButtons);
+@@ -331,8 +347,10 @@ public:
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void key(UInt32 usage, bool down);
+ protected:
+-	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Consumer; }
+-	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Csmr_ConsumerControl; }
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Telephony; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Tfon_Phone; }
++	virtual UInt32 getSecondUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Consumer; }
++	virtual UInt32 getSecondUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Csmr_ConsumerControl; }
+ 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 1; }
+ private:
+ 	static void testFired(OSObject *owner, IOTimerEventSource *sender);
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index ef599fa..11b5321 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -201,8 +201,8 @@ gotit:
+     "sagit_flow=127 sagit_dim=1 sagit_voldn=1 sagit_power=45 sagit_haptic=1 " \
+     "sagit_vsync=1 sagit_cpubw=1 sagit_warm=32 sagit_hapui=1 sagit_gpuff=1 sagit_livecpu=1958"
+ static char sagit_profile_daily[] = SAGIT_PROFILE_DAILY;
+-/* 2: the same with sound and with the motor set up as Xiaomi does it (the first value found counts) */
+-static char sagit_profile_sound[] = "sagit_audio=1 sagit_haptic=2 " SAGIT_PROFILE_DAILY;
++/* 2: the same with sound and with the motor set up as Xiaomi does it (the parser takes the last value of a name) */
++static char sagit_profile_sound[] = SAGIT_PROFILE_DAILY " sagit_audio=1 sagit_haptic=2";
+ 
+ /*
+  * SAGIT safe mode (2026-12-17): sagit_power.c sets this when Volume Up is held at its early prompt (sagit_power bit 32).
+-- 
+2.53.0
+
