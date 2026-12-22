@@ -1,7 +1,14 @@
 name: XNU for SAGIT (XCODE 16)
 
 # Started by hand only. Compiles one kernel with Xcode 16.0. Makes no boot images.
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Which Mac builds it (both have Xcode 16.0)
+        type: choice
+        options: [macos-15, macos-15-intel]
+        default: macos-15
 
 defaults:
   run:
@@ -13,7 +20,7 @@ permissions:
 jobs:
   kernel:
     name: kernel, Xcode 16.0, no KDK
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 150
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.0.app/Contents/Developer
