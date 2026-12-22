@@ -1,0 +1,94 @@
+From bab4556640176a58fb3b4ac58e45898db55d2148 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:01:24 +0100
+Subject: [PATCH] Use whole-page buffers for the sensor app and update board
+ defaults
+
+---
+ bsd/dev/sagit_fpc.c    | 13 +++++++++++--
+ bsd/dev/sagit_status.h |  2 +-
+ pexpert/gen/bootargs.c |  2 +-
+ 3 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 7bfeb1d..b91ee98 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -303,6 +303,7 @@ fpc_sleep_ms(unsigned ms)
+  * listener, storage service, enrollment, template or match operations. */
+ #define NAV_PA 0x9f000000u
+ #define PAY 4096u
++#define NAV_UNTOUCHED 0x5a5a5a5au       /* a reply word the app did not write */
+ #define IMAGE 0x40000u
+ static uint8_t *nav;
+ static bool quarantine, whitelist;
+@@ -483,8 +484,14 @@ nav_command(bool goodix, uint32_t cmd, uint32_t size)
+ 	uint64_t *more = (uint64_t *)(nav + 256);
+ 	nav_detail[0] = 0;
+ 	if (!appid || quarantine || !size || size > IMAGE - PAY) { return -1; }
++	/*
++	 * The stock driver announces the whole ION buffer (qseecom.c __qseecom_update_cmd_buf: sg->length,
++	 * always whole pages). With 352 bytes the Goodix app could not register the buffer and never
++	 * ran a command: it then writes only the second reply word. It checks a minimum length only.
++	 */
++	size = (size + PAY - 1) & ~(PAY - 1);
+ 	bzero(nav, PAY + size);
+-	memset(nav + 64, 0xff, 64);
++	memset(nav + 64, 0x5a, 64);             /* not a reply of either app */
+ 	more[0] = NAV_PA + 64;
+ 	more[1] = 64;
+ 	more[2] = NAV_PA + 512;
+@@ -517,6 +524,7 @@ nav_command(bool goodix, uint32_t cmd, uint32_t size)
+ 	}
+ 	for (unsigned i = 0; i < 3; i++) {
+ 		if (!nav_rpc(whitelist ? 4 : 3, appid, 0)) { return -1; }
++		if (req[16] == NAV_UNTOUCHED) { return nav_error(cmd, 'e', req[17]); }
+ 		if (req[16]) { return nav_error(cmd, 'r', req[16]); }
+ 		if (!goodix) {
+ 			int32_t status = (int32_t)p[2];
+@@ -525,7 +533,7 @@ nav_command(bool goodix, uint32_t cmd, uint32_t size)
+ 			}
+ 			return status;
+ 		}
+-		if (req[17]) { return nav_error(cmd, 'e', req[17]); }
++		if (req[17] && req[17] != NAV_UNTOUCHED) { return nav_error(cmd, 'e', req[17]); }
+ 		if (cmd == 1000 && (p[25] < 1 || p[25] > 3)) { return nav_error(cmd, 'p', p[25]); }
+ 		if (cmd != 1016) { return 0; }
+ 		if (p[223768/4] != 4 && p[223768/4] != 5) { return (int)(p[24] & 6u); }
+@@ -641,6 +649,7 @@ nav_run(void)
+ 			}
+ 		}
+ 		why = "app/sensor";
++		fpc_mark("Firq%u", irq[1] & 1);         /* level after the reset, read only */
+ 		fpc_mark("Fload");
+ 		app_reached = true;
+ 		bool loaded = nav_rpc(1, candidates[g].mdt, candidates[g].bytes);
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 7aa1f42..1547061 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "df0327"
++#define SAGIT_BUILD_TAG "bu0330"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index b2360c8..9b21811 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -199,7 +199,7 @@ static char sagit_profile_daily[] =
+     "sagit_throttle=80 sweetfb_noconsole=1 sagit_input=1 sagit_battery=3 sagit_bl=2 sagit_state=1 "
+     "sagit_top=5 sagit_wledsync=1 sagit_overlay=2 sagit_fast=2 sagit_pace=3 sagit_watch=3 "
+     "sagit_flow=127 sagit_dim=1 sagit_voldn=1 sagit_power=45 sagit_haptic=1 "
+-    "sagit_vsync=1 sagit_cpubw=1 sagit_warm=32 sagit_hapui=1";
++    "sagit_vsync=1 sagit_cpubw=1 sagit_warm=32 sagit_hapui=1 sagit_gpuff=1 sagit_livecpu=1958";
+ 
+ /*
+  * SAGIT safe mode (2026-12-17): sagit_power.c sets this when Volume Up is held at its early prompt (sagit_power bit 32).
+-- 
+2.53.0
+
