@@ -1,0 +1,44 @@
+From 8969ecd7436d83f84d6651da7f0cfecb0527cb6a Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:47:33 +0100
+Subject: [PATCH] sagit: the sound row says how far the ADSP's services came
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h          | 2 +-
+ iokit/Kernel/arm/SagitAudio.cpp | 6 ++++++
+ 2 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 3a6c1cf..9972338 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "sm0361"
++#define SAGIT_BUILD_TAG "kg0364"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/SagitAudio.cpp b/iokit/Kernel/arm/SagitAudio.cpp
+index a3edb9e..19cd8f4 100644
+--- a/iokit/Kernel/arm/SagitAudio.cpp
++++ b/iokit/Kernel/arm/SagitAudio.cpp
+@@ -2380,6 +2380,12 @@ sagit_audio_line(char *out, size_t size)
+ 	if (au_step[0] == 'o' && au_step[1] == 'f') {
+ 		return false;
+ 	}
++	if (g_desc != NULL && !au_ok) {
++		/* The ADSP runs and there is no sound yet: how far its services came. The log can't be read on the phone. */
++		snprintf(out, size, "SOUND %s rx%u tx%u hi%d ch%u apr%d core%d svc%u pd%u", au_step, g_rx_msgs, g_tx_msgs,
++		    q_hello_rx + 2 * q_hello_sent, g_chans, glink_chan_up(ACHAN), adsp_core_state, q_services, q_pdreqs);
++		return true;
++	}
+ 	sagit_amp_line(amp, sizeof(amp));
+ 	snprintf(out, size, "SOUND %s%s  %s %x %uC  in %llu lost %llu gaps %u", au_step, sess_on ? " PLAYING" : "", amp, amp_status, amp_temp & 0x1ff,
+ 	    frames_in, frames_dropped, ring_gaps);
+-- 
+2.53.0
+

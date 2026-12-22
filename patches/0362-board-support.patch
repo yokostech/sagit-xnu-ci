@@ -1,0 +1,143 @@
+From 585773920b782d15a98f520c0c7de1db7c46b881 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:45:31 +0100
+Subject: [PATCH] sagit: IOSurface use counts are real, so iOS no longer paints
+ into a picture that is still shown
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/SweetSurface.cpp | 60 +++++++++++++++++++++++++++----
+ 1 file changed, 53 insertions(+), 7 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index a81972b..b05bf82 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -16,12 +16,13 @@
+  *   IOSurfaceAddress in the create properties: the surface is the
+  *           creator's own memory (CA wraps image bitmaps this way), wired
+  *           while the surface lives; base = page-aligned mapping + offset
+- *   traps   0/1 use count +/- (id, category), 2 lock / 3 unlock
++ *   traps   0/1 use count +/- (id, category 0 or 1): a client calls them when its own count leaves
++ *           or reaches zero; the sum over all clients is in the state page, 2 lock / 3 unlock
+  *           (id, options, &seed), 4/5 release (id)
+  *
+  * The lock result tells the library where the surface lives in the
+  * caller's address space: +0 pixels, +8 shared state page (registry id,
+- * seed at +0xc), +0x10 timestamps, then id, sizes and geometry (layout in
++ * seed at +0xc, use counts at +0x18 and +0x1c), +0x10 timestamps, then id, sizes and geometry (layout in
+  * sweet_surface_fill_result). Every surface is wired kernel memory mapped
+  * into each task that creates or looks it up; mappings are counted per
+  * client and dropped on release or close.
+@@ -76,6 +77,7 @@ enum {
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define SWEET_SURFACE_STATE_USE         0x18    /* u32 for each of the two categories */
+ #define kIOSurfaceLockReadOnly          0x1
+ 
+ static IOLock       *sweet_surface_lock;
+@@ -181,6 +183,18 @@ sweet_surface_seed(SweetSurface *s)
+ 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
+ }
+ 
++/*
++ * How many clients use the surface, by category. IOSurfaceIsInUse reads both words straight from the state page:
++ * QuartzCore asks it before a layer paints into a buffer again (CABackingStore, buffer_is_unused), CMPhoto and
++ * CoreVideo before a pool hands a picture out again. As long as the words stayed zero, every picture on screen
++ * counted as free, and iOS painted the next one over it.
++ */
++static volatile SInt32 *
++sweet_surface_use(SweetSurface *s, uint32_t category)
++{
++	return (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USE) + category;
++}
++
+ /*
+  * Give the surface an id and a table slot; the table holds one retain and a
+  * user count (creators, client mappings, kernel holders). Lock held.
+@@ -472,6 +486,7 @@ public:
+ 	IOMemoryMap  *data;
+ 	IOMemoryMap  *state;
+ 	uint32_t      count;
++	SInt32        use[2];   /* this client's part of the use counts; its lock */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+@@ -482,6 +497,13 @@ OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
+ void
+ SweetSurfaceRef::free()
+ {
++	/* a client that went away, or died, uses nothing any more */
++	for (uint32_t c = 0; surface != NULL && c < 2; c++) {
++		if (use[c] != 0) {
++			OSAddAtomic(-use[c], sweet_surface_use(surface, c));
++			use[c] = 0;
++		}
++	}
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
+ 	if (surface != NULL) {
+@@ -541,7 +563,9 @@ public:
+ 	    void *reference) APPLE_KEXT_OVERRIDE;
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+-	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn changeUse(uint32_t id, uint32_t category, SInt32 by);
++	IOReturn trapIncrementUse(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapDecrementUse(void *id, void *category, void *, void *, void *, void *);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -1014,13 +1038,35 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	}
+ }
+ 
++/* Success also for an id this client does not hold, as before: there is nothing to count then. */
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
+-    void *, void *, void *, void *)
++IOSurfaceRootUserClient::changeUse(uint32_t id, uint32_t category, SInt32 by)
+ {
++	if (category > 1) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(id, NULL);
++	if (ref != NULL && (by > 0 || ref->use[category] > 0)) {
++		ref->use[category] += by;
++		OSAddAtomic(by, sweet_surface_use(ref->surface, category));
++	}
++	IOLockUnlock(fLock);
+ 	return kIOReturnSuccess;
+ }
+ 
++IOReturn
++IOSurfaceRootUserClient::trapIncrementUse(void *id, void *category, void *, void *, void *, void *)
++{
++	return changeUse((uint32_t)(uintptr_t)id, (uint32_t)(uintptr_t)category, 1);
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapDecrementUse(void *id, void *category, void *, void *, void *, void *)
++{
++	return changeUse((uint32_t)(uintptr_t)id, (uint32_t)(uintptr_t)category, -1);
++}
++
+ static IOReturn
+ sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
+ {
+@@ -1148,8 +1194,8 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ }
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+-	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapIncrementUse },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDecrementUse },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
+-- 
+2.53.0
+

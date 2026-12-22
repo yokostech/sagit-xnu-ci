@@ -1,0 +1,263 @@
+From 4ad6a2dbfc7053cd4026cf7c7ff71373ef76294c Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:47:09 +0100
+Subject: [PATCH] sagit: when only the compositor leaves, the GPU stays on for
+ the next one
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_crash.c         |  21 +++++--
+ bsd/dev/sweet_gpu.c           | 108 +++++++++++++++++++++++++++++++++-
+ bsd/dev/sweet_gpu.h           |   2 +
+ iokit/Kernel/arm/SweetGPU.cpp |   6 +-
+ 4 files changed, 127 insertions(+), 10 deletions(-)
+
+diff --git a/bsd/dev/sagit_crash.c b/bsd/dev/sagit_crash.c
+index 9536aef..1d38427 100644
+--- a/bsd/dev/sagit_crash.c
++++ b/bsd/dev/sagit_crash.c
+@@ -461,15 +461,24 @@ sig_word(int status)
+  * contexts, so this only notes the time, the rate and the reason without a lock; the readers
+  * below settle it into the life under the lock.
+  */
++bool
++sagit_life_note(const char *reason)
++{
++	uint32_t expected = 0;
++	if (!__atomic_compare_exchange_n(&end_pending, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		return false;
++	}
++	end_at = now_s();
++	end_fps10 = sagit_present_fps10();
++	end_reason = reason;
++	__atomic_store_n(&end_pending, 2, __ATOMIC_RELEASE);
++	return true;
++}
++
+ void
+ sagit_life_end(const char *reason)
+ {
+-	uint32_t expected = 0;
+-	if (__atomic_compare_exchange_n(&end_pending, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+-		end_at = now_s();
+-		end_fps10 = sagit_present_fps10();
+-		end_reason = reason;
+-		__atomic_store_n(&end_pending, 2, __ATOMIC_RELEASE);
++	if (sagit_life_note(reason)) {
+ 		sagit_overlay_alert();
+ 	}
+ }
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 3acc183..7bf26aa 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -283,6 +283,14 @@ static uint32_t service_gen, off_gen;
+ static uint64_t frames_since;           /* the first GPU frame of the live service, 0 before */
+ static uint64_t wait_end;               /* the compositor's open waits until then; 0: not set */
+ static bool rearmed;                    /* a later service of this boot (V0 retry, R ladder): opens never block */
++/*
++ * The compositor left and the GPU stays on (sagit_renderer_handover): leaving, until its buffers are freed; how
++ * often on this boot. Both change under the VM lock.
++ */
++static bool leaving;
++static uint32_t handovers;
++static bool handed_note;                /* its line is out */
++static bool handover_done(void);
+ 
+ /* The overlay's ZAP row: double-buffered, written by the worker, copied once a second. */
+ static char zap_rows[2][68];
+@@ -504,7 +512,9 @@ sagit_renderer_mesa_failed(const void *text, size_t len)
+ 	}
+ 	snprintf(mesa_reason, sizeof(mesa_reason), "Mesa: %s", why);
+ 	printf("SAGIT GLES: renderer failed: %s\n", why);
+-	sagit_renderer_retire(mesa_reason);
++	if (!sagit_renderer_handover(mesa_reason)) {
++		sagit_renderer_retire(mesa_reason);
++	}
+ }
+ 
+ /* The overlay's GL rows: the renderer's last log lines, frozen two lines after a stop. */
+@@ -648,6 +658,9 @@ sagit_renderer_claim(void)
+ void
+ sagit_renderer_release(void)
+ {
++	if (handover_done()) {
++		return;
++	}
+ 	sagit_renderer_retire("compositor disconnected");
+ 	for (unsigned i = 0; i < 100 && __atomic_load_n(&render_live, __ATOMIC_ACQUIRE); i++) {
+ 		delay(100 * 1000);              /* the service loop ends within a second of the retire */
+@@ -736,7 +749,10 @@ sagit_renderer_wait_claim(unsigned max_seconds)
+ 		if (sagit_renderer_claim()) {
+ 			return NULL;
+ 		}
+-		if (__atomic_load_n(&render_claimed, __ATOMIC_ACQUIRE)) {
++		if (__atomic_load_n(&render_claimed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&leaving, __ATOMIC_ACQUIRE)) {
++			if (sagit_renderer_claim()) {
++				return NULL;    /* the last one left between the two looks */
++			}
+ 			return "another client holds the GPU";
+ 		}
+ 		const char *err = __atomic_load_n(&render_error, __ATOMIC_ACQUIRE);
+@@ -3185,6 +3201,84 @@ renderer_idle_locked(unsigned ms)
+ 	}
+ }
+ 
++/*
++ * Until now the end of backboardd's renderer also ended the GPU for the rest of the boot: one picture that the
++ * GLES library would not take, and the CPU drew everything. But then nothing is wrong with the GPU. So the service
++ * stays, its client goes the ordinary way (every buffer waits for its last submission and is unmapped with TLB
++ * maintenance, as at any time), and the backboardd that launchd starts next claims the running GPU. No power
++ * cycle, no TrustZone call, no new clock.
++ *
++ * Only for the client's own reasons (its library's stop, its exit or crash), only after more than 5 s of GPU
++ * frames, and 3 times per boot (sagit_gpuwarm=N, 0: never). A fault, a hang, heat or a refused command still
++ * retires the service as before, also while a client is leaving.
++ */
++bool
++sagit_renderer_handover(const char *why)
++{
++	static int most = -1;
++	bool ok = false;
++	if (!sagit_gpuui) {
++		return false;
++	}
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	if (most < 0) {
++		int v = 3;
++		(void)PE_parse_boot_argn("sagit_gpuwarm", &v, sizeof(v));
++		most = v < 0 ? 0 : MIN(v, 9);
++	}
++	uint64_t since = __atomic_load_n(&frames_since, __ATOMIC_ACQUIRE), ns = 0;
++	if (since != 0) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
++	}
++	if (!sagit_renderer_live() || sagit_gpu_dead || !__atomic_load_n(&render_claimed, __ATOMIC_ACQUIRE)) {
++		/* the service itself ended */
++	} else if (leaving) {
++		ok = true;                      /* the first reason counts */
++	} else if (handovers < (uint32_t)most && ns > 5 * NSEC_PER_SEC) {
++		ok = true;
++		handovers++;
++		__atomic_store_n(&wait_end, 0, __ATOMIC_RELEASE);     /* the next open waits anew */
++		__atomic_store_n(&leaving, true, __ATOMIC_RELEASE);
++	}
++	bool first = ok && !__atomic_load_n(&handed_note, __ATOMIC_ACQUIRE);
++	__atomic_store_n(&handed_note, ok, __ATOMIC_RELEASE);
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	if (first) {
++		char line[80];
++		sagit_life_note(why);
++		snprintf(line, sizeof(line), "sagit GLES: GPU stays on, new start %u: %.28s", handovers, why);
++		printf("%s\n", line);
++		sagit_gles_note(line, strlen(line));
++	}
++	return ok;
++}
++
++/* The leaving client's buffers are freed: idle and clean, the service is free for the next one. */
++static bool
++handover_done(void)
++{
++	bool ok = false;
++	lck_mtx_lock(&sweet_gpu_vm_lock);
++	if (leaving && renderer_idle_locked(2000)) {
++		sagit_mtl_result = 0;           /* the next client makes the same checks, in the same way, as the first */
++		__atomic_store_n(&sagit_gpuui_ready, false, __ATOMIC_RELEASE);
++		__atomic_store_n(&render_gpu_frames, 0, __ATOMIC_RELEASE);
++		__atomic_store_n(&frames_since, 0, __ATOMIC_RELEASE);
++		__atomic_store_n(&mesa_reason_set, false, __ATOMIC_RELEASE);
++		__atomic_add_fetch(&service_gen, 1, __ATOMIC_ACQ_REL);  /* nothing of the old client is accepted */
++		__atomic_store_n(&handed_note, false, __ATOMIC_RELEASE);
++		__atomic_store_n(&leaving, false, __ATOMIC_RELEASE);
++		__atomic_store_n(&render_claimed, false, __ATOMIC_RELEASE);
++		ok = true;
++	}
++	lck_mtx_unlock(&sweet_gpu_vm_lock);
++	if (ok) {
++		printf("SAGIT GPU: service %u is free for the next compositor, GPU on and idle\n", sagit_renderer_gen());
++		thread_wakeup(&open_chan);
++	}
++	return ok;
++}
++
+ /* Selector 13 diagnostics (boot-arg sagit_s13diag=1, default off): last 128 calls and waits. */
+ #define SAGIT_S13_SAMPLES       128u
+ #define SAGIT_S13_WAITS         64u
+@@ -4631,6 +4725,8 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 	__atomic_store_n(&render_gpu_frames, 0, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&sagit_renderer_reason, "awaiting compositor", __ATOMIC_RELEASE);
+ 	__atomic_store_n(&frames_since, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&leaving, false, __ATOMIC_RELEASE);
++	__atomic_store_n(&handed_note, false, __ATOMIC_RELEASE);
+ 	smmu_last_fsr = 0;      /* a new service: SweetGPU's FAULT row must not name an older fault */
+ 	smmu_last_far = 0;
+ 	smmu_last_fsynr = 0;
+@@ -4641,12 +4737,20 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 	clock_interval_to_deadline(180, NSEC_PER_SEC, &claim_by);
+ 	bool frame_seen = false, clock_tried = false;
+ 	uint64_t ladder_since = 0;
++	uint32_t gen = __atomic_load_n(&service_gen, __ATOMIC_ACQUIRE);
+ 	clock_status("waiting for a verified GPU frame");
+ 	while (sagit_renderer_live() && !sagit_gpu_dead) {
+ 		gpu_sleep(1);
+ 		lck_mtx_lock(&sweet_gpu_vm_lock);
+ 		if (sagit_renderer_live() && !sagit_gpu_dead) {
+ 			char where[64];
++			if (gen != __atomic_load_n(&service_gen, __ATOMIC_ACQUIRE)) {
++				/* handover_done(): the next compositor has as long as the first, the clock stays where it is */
++				gen = __atomic_load_n(&service_gen, __ATOMIC_ACQUIRE);
++				first_seq = __atomic_load_n(&sagit_completed_seq, __ATOMIC_ACQUIRE);
++				clock_interval_to_deadline(180, NSEC_PER_SEC, &claim_by);
++				frame_seen = false;
++			}
+ 			int t = sagit_gpu_heat(where, sizeof(where), SAGIT_GPU_HOT_C * 10, SAGIT_SOC_HOT_C * 10);
+ 			if (t != 0) {
+ 				/* Named (owner, 2026-12-09): the sensor and its temperature, or the failed read. */
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 6f13937..bf38d28 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -57,6 +57,7 @@ extern bool sagit_dma_closed;
+ extern const char *sagit_renderer_reason;
+ bool sagit_renderer_live(void);
+ void sagit_renderer_retire(const char *reason);
++bool sagit_renderer_handover(const char *why);  /* true: the GPU stays on for the next compositor */
+ bool sagit_renderer_claim(void);
+ void sagit_renderer_release(void);
+ bool sagit_renderer_unmap(uint64_t va);
+@@ -338,6 +339,7 @@ void sagit_crash_register(int pid, const void *in, size_t len);
+ unsigned sagit_crash_rows(char rows[][68], unsigned max);
+ void sagit_life_begin(void);
+ void sagit_life_end(const char *reason);
++bool sagit_life_note(const char *reason);         /* the same without the full rows on the screen */
+ uint32_t sagit_life_frozen_at(uint32_t *level);
+ uint32_t sagit_present_fps10(void);                     /* SweetFramebuffer.cpp */
+ 
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index b65231b..6ce9772 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -438,7 +438,9 @@ SweetGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 typ
+ void
+ SweetGPUUserClient::free()
+ {
+-	if (fRenderer && !fReleased) { sagit_renderer_retire("compositor disconnected"); }
++	if (fRenderer && !fReleased && !(sagit_renderer_live_gen(fGen) && sagit_renderer_handover("compositor left"))) {
++		sagit_renderer_retire("compositor disconnected");
++	}
+ 	if (fLock != NULL) {
+ 		for (unsigned i = 0; i < SWEET_GPU_MAX_MAPS; i++) {
+ 			unmapSlot(i);
+@@ -461,7 +463,7 @@ SweetGPUUserClient::free()
+ IOReturn
+ SweetGPUUserClient::clientClose(void)
+ {
+-	if (fRenderer && sagit_renderer_live_gen(fGen)) {
++	if (fRenderer && !fReleased && sagit_renderer_live_gen(fGen) && !sagit_renderer_handover("compositor left")) {
+ 		/*
+ 		 * Owner, 2026-12-10 overnight (handoff fix): the compositor is gone (crash or exit). End its
+ 		 * service first, so its buffers are released after one verified GPU shutdown instead of a 2 s
+-- 
+2.53.0
+
