@@ -1,0 +1,257 @@
+From ea97008248687994f1e199497df9f16a966385de Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 06:15:24 +0100
+Subject: [PATCH] Bluetooth: without a working chip iOS gets an empty radio
+ instead of none
+
+bluetoothd quits when it finds no controller, starts again for ever, and the home screen waits for it each time. The software radio
+now stands in when the chip does not start, is left out by the start record, in safe mode, and when bluetoothd started four times in
+five minutes. A search finds nothing then and the strip keeps saying why.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/SagitBluetooth.cpp | 83 +++++++++++++++++++++--------
+ iokit/Kernel/arm/SagitBtSim.h       | 11 +++-
+ pexpert/gen/bootargs.c              |  4 +-
+ 3 files changed, 73 insertions(+), 25 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SagitBluetooth.cpp b/iokit/Kernel/arm/SagitBluetooth.cpp
+index a30bc32..277c1db 100644
+--- a/iokit/Kernel/arm/SagitBluetooth.cpp
++++ b/iokit/Kernel/arm/SagitBluetooth.cpp
+@@ -38,6 +38,9 @@ extern "C" bool sweet_rpm_ldoa_load(unsigned ldo, uint32_t uv, uint32_t ma);
+ extern "C" bool sweet_rpm_kv_both(const char *what, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
+ extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
+ extern "C" void thread_set_thread_name(thread_t th, const char *name);
++extern "C" int proc_selfpid(void);                                      /* sys/proc.h */
++extern "C" void proc_selfname(char *buf, int size);
++extern "C" int sagit_safe_mode;                                         /* pexpert/gen/bootargs.c */
+ extern "C" bool sagit_try_begin(unsigned part);                         /* sagit_data.h */
+ extern "C" {
+ void sagit_bluetooth_init(void);
+@@ -161,13 +164,20 @@ bt_make_done(uint16_t opcode, const uint8_t *more, uint8_t n)
+ 	bt_make(p, 7u + n);
+ }
+ 
++/*
++ * No chip: it did not start, was left out, or iOS could not work with it. Without any radio bluetoothd quits and starts again for
++ * ever, and the home screen waits for it every time (CERTAIN, VM run g3-3). So iOS gets the software radio, which then finds nothing;
++ * bt_step says why.
++ */
++static volatile bool bt_empty;
++
+ #include "SagitBtSim.h"
+ #include "SagitBtWire.h"
+ 
+ /* ---- iOS's side */
+ static kern_ctl_ref bt_ctl;
+ static u_int32_t bt_unit;
+-static volatile bool bt_ready, bt_failed, bt_user, bt_sim;
++static volatile bool bt_ready, bt_user, bt_sim;
+ static const char *volatile bt_step = "waits";
+ static uint32_t bt_trace, bt_traced, bt_up_count, bt_down_count, bt_full;
+ static volatile uint32_t bt_irqs;
+@@ -294,10 +304,33 @@ bt_ctl_send(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *i
+ 	return 0;
+ }
+ 
++/* The fourth start of bluetoothd within five minutes: it does not get along with the chip. Programs that come once do not count. */
++static bool
++bt_given_up(void)
++{
++	static uint64_t when[3];
++	static unsigned starts;
++	static int last;
++	char name[MAXCOMLEN + 1] = "";
++	uint64_t now;
++	proc_selfname(name, sizeof(name));
++	if (strcmp(name, "bluetoothd") != 0 || proc_selfpid() == last) {
++		return false;
++	}
++	last = proc_selfpid();
++	clock_sec_t s;
++	clock_nsec_t ns;
++	clock_get_system_nanotime(&s, &ns);
++	now = s;
++	bool often = starts >= 3 && now - when[starts % 3] < 300;
++	when[starts++ % 3] = now;
++	return often;
++}
++
+ static errno_t
+ bt_ctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, __unused void **info)
+ {
+-	for (unsigned i = 0; i < 300 && !bt_ready && !bt_failed; i++) {
++	for (unsigned i = 0; i < 300 && !bt_ready; i++) {
+ 		IOSleep(100);                           /* the chip needs a few seconds after the start */
+ 	}
+ 	if (!bt_ready) {
+@@ -305,6 +338,12 @@ bt_ctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, __unused voi
+ 	}
+ 	IOLockLock(bt_send_lock);
+ 	bool busy = bt_user;
++	if (!busy && !bt_sim && bt_given_up()) {
++		bt_step = "iOS gave up on the chip";
++		bt_empty = true;
++		bt_sim = true;
++		BT_LOG("%s: from now on an empty radio", bt_step);
++	}
+ 	if (!busy) {
+ 		bt_unit = sac->sc_unit;
+ 		bt_out_n = 0;
+@@ -440,7 +479,7 @@ bt_serve(void)
+ 		IOLockUnlock(bt_lock);
+ 		if (more) {
+ 			clear_wait(current_thread(), THREAD_AWAKENED);
+-		} else if (irq) {
++		} else if (irq && !bt_sim) {
+ 			bt_wr(UD_IMR, UD_EV_STALE | UD_EV_LEVEL);
+ 		}
+ 		thread_block(THREAD_CONTINUE_NULL);
+@@ -563,8 +602,6 @@ class AppleOLYHAL : public IOService
+ };
+ OSDefineMetaClassAndStructors(AppleOLYHAL, IOService);
+ 
+-static IOService *bt_nub;
+-
+ static void
+ bt_property(IORegistryEntry *e, const char *key, const void *data, unsigned size)
+ {
+@@ -602,8 +639,7 @@ bt_publish(const uint8_t address[6])
+ 		bt_property(nub, "transport-speed", &speed, 4);
+ 		if (nub->attach(platform)) {
+ 			nub->registerService();
+-			bt_nub = nub;                       /* keeps the reference */
+-			return;
++			return;                             /* the reference stays: it is there for good */
+ 		}
+ 	}
+ 	OSSafeReleaseNULL(nub);
+@@ -618,17 +654,16 @@ bt_thread(__unused void *arg, __unused wait_result_t w)
+ {
+ 	thread_set_thread_name(current_thread(), "sagit bluetooth");
+ 	if (!bt_sim && !bt_chip_start(bt_address)) {
+-		BT_LOG("not started: %s", bt_step);
+-		bt_failed = true;
+-		if (bt_nub != NULL) {
+-			bt_nub->terminate();
+-		}
+-		thread_terminate(current_thread());
+-		return;
++		bt_empty = true;
++		bt_sim = true;
++	}
++	if (bt_empty) {
++		BT_LOG("not started: %s; iOS gets an empty radio", bt_step);
++	} else {
++		bt_step = "ready";
+ 	}
+-	bt_step = "ready";
+ 	bt_ready = true;
+-	BT_LOG("ready%s", bt_sim ? " (simulated)" : "");
++	BT_LOG("ready%s", bt_empty ? " (empty)" : bt_sim ? " (simulated)" : "");
+ 	bt_serve();
+ }
+ 
+@@ -639,8 +674,8 @@ sagit_bt_state(char *out, size_t size)
+ 	if (!sagit_bt_on) {
+ 		return false;
+ 	}
+-	if (!bt_ready) {
+-		snprintf(out, size, "BLUETOOTH %s%s", bt_failed ? "STOPPED: " : "starts: ", bt_step);
++	if (!bt_ready || bt_empty) {
++		snprintf(out, size, "BLUETOOTH %s%s", bt_empty ? "STOPPED: " : "starts: ", bt_step);
+ 	} else {
+ 		snprintf(out, size, "BLUETOOTH %s%s, iOS %s, %u in %u out | irq %u, bad %u/%u/%u", bt_step, bt_sim ? " SIM" : bt_chip.fast ? "" : " slow",
+ 		    bt_user ? "on" : "off", bt_up_count, bt_down_count, bt_irqs, bt_resyncs, bt_overruns, bt_lost);
+@@ -656,14 +691,18 @@ sagit_bluetooth_init(void)
+ 	if (!PE_parse_boot_argn("sagit_bt", &on, sizeof(on)) || (on != 1 && on != 8 && on != 9)) {
+ 		return;
+ 	}
+-	if (!sagit_try_begin(0)) {                      /* SAGIT_TRY_BT: the last two starts ended with it */
+-		return;
++	if (__atomic_load_n(&sagit_safe_mode, __ATOMIC_ACQUIRE)) {
++		bt_step = "safe mode";
++		bt_empty = true;
++	} else if (!sagit_try_begin(0)) {               /* SAGIT_TRY_BT */
++		bt_step = "the last two starts ended with it";
++		bt_empty = true;
+ 	}
+ 	(void)PE_parse_boot_argn("sagit_btlog", &bt_trace, sizeof(bt_trace));
+-	bt_sim = on != 1;
++	bt_sim = on != 1 || bt_empty;
+ 	bt_lock = IOLockAlloc();
+ 	bt_send_lock = IOLockAlloc();
+-	if (bt_lock == NULL || bt_send_lock == NULL || (on == 8 && !bt_wire_open()) || !bt_register()) {
++	if (bt_lock == NULL || bt_send_lock == NULL || (on == 8 && !bt_empty && !bt_wire_open()) || !bt_register()) {
+ 		return;
+ 	}
+ 	sagit_bt_on = true;
+diff --git a/iokit/Kernel/arm/SagitBtSim.h b/iokit/Kernel/arm/SagitBtSim.h
+index 991dd40..92bfe2c 100644
+--- a/iokit/Kernel/arm/SagitBtSim.h
++++ b/iokit/Kernel/arm/SagitBtSim.h
+@@ -1,6 +1,7 @@
+ /*
+  * SagitBtSim.h: a simulated Bluetooth controller for the VM (sagit_bt=9), enough for bluetoothd to start and to search: it
+  * answers every command, and a search finds one loudspeaker. Nothing can be connected. Used by SagitBluetooth.cpp only.
++ * On the phone it stands in for a chip that is not there (bt_empty). Then a search finds nothing.
+  */
+ static const uint8_t bt_sim_peer[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 };   /* lowest byte first, as on the wire */
+ static const char bt_sim_name[] = "VM loudspeaker";
+@@ -87,7 +88,12 @@ bt_sim_packet(const uint8_t *p, uint32_t n)
+ 	}
+ 	case 0x0401: {                                  /* search: one answer with a name, then the end */
+ 		uint8_t e[258] = { 0x04, 0x2F, 255, 1 };
++		uint8_t done[4] = { 0x04, 0x01, 1, 0 };
+ 		bt_sim_status(opcode, 0);
++		if (bt_empty) {
++			bt_make(done, sizeof(done));
++			return;
++		}
+ 		memcpy(e + 4, bt_sim_peer, 6);
+ 		e[10] = 1; e[12] = 0x14; e[13] = 0x04; e[14] = 0x24;                    /* loudspeaker */
+ 		e[17] = (uint8_t)-50;
+@@ -96,7 +102,6 @@ bt_sim_packet(const uint8_t *p, uint32_t n)
+ 		uint8_t *u = e + 19 + sizeof(bt_sim_name);
+ 		u[0] = 3; u[1] = 0x03; u[2] = 0x0B; u[3] = 0x11;                        /* plays music (A2DP sink) */
+ 		bt_make(e, sizeof(e));
+-		uint8_t done[4] = { 0x04, 0x01, 1, 0 };
+ 		bt_make(done, sizeof(done));
+ 		return;
+ 	}
+@@ -104,7 +109,9 @@ bt_sim_packet(const uint8_t *p, uint32_t n)
+ 		uint8_t e[258] = { 0x04, 0x07, 255, 0 };
+ 		bt_sim_status(opcode, 0);
+ 		memcpy(e + 4, a, 6);
+-		if (memcmp(a, bt_sim_peer, 6) == 0) {
++		if (bt_empty) {
++			e[3] = 0x04;                            /* no answer from it */
++		} else if (memcmp(a, bt_sim_peer, 6) == 0) {
+ 			memcpy(e + 10, bt_sim_name, sizeof(bt_sim_name));
+ 		}
+ 		bt_make(e, sizeof(e));
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index ca9018e..5d19b35 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -212,13 +212,15 @@ static char sagit_profile_clean[] = SAGIT_PROFILE_DAILY " sagit_audio=1 sagit_ha
+  * firmware readers, PMIC writers other than the backlight, GPU and bus votes, raised clocks, direct scan-out and probes.
+  * Root, display, touch, keys, battery, backlight, power and the RAM overlay are untouched. Arguments read before the
+  * prompt (pexpert, osfmk, early IOKit) are not affected. Keep early GPU and scanout options out of this profile.
++ * sagit_bt is not in the list: SagitBluetooth.cpp asks sagit_safe_mode itself and then leaves the chip alone, but iOS's Bluetooth
++ * service is part of the image and needs an answer.
+  */
+ int sagit_safe_mode;
+ int sagit_cpu_only;
+ static const char *const sagit_safe_off[] = {
+ 	"sagit_vsync", "sagit_cpubw", "sagit_warm", "sagit_hapui",
+ 	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest", "sagit_wifi", "sagit_wifidiag", "sagit_wlan", "sagit_wifimode", "sagit_data",
+-	"sagit_sensors", "sagit_bt", "sagit_haptic", "sagit_haptic_ms", "sagit_audio", "sagit_soundcap", "sagit_wledtest", "sagit_burn",
++	"sagit_sensors", "sagit_haptic", "sagit_haptic_ms", "sagit_audio", "sagit_soundcap", "sagit_wledtest", "sagit_burn",
+ 	"sagit_gpuui", "sagit_mtltest", "sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_gpuff", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
+ 	"sagit_cpuclk", "sagit_cputab", "sagit_cputest", "sagit_scan", "sagit_usb", "sagit_hwdiag", "sagit_dispdiag",
+ 	"sweetboost", "sweetboostpwr", "sweetturbo", "sweetclk", "sweetclk_mhz", "sweetcbf_mhz", "sweetgpu", "sweetgpuclk",
+-- 
+2.53.0
+
