@@ -1,0 +1,85 @@
+From 4293d8cd538d28b20c12dfb4e075a055bb0754c9 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:52:21 +0100
+Subject: [PATCH] Diagnostics page: display and pad lines first, Bluetooth's
+ story every second 8 s; build tag fl0389
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/dev/sweet_perf.c   | 24 ++++++++++++++----------
+ 2 files changed, 15 insertions(+), 11 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index eb84bc9..f680648 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "fl0388"
++#define SAGIT_BUILD_TAG "fl0389"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index a46a44c..dd3ecf5 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -1064,18 +1064,29 @@ sagit_input_overlay_full(void)
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	char membw[2][68], vmrow[68];
+ 	uint32_t offset = 1;
+-	/* while the modem client or Bluetooth runs, its story is the page; with both, in turns of 8 s */
++	/* The modem client's story is the page while it runs. Bluetooth's has every second 8 s, under the display's and the pad's line: one photo
++	 * always has those two (23 December 2026: its page had hidden them). */
+ 	clock_sec_t page_sec;
+ 	clock_usec_t page_usec;
+ 	clock_get_system_microtime(&page_sec, &page_usec);
+-	unsigned mp = page_sec % 16 >= 8 ? sagit_bt_rows(rows, 57) : 0;
++	unsigned mp = 0;
++	if (page_sec % 16 >= 8) {
++		sagit_scan_line(raster, sizeof(raster), true);
++		rows[mp++] = raster;
++		if (sagit_fpc_line(fpc, sizeof(fpc))) { rows[mp++] = fpc; }
++		unsigned bt = sagit_bt_rows(rows + mp, 57 - mp);
++		mp = bt ? mp + bt : 0;
++	}
+ 	if (mp == 0) { mp = sagit_modem_rows(rows, 57); }
+-	if (mp == 0) { mp = sagit_bt_rows(rows, 57); }
+ 	if (mp != 0) {
+ 		sagit_overlay(rows, mp);
+ 		return;
+ 	}
+ 	rows[0] = "SAGIT INPUT  F12 touch / F1A front keys / PMIC keys";
++	/* the display and the pad first: the page can be longer than the screen */
++	sagit_scan_line(raster, sizeof(raster), true);
++	rows[offset++] = raster;
++	if (sagit_fpc_line(fpc, sizeof(fpc))) { rows[offset++] = fpc; }
+ 	char haptic[68], mtl[68];
+ 	sagit_haptic_line(haptic, sizeof(haptic));
+ 	rows[offset++] = haptic;
+@@ -1250,19 +1261,12 @@ sagit_input_overlay_full(void)
+ 				}
+ 			}
+ 			rows[offset++] = rpm;
+-			/* Owner, 2026-12-10 (Job 4): the center pad's trusted app, read-only probe from 240 s. */
+-			if (sagit_fpc_line(fpc, sizeof(fpc))) {
+-				rows[offset++] = fpc;
+-			}
+ 		}
+ 	}
+-	sagit_scan_line(raster, sizeof(raster), true);
+-	rows[offset++] = raster;
+ 	if (sagit_radio_state()) { rows[offset++] = sagit_radio_state(); }
+ 	char gauge[68];
+ 	if (sagit_gauge_line(gauge)) { rows[offset++]=gauge; }
+ 	if (sagit_devices()) { rows[offset++] = sagit_devices(); }
+-	if (!sagit_renderer && sagit_fpc_line(fpc, sizeof(fpc))) { rows[offset++] = fpc; }
+ 	lck_mtx_lock(&sagit_input_trace_lock);
+ 	uint32_t n = MIN(input_seq, INPUT_ROWS);
+ 	for (uint32_t i = 0; i < n; ++i) {
+-- 
+2.53.0
+
