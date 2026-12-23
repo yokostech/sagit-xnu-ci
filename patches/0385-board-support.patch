@@ -1,0 +1,222 @@
+From 27e73c9bf01f3f38d6b5b6daab1766385c746ccd Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:26:05 +0100
+Subject: [PATCH] Three pictures: Linux's rule for the display clocks, and the
+ first look at them under the crash guard; build tag fl0385
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h                |   2 +-
+ iokit/Kernel/arm/SagitFlip.h          |   2 +-
+ iokit/Kernel/arm/SagitFlipPanel.h     | 122 +++++++++++++++++---------
+ iokit/Kernel/arm/SweetFramebuffer.cpp |   2 -
+ 4 files changed, 83 insertions(+), 45 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index c710cd1..ebfeeaa 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "fl0384"
++#define SAGIT_BUILD_TAG "fl0385"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/SagitFlip.h b/iokit/Kernel/arm/SagitFlip.h
+index a35200d..16104b0 100644
+--- a/iokit/Kernel/arm/SagitFlip.h
++++ b/iokit/Kernel/arm/SagitFlip.h
+@@ -24,7 +24,7 @@ static_assert(Base + Step * (N - 1) + Bytes <= 0x9f000000u && Bytes + 4096 <= St
+ /* What is in a picture. number 0: nothing to show. seq: the GPU's submission. from: the submission that drew iOS's own frame. */
+ struct Blit { uint32_t number, seq, from, id, rows, strip; };
+ enum Way { Copy, Show, Keep };
+-enum Why : uint32_t { Fine, Clock, Block, Layout, Mode, Smmu, Map, Stuck, Refused, Rescue };
++enum Why : uint32_t { Fine, Clock, Block, Layout, Mode, Smmu, Map, Stuck, Refused, Rescue, SmmuClock };
+ 
+ static inline bool after(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
+ 
+diff --git a/iokit/Kernel/arm/SagitFlipPanel.h b/iokit/Kernel/arm/SagitFlipPanel.h
+index 0ebe7eb..c074e49 100644
+--- a/iokit/Kernel/arm/SagitFlipPanel.h
++++ b/iokit/Kernel/arm/SagitFlipPanel.h
+@@ -3,8 +3,33 @@
+  * flip_lock covers the table; fPresentLock is held by every caller that changes the picture on the screen.
+  */
+ #include "SagitFlip.h"
++#ifndef SAGIT_FLIP_HOST
++/* Is the display controller awake? Linux's list (mmcc-msm8998.c): a branch with hardware clock gating (bit 1) reads "off" between two accesses
++ * and the access itself wakes it, so there only the enable bit counts. A strict look would stop the flips at a random moment. */
++static uintptr_t flip_gcc, flip_mm;
++static inline bool
++flip_clock(uintptr_t base, unsigned offset, bool status)
++{
++	uint32_t v = *(volatile uint32_t *)(base + offset);
++	return (v & 1u) && (!status || !(v >> 31) || (v & 2u));
++}
++static bool
++flip_powered(void)
++{
++	return flip_gcc && flip_mm && flip_clock(flip_gcc, 4, true) &&
++	    (*(volatile uint32_t *)(flip_mm + 0x2304) & 0x80000001u) == 0x80000000u &&
++	    flip_clock(flip_mm, 0x2308, true) && flip_clock(flip_mm, 0x2310, true) &&
++	    flip_clock(flip_mm, 0x231c, true) && flip_clock(flip_mm, 0x2328, true);
++}
++struct FlipIO {
++	uintptr_t base;
++	uint32_t read(unsigned off) { return flip_powered() ? *(volatile uint32_t *)(base + off) : 0xffffffffu; }
++	void write(unsigned off, uint32_t value) { if (flip_powered()) { *(volatile uint32_t *)(base + off) = value; } }
++	void barrier() { __asm__ volatile ("dsb sy" ::: "memory"); }
++};
++#endif
+ static SagitFlip::Table flip;
+-static ScanIO flip_io;
++static FlipIO flip_io;
+ static IOLock *flip_lock;               /* NULL: one picture, everything as before */
+ static uintptr_t flip_map;              /* pictures 1 and 2, for the strip's rows */
+ static uint32_t flip_text, flip_strip[SagitFlip::N];    /* number of the strip's text, and which one each picture has */
+@@ -41,15 +66,66 @@ flip_strip_target(uintptr_t zero)
+ 	return flip_picture(zero, i) + FlipStripAt * SagitFlip::Pitch;
+ }
+ 
++static bool flip_barred;
++static bool
++flip_wanted(void)
++{
++	uint32_t want = 0;                      /* the VM has no display controller */
++	return panel_target && PE_parse_boot_argn("sagit_flip", &want, sizeof(want)) && want == 1 &&
++	    __builtin_arm_rsr64("CNTFRQ_EL0") == 19200000;
++}
++/* When the renderer asks for its first picture, so that the crash guard (GPU+) covers these reads too: a phone that stops here twice starts
++ * without them. Nothing is written before the first finished GPU picture. */
++static void
++flip_start(void)
++{
++	using namespace SagitFlip;
++	if (!flip_wanted() || flip_barred) { return; }
++	flip.why = Clock;
++	flip_gcc = ml_io_map(0x00109000, 0x1000);
++	flip_mm = ml_io_map(0x0c8c0000, 0x10000);
++	if (!flip_powered()) { return; }
++	flip.why = Block;
++	uintptr_t mdss = ml_io_map(0x0c900000, 0x74000);
++	if (!mdss || *(volatile uint32_t *)mdss != 0x30000001u) { return; }
++	flip_io.base = mdss + 0x1000;
++	flip.why = Table::probe(flip_io);
++	if (flip.why != Fine) {
++		IOLog("SAGIT FLIP: left alone, reason %u: SRC %x stride %x CTL %x TOP %x AUTO %x\n", flip.why, flip_io.read(Source),
++		    flip_io.read(Vig + 0x24), flip_io.read(Ctl), flip_io.read(Top), flip_io.read(Auto));
++		return;
++	}
++	/* The display's own SMMU must be off for its stream: the other pictures are read by physical address. */
++	flip.why = SmmuClock;                   /* Linux: BRANCH_HALT_SKIP for these three, their status says nothing */
++	if (!flip_clock(flip_mm, 0x5024, false) || !flip_clock(flip_mm, 0xe004, false) || !flip_clock(flip_mm, 0xe008, false)) { return; }
++	flip.why = Smmu;
++	FlipIO smmu = { ml_io_map(0x0cd00000, 0x40000) };
++	if (!smmu.base || !SagitScan::bypass(smmu)) { return; }
++	flip.why = Map;
++	flip_map = ml_io_map_wcomb(Base + Step, Step + Bytes);
++	IOLock *lock = IOLockAlloc();
++	if (!flip_map || !lock) { return; }
++	uint64_t turn;
++	nanoseconds_to_absolutetime(17000000, &turn);
++	flip.start(flip_io, turn);
++	__atomic_store_n(&flip_lock, lock, __ATOMIC_RELEASE);
++	IOLog("SAGIT FLIP: three pictures, TOP %x AUTO %x live %u\n", flip_io.read(Top), flip_io.read(Auto), flip.live);
++}
++
++/* For the GPU's address space, before anything is known about the display. */
+ extern "C" uint32_t
+ sagit_panel_pictures(void)
+ {
+-	return flip_live() ? SagitFlip::N : 1;
++	return flip_wanted() ? SagitFlip::N : 1;
+ }
+ extern "C" void
+ sagit_flip_stop(uint32_t why)
+ {
+-	if (!flip_lock) { return; }
++	if (!flip_lock) {
++		flip_barred = true;
++		flip.why = (SagitFlip::Why)why;
++		return;
++	}
+ 	IOLockLock(flip_lock);
+ 	flip.stop((SagitFlip::Why)why);
+ 	IOLockUnlock(flip_lock);
+@@ -58,6 +134,8 @@ sagit_flip_stop(uint32_t why)
+ extern "C" int
+ sagit_flip_pick(uint32_t rows)
+ {
++	static bool tried;
++	if (!tried) { tried = true; flip_start(); }
+ 	for (unsigned t = 0; flip_lock && t < 24; t++) {
+ 		IOLockLock(flip_lock);
+ 		int i = flip.on ? flip.pick(flip_io, mach_absolute_time(), rows) : flip.want ? -2 : 0;
+@@ -172,41 +250,3 @@ flip_note(char *out, size_t size, bool full)
+ 	}
+ 	return true;
+ }
+-
+-/* Reads first; nothing is written before the first finished GPU picture. */
+-void
+-AppleCLCD::flipStart(void)
+-{
+-	using namespace SagitFlip;
+-	uint32_t want = 0;
+-	if (!panel_target || !PE_parse_boot_argn("sagit_flip", &want, sizeof(want)) || want != 1) { return; }
+-	if (__builtin_arm_rsr64("CNTFRQ_EL0") != 19200000) { return; }  /* the VM has no display controller */
+-	flip.why = Clock;
+-	scan_gcc = ml_io_map(0x00109000, 0x1000);
+-	uintptr_t mm = scan_mm = ml_io_map(0x0c8c0000, 0x10000);
+-	if (!scan_powered()) { return; }
+-	flip.why = Block;
+-	uintptr_t mdss = ml_io_map(0x0c900000, 0x74000);
+-	if (!mdss || *(volatile uint32_t *)mdss != 0x30000001u) { return; }
+-	flip_io.base = mdss + 0x1000;
+-	flip.why = Table::probe(flip_io);
+-	if (flip.why != Fine) {
+-		IOLog("SAGIT FLIP: left alone, reason %u: SRC %x stride %x CTL %x TOP %x AUTO %x\n", flip.why, flip_io.read(Source),
+-		    flip_io.read(Vig + 0x24), flip_io.read(Ctl), flip_io.read(Top), flip_io.read(Auto));
+-		return;
+-	}
+-	/* The display's own SMMU must be off for its stream: the other pictures are read by physical address. */
+-	flip.why = Smmu;
+-	if (!scan_clock(mm, 0x5024) || !scan_clock(mm, 0xe004) || !scan_clock(mm, 0xe008)) { return; }
+-	ScanIO smmu = { ml_io_map(0x0cd00000, 0x40000) };
+-	if (!smmu.base || !SagitScan::bypass(smmu)) { return; }
+-	flip.why = Map;
+-	flip_map = ml_io_map_wcomb(Base + Step, Step + Bytes);
+-	IOLock *lock = IOLockAlloc();
+-	if (!flip_map || !lock) { return; }
+-	uint64_t turn;
+-	nanoseconds_to_absolutetime(17000000, &turn);
+-	flip.start(flip_io, turn);
+-	__atomic_store_n(&flip_lock, lock, __ATOMIC_RELEASE);
+-	IOLog("SAGIT FLIP: three pictures, TOP %x AUTO %x live %u\n", flip_io.read(Top), flip_io.read(Auto), flip.live);
+-}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9d73b0b..038aa83 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -174,7 +174,6 @@ public:
+ 	void swap(const uint8_t *rec, uint64_t started);
+ 	bool present(const uint8_t *rec);
+ 	void scanStart(void);
+-	void flipStart(void);
+ 	void scanRestore(unsigned error);
+ 	bool scanShow(SweetSurface *s, uintptr_t src);
+ 	void scanCheck(void);
+@@ -898,7 +897,6 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_vsync_hz", &vhz, sizeof(vhz));
+ 	sweet_fb_vsync_us = 1000000 / MAX(vhz, 10u);
+ 	scanStart();
+-	flipStart();
+ 	if (scan.fenced && vhz == 60 && pacing == 3) {
+ 		/* Keep TOUCH and LIVE. Hardware IRQs with the timer as
+ 		 * watchdog must not race a second absolute 60 Hz thread. */
+-- 
+2.53.0
+
