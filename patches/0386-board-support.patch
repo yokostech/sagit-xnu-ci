@@ -1,0 +1,127 @@
+From 7302aacc96abea438f477e2e1de5f39d7c142646 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:32:20 +0100
+Subject: [PATCH] Three pictures: power of the display's SMMU before the first
+ read, every way it can pass the stream on, the registers behind a refusal on
+ the page; build tag fl0386
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h            |  2 +-
+ iokit/Kernel/arm/SagitFlip.h      | 26 ++++++++++++++++++++++++++
+ iokit/Kernel/arm/SagitFlipPanel.h | 24 +++++++++++++++++-------
+ 3 files changed, 44 insertions(+), 8 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index ebfeeaa..8cabcb5 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "fl0385"
++#define SAGIT_BUILD_TAG "fl0386"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/SagitFlip.h b/iokit/Kernel/arm/SagitFlip.h
+index 16104b0..3805bb5 100644
+--- a/iokit/Kernel/arm/SagitFlip.h
++++ b/iokit/Kernel/arm/SagitFlip.h
+@@ -28,6 +28,32 @@ enum Why : uint32_t { Fine, Clock, Block, Layout, Mode, Smmu, Map, Stuck, Refuse
+ 
+ static inline bool after(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
+ 
++/* Does the display's SMMU pass stream 0 (Xiaomi's device tree: MDSS, not secure) on untranslated? Reads only. SMMUv2, 4 KB pages, 16 global
++ * pages of 8 KB. see: what decides, for the page: IDR0, IDR1, sCR0, the stream's S2CR, its bank's SCTLR. */
++template <class Reg> static bool
++untranslated(Reg &s, uint32_t see[5])
++{
++	uint32_t id0 = see[0] = s.read(0x20), id1 = see[1] = s.read(0x24), cr0 = see[2] = s.read(0), n = id0 & 255, banks = id1 & 255;
++	see[3] = see[4] = ~0u;
++	if (id0 == ~0u || id1 == ~0u || cr0 == ~0u || !(id0 & (1u << 27)) || !n || n > 128) { return false; }
++	if (cr0 & 1u) { return true; }                          /* CLIENTPD: the whole unit is out of the way */
++	if ((id1 >> 31) || ((id1 >> 28) & 7u) != 4 || !banks || banks > 32) { return false; }
++	int at = -1;
++	for (unsigned i = 0; i < n; i++) {
++		uint32_t smr = s.read(0x800 + i * 4);
++		if (smr == ~0u) { return false; }
++		if (!(smr >> 31) || (smr & 0x7fffu & ~(smr >> 16))) { continue; }
++		if (at >= 0) { return false; }                  /* two entries for one stream: a fault, not a way */
++		at = (int)i;
++	}
++	if (at < 0) { return !(cr0 & (1u << 10)); }             /* USFCFG 0: a stream without an entry passes */
++	uint32_t way = see[3] = s.read(0xc00 + (unsigned)at * 4), kind = (way >> 16) & 3u, bank = way & 255u;
++	if (kind == 1) { return true; }                         /* bypass */
++	if (kind != 0 || bank >= banks || ((s.read(0x1000 + bank * 4) >> 16) & 3u) != 1u) { return false; }
++	uint32_t on = see[4] = s.read(0x20000 + bank * 0x1000);
++	return on != ~0u && !(on & 1u);                         /* stage 1 only, and that is off */
++}
++
+ struct Table {
+ 	Blit b[N];
+ 	uint32_t want, old, frame, number, lentRows, refresh;    /* want: written last. old: the panel may still be reading it while pending */
+diff --git a/iokit/Kernel/arm/SagitFlipPanel.h b/iokit/Kernel/arm/SagitFlipPanel.h
+index c074e49..f563fcb 100644
+--- a/iokit/Kernel/arm/SagitFlipPanel.h
++++ b/iokit/Kernel/arm/SagitFlipPanel.h
+@@ -30,6 +30,7 @@ struct FlipIO {
+ #endif
+ static SagitFlip::Table flip;
+ static FlipIO flip_io;
++static uint32_t flip_see[5];                     /* the registers behind a refusal, for the page */
+ static IOLock *flip_lock;               /* NULL: one picture, everything as before */
+ static uintptr_t flip_map;              /* pictures 1 and 2, for the strip's rows */
+ static uint32_t flip_text, flip_strip[SagitFlip::N];    /* number of the strip's text, and which one each picture has */
+@@ -84,23 +85,30 @@ flip_start(void)
+ 	flip.why = Clock;
+ 	flip_gcc = ml_io_map(0x00109000, 0x1000);
+ 	flip_mm = ml_io_map(0x0c8c0000, 0x10000);
+-	if (!flip_powered()) { return; }
++	const unsigned clocks[] = {0x2304, 0x2308, 0x2310, 0x231c, 0x2328};
++	if (!flip_powered()) {
++		for (unsigned i = 0; flip_mm && i < 5; i++) { flip_see[i] = *(volatile uint32_t *)(flip_mm + clocks[i]); }
++		return;
++	}
+ 	flip.why = Block;
+ 	uintptr_t mdss = ml_io_map(0x0c900000, 0x74000);
+ 	if (!mdss || *(volatile uint32_t *)mdss != 0x30000001u) { return; }
+ 	flip_io.base = mdss + 0x1000;
+ 	flip.why = Table::probe(flip_io);
+ 	if (flip.why != Fine) {
+-		IOLog("SAGIT FLIP: left alone, reason %u: SRC %x stride %x CTL %x TOP %x AUTO %x\n", flip.why, flip_io.read(Source),
+-		    flip_io.read(Vig + 0x24), flip_io.read(Ctl), flip_io.read(Top), flip_io.read(Auto));
++		const unsigned layout[] = {Source, Vig + 0x24, Ctl, Top, Auto};
++		for (unsigned i = 0; i < 5; i++) { flip_see[i] = flip_io.read(layout[i]); }
+ 		return;
+ 	}
+ 	/* The display's own SMMU must be off for its stream: the other pictures are read by physical address. */
+-	flip.why = SmmuClock;                   /* Linux: BRANCH_HALT_SKIP for these three, their status says nothing */
+-	if (!flip_clock(flip_mm, 0x5024, false) || !flip_clock(flip_mm, 0xe004, false) || !flip_clock(flip_mm, 0xe008, false)) { return; }
++	flip.why = SmmuClock;                   /* Linux: BRANCH_HALT_SKIP for these three, their status says nothing; and the unit's own power
++	                                         * (bimc_smmu_gdsc, bit 31 = on, status in the second register) */
++	const unsigned power[] = {0x5024, 0xe004, 0xe008, 0xe020, 0xe024};
++	for (unsigned i = 0; i < 5; i++) { flip_see[i] = *(volatile uint32_t *)(flip_mm + power[i]); }
++	if (!(flip_see[0] & flip_see[1] & flip_see[2] & 1u) || !((flip_see[3] | flip_see[4]) >> 31)) { return; }
+ 	flip.why = Smmu;
+ 	FlipIO smmu = { ml_io_map(0x0cd00000, 0x40000) };
+-	if (!smmu.base || !SagitScan::bypass(smmu)) { return; }
++	if (!smmu.base || !untranslated(smmu, flip_see)) { return; }
+ 	flip.why = Map;
+ 	flip_map = ml_io_map_wcomb(Base + Step, Step + Bytes);
+ 	IOLock *lock = IOLockAlloc();
+@@ -242,7 +250,9 @@ static bool
+ flip_note(char *out, size_t size, bool full)
+ {
+ 	if (!flip_lock && !flip.why) { return false; }
+-	if (full) {
++	if (full && !flip_lock) {
++		snprintf(out, size, "FLIP why%u %x %x %x %x %x", flip.why, flip_see[0], flip_see[1], flip_see[2], flip_see[3], flip_see[4]);
++	} else if (full) {
+ 		snprintf(out, size, "FLIP %s n%u home%u wait%u why%u at%u%s%s", flip_live() ? "on" : "off", flip.flips, flip.homes, flip.waits,
+ 		    flip.why, flip.want, flip.live ? " live" : "", flip.again ? " again" : "");
+ 	} else {
+-- 
+2.53.0
+
