@@ -1,0 +1,29 @@
+From 1448af85ffc714064d57fd19c8dc34012399eb2e Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:57:54 +0100
+Subject: [PATCH] GPU picture: both of iOS's screen surfaces count (3008 and
+ 3072 bytes per row), not every other frame
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9768e67..a07039b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1980,7 +1980,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 			const char *reject = mask != 1 ? "multiple layers" :
+ 			    sx != dx || sy != dy ? "translated layer" :
+ 			    s->width != 750 || s->height != 1334 ? "surface size" :
+-			    s->bytesPerRow != 3008 ? "pitch" : s->offset ? "surface offset" :
++			    /* iOS shows two surfaces in turn: its own has 3072 bytes per row, the kernel's first one 3008. Both, or the GPU
++			     * and the CPU draw every other frame, each with its own filter. */
++			    !SagitScan::direct_pitch(s->bytesPerRow) ? "pitch" : s->offset ? "surface offset" :
+ 			    s->pixelFormat != SWEET_FB_FORMAT_BGRA ? "format" :
+ 			    s->planeCount ? "planar" : s->clientMemory ? "client memory" : NULL;
+ 			bool compatible = !reject;
+-- 
+2.53.0
+
