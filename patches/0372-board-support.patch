@@ -1,0 +1,374 @@
+From 8d59672af7c2ae42e3e6851026c4f4a70ff53ed5 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:39:53 +0100
+Subject: [PATCH] A part that ended the last two starts in its first minute is
+ left out for five starts (record in the data volume's label block)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_data.h                | 94 ++++++++++++++++++++++++++++-
+ bsd/dev/sagit_fpc.c                 |  6 ++
+ bsd/dev/sagit_status.h              |  2 +-
+ bsd/dev/sagit_try.h                 | 73 ++++++++++++++++++++++
+ bsd/dev/sweet_perf.c                |  2 +-
+ iokit/Kernel/arm/SagitBluetooth.cpp |  4 ++
+ iokit/Kernel/arm/SagitModem.cpp     |  6 ++
+ iokit/Kernel/arm/SagitSensors.cpp   |  5 ++
+ iokit/Kernel/arm/SweetGPU.cpp       |  2 +
+ 9 files changed, 191 insertions(+), 3 deletions(-)
+ create mode 100644 bsd/dev/sagit_try.h
+
+diff --git a/bsd/dev/sagit_data.h b/bsd/dev/sagit_data.h
+index d9eed28..9a6963a 100644
+--- a/bsd/dev/sagit_data.h
++++ b/bsd/dev/sagit_data.h
+@@ -33,6 +33,13 @@ struct sd_label {
+ 	uint32_t crc;                           /* crc32 of everything before it */
+ };
+ 
++#include "sagit_status.h"
++#include "sagit_try.h"
++#define SD_TRY_AT       1024u                   /* in the label's block; a kernel without the record leaves it alone or clears it */
++static struct sagit_try tr;
++static uint8_t tr_answer[SAGIT_TRY_N];          /* 1 started, 2 left out */
++static uint64_t tr_until[SAGIT_TRY_N];
++
+ static int
+ sd_write(uint64_t lba, uint32_t count)
+ {
+@@ -104,14 +111,17 @@ sd_label_test(void)
+ 	l.first = SD_LABEL + 1;
+ 	l.blocks = SD_BLOCKS;
+ 	l.crc = crc32(0, &l, offsetof(struct sd_label, crc));
++	sagit_try_load(&tr, b + SD_TRY_AT, SAGIT_BUILD_TAG);
++	sagit_try_seal(&tr);
+ 	bzero(b, UFS_BLOCK);
+ 	memcpy(b, &l, sizeof(l));
++	memcpy(b + SD_TRY_AT, &tr, sizeof(tr));
+ 	sd.open = true;
+ 	if (sd_write(sd.first, 1) != 0 || sd_sync() != 0) {
+ 		return false;
+ 	}
+ 	bzero(b, UFS_BLOCK);
+-	if (ufs_read_blocks(sd.first, 1) != 0 || memcmp(b, &l, sizeof(l)) != 0) {
++	if (ufs_read_blocks(sd.first, 1) != 0 || memcmp(b, &l, sizeof(l)) != 0 || memcmp(b + SD_TRY_AT, &tr, sizeof(tr)) != 0) {
+ 		sd.open = false;
+ 		printf("SAGIT DATA: the write test read something else back\n");
+ 		return false;
+@@ -173,6 +183,81 @@ sagit_data_key(uint8_t out[32])
+ 	return got;
+ }
+ 
++/* The record goes back into the label's block. sweet_ufs_lock is held. A block that is not the label is left alone. */
++static void
++tr_store(void)
++{
++	uint8_t *b = (uint8_t *)(su.dma + DMA_BOUNCE);
++	if (sd.open && ufs_read_blocks(sd.first, 1) == 0 && memcmp(b, SD_MAGIC, sizeof(SD_MAGIC) - 1) == 0) {
++		sagit_try_seal(&tr);
++		memcpy(b + SD_TRY_AT, &tr, sizeof(tr));
++		if (sd_write(sd.first, 1) == 0) {
++			(void)sd_sync();
++		}
++	}
++	bzero(b, UFS_BLOCK);                    /* the volume's key was in it */
++}
++
++static void
++tr_worker(__unused void *arg, __unused wait_result_t w)
++{
++	for (;;) {
++		(void)tsleep(&tr_until, PZERO, "sagittry", 2 * hz);
++		uint64_t now = mach_absolute_time();
++		bool store = false;
++		lck_mtx_lock(&sweet_ufs_lock);
++		for (unsigned i = 0; i < SAGIT_TRY_N; i++) {
++			if (tr_until[i] != 0 && now >= tr_until[i]) {
++				tr_until[i] = 0;
++				sagit_try_good(&tr, i);
++				store = true;
++			}
++		}
++		if (store) {
++			tr_store();
++		}
++		lck_mtx_unlock(&sweet_ufs_lock);
++	}
++}
++
++/* sagit_try.h: may this part start? Always yes without a data volume, where nothing can be remembered (and a PC starts the phone). */
++bool sagit_try_begin(unsigned i);
++bool
++sagit_try_begin(unsigned i)
++{
++	static bool working;
++	bool first = false, start = false;
++
++	if (sd.mode == 0 || i >= SAGIT_TRY_N) {
++		return true;
++	}
++	uint8_t known = __atomic_load_n(&tr_answer[i], __ATOMIC_ACQUIRE);
++	if (known != 0) {                       /* the GPU asks for every picture: never behind a read of the storage */
++		return known == 1;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	if (tr_answer[i] == 0) {
++		first = true;
++		__atomic_store_n(&tr_answer[i], sagit_try_start(&tr, i) ? 1 : 2, __ATOMIC_RELEASE);
++		clock_interval_to_deadline(SAGIT_TRY_GOOD_S, NSEC_PER_SEC, &tr_until[i]);
++		if (tr_answer[i] == 1) {
++			tr_store();
++		}
++		start = !working;
++		working = true;
++	}
++	bool go = tr_answer[i] == 1;
++	lck_mtx_unlock(&sweet_ufs_lock);
++	thread_t t;
++	if (start && kernel_thread_start(tr_worker, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++	if (first) {
++		printf("SAGIT TRY: %s %s\n", sagit_try_name[i], go ? "starts" : "left out, the last two starts ended with it");
++	}
++	return go;
++}
++
+ /* All or nothing. Called once, before su.ready. */
+ static void
+ sagit_data_init(const char *want)
+@@ -346,6 +431,13 @@ sagit_data_code(char *out, size_t size)
+ 		strlcpy(out, "SAVE? ", size);
+ 	} else {
+ 		snprintf(out, size, "SAVED#%u ", sd.starts);
++		for (unsigned i = 0; i < SAGIT_TRY_N; i++) {
++			if (tr_answer[i] == 2) {        /* "SAVED#7 no BT " */
++				strlcat(out, "no ", size);
++				strlcat(out, sagit_try_name[i], size);
++				strlcat(out, " ", size);
++			}
++		}
+ 	}
+ }
+ 
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 175c97d..bfaafbc 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -943,6 +943,7 @@ fpc_lookup_step(void)
+ 	fpc_status("done");
+ }
+ 
++extern bool sagit_try_begin(unsigned part);     /* sagit_data.h */
+ static void
+ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -957,6 +958,11 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (sec < at) {
+ 		fpc_sleep_ms((unsigned)(at - sec) * 1000);
+ 	}
++	if (fpc_on && !sagit_try_begin(2)) {    /* SAGIT_TRY_PAD: the last two starts ended with it */
++		fpc_status("left out, side keys");
++		fpc_mark("Foff");
++		return;
++	}
+ 	if (nav_mode == 3 || nav_mode == 4) {
+ 		if (fwscan == 1 || mba_probe == 1) { printf("FW: sagit_fwscan/sagit_mba not run in RAM mode %d (no UFS reads)\n", nav_mode); }
+ 		if (!nav_from_ram()) { fpc_status("RAM packet failed"); return; }
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index af0ec84..fbb67cf 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "cl0370"
++#define SAGIT_BUILD_TAG "tg0372"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sagit_try.h b/bsd/dev/sagit_try.h
+new file mode 100644
+index 0000000..de06846
+--- /dev/null
++++ b/bsd/dev/sagit_try.h
+@@ -0,0 +1,73 @@
++/*
++ * A phone that starts from its own storage has nobody next to it with a cable: a new part that takes the whole system down would do so at
++ * every start. So the data volume's label block remembers which parts were in their first minute. A part that was still in it when the last
++ * two starts ended is left out, and tried again after five good starts. Another kernel starts with a clean record.
++ * Only the rules are here (tests/test-try.py runs them on a PC); sagit_data.h reads and writes the record.
++ */
++#ifndef SAGIT_TRY_H
++#define SAGIT_TRY_H
++
++enum { SAGIT_TRY_BT, SAGIT_TRY_SENSORS, SAGIT_TRY_PAD, SAGIT_TRY_PANEL, SAGIT_TRY_WIFI, SAGIT_TRY_N };
++#define SAGIT_TRY_GOOD_S        60u             /* a part that ran this long is fine */
++#define SAGIT_TRY_ENDS          2u
++#define SAGIT_TRY_REST          5u
++#define SAGIT_TRY_MAGIC         "SAGIT TRY LABEL"
++
++struct sagit_try {
++	char magic[16], tag[16];
++	uint32_t running;                       /* bit per part in its first minute */
++	uint8_t ended[8], rest[8];              /* starts in a row that ended in it; good starts without it */
++	uint32_t crc;                           /* crc32 of everything before it */
++};
++
++static const char *const sagit_try_name[SAGIT_TRY_N] = { "BT", "MOTION", "PAD", "GPU+", "WIFI" };
++
++static inline void
++sagit_try_load(struct sagit_try *t, const void *from, const char *tag)
++{
++	memcpy(t, from, sizeof(*t));
++	if (memcmp(t->magic, SAGIT_TRY_MAGIC, sizeof(t->magic)) != 0 || strncmp(t->tag, tag, sizeof(t->tag)) != 0 ||
++	    t->crc != crc32(0, t, offsetof(struct sagit_try, crc))) {
++		bzero(t, sizeof(*t));
++		memcpy(t->magic, SAGIT_TRY_MAGIC, sizeof(t->magic));
++		strlcpy(t->tag, tag, sizeof(t->tag));
++	}
++	for (unsigned i = 0; i < SAGIT_TRY_N; i++) {
++		if (t->running & 1u << i) {
++			t->ended[i] += t->ended[i] < SAGIT_TRY_ENDS;
++			t->rest[i] = 0;
++		}
++	}
++	t->running = 0;
++}
++
++static inline void
++sagit_try_seal(struct sagit_try *t)
++{
++	t->crc = crc32(0, t, offsetof(struct sagit_try, crc));
++}
++
++/* False: leave this part out. */
++static inline bool
++sagit_try_start(struct sagit_try *t, unsigned i)
++{
++	if (t->ended[i] >= SAGIT_TRY_ENDS) {
++		return false;
++	}
++	t->running |= 1u << i;
++	return true;
++}
++
++/* The first minute is over, with the part or without it. */
++static inline void
++sagit_try_good(struct sagit_try *t, unsigned i)
++{
++	if (t->running & 1u << i) {
++		t->running &= ~(1u << i);
++		t->ended[i] = 0;
++	} else if (t->ended[i] >= SAGIT_TRY_ENDS && ++t->rest[i] >= SAGIT_TRY_REST) {
++		t->ended[i] = SAGIT_TRY_ENDS - 1;       /* one more chance */
++		t->rest[i] = 0;
++	}
++}
++#endif
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 392c83d..5540a9c 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -943,7 +943,7 @@ ov_compact(const char *extra2)
+ 		const char *mode = __atomic_load_n(&sagit_safe_mode, __ATOMIC_RELAXED) ? " SAFE" :
+ 		    __atomic_load_n(&sagit_cpu_only, __ATOMIC_RELAXED) ? " CPU" : "";
+ 		extern void sagit_data_code(char *out, size_t size);    /* sagit_data.h */
+-		char saved[20];
++		char saved[48];
+ 		sagit_data_code(saved, sizeof(saved));
+ 		/* "+" after the tag: in the last second the GPU put pictures on the screen itself (sagit_gpuscale=1) */
+ 		extern uint32_t sagit_panel_direct;     /* SweetFramebuffer.cpp */
+diff --git a/iokit/Kernel/arm/SagitBluetooth.cpp b/iokit/Kernel/arm/SagitBluetooth.cpp
+index 645f493..4cf40ae 100644
+--- a/iokit/Kernel/arm/SagitBluetooth.cpp
++++ b/iokit/Kernel/arm/SagitBluetooth.cpp
+@@ -37,6 +37,7 @@ extern "C" bool sweet_rpm_ldoa_load(unsigned ldo, uint32_t uv, uint32_t ma);
+ extern "C" bool sweet_rpm_kv_both(const char *what, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
+ extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
+ extern "C" void thread_set_thread_name(thread_t th, const char *name);
++extern "C" bool sagit_try_begin(unsigned part);                         /* sagit_data.h */
+ extern "C" {
+ void sagit_bluetooth_init(void);
+ bool sagit_bt_state(char *out, size_t size);
+@@ -647,6 +648,9 @@ sagit_bluetooth_init(void)
+ 	if (!PE_parse_boot_argn("sagit_bt", &on, sizeof(on)) || (on != 1 && on != 9)) {
+ 		return;
+ 	}
++	if (!sagit_try_begin(0)) {                      /* SAGIT_TRY_BT: the last two starts ended with it */
++		return;
++	}
+ 	(void)PE_parse_boot_argn("sagit_btlog", &bt_trace, sizeof(bt_trace));
+ 	bt_sim = on == 9;
+ 	bt_lock = IOLockAlloc();
+diff --git a/iokit/Kernel/arm/SagitModem.cpp b/iokit/Kernel/arm/SagitModem.cpp
+index 00bd5eb..780fa9d 100644
+--- a/iokit/Kernel/arm/SagitModem.cpp
++++ b/iokit/Kernel/arm/SagitModem.cpp
+@@ -4906,6 +4906,8 @@ sagit_modem_state(char *out, size_t size)
+ 	return true;
+ }
+ 
++extern "C" bool sagit_try_begin(unsigned part);                         /* bsd/dev/sagit_data.h */
++
+ static void
+ modem_thread(void *arg, wait_result_t wr __unused)
+ {
+@@ -4929,6 +4931,10 @@ modem_thread(void *arg, wait_result_t wr __unused)
+ 	m11_on = level == 11;
+ 	mt_step = "waits";
+ 	IOSleep(5000);
++	if (!sagit_try_begin(4)) {                      /* SAGIT_TRY_WIFI */
++		mt_step = "left out: the last two starts ended with it";
++		return;
++	}
+ 	LOG("sagit_wifi=%d", level);
+ 	mt_step = "1 memory";
+ 	if (level >= 1) {
+diff --git a/iokit/Kernel/arm/SagitSensors.cpp b/iokit/Kernel/arm/SagitSensors.cpp
+index 76b20f5..5cad248 100644
+--- a/iokit/Kernel/arm/SagitSensors.cpp
++++ b/iokit/Kernel/arm/SagitSensors.cpp
+@@ -3186,6 +3186,7 @@ sim_run(void)
+ }
+ 
+ static int sn_level;
++extern "C" bool sagit_try_begin(unsigned part);                         /* bsd/dev/sagit_data.h */
+ 
+ static void
+ sensors_thread(void *arg, wait_result_t)
+@@ -3195,6 +3196,10 @@ sensors_thread(void *arg, wait_result_t)
+ 	while (*(volatile uint64_t *)&sweet_fb_stat_swaps < 60) {
+ 		IOSleep(500);
+ 	}
++	if (!sagit_try_begin(1)) {                      /* SAGIT_TRY_SENSORS */
++		sn_step = "left out: the last two starts ended with them";
++		return;
++	}
+ 	if (level == 9) {
+ 		sim_run();
+ 	}
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 203a76c..d98bdf5 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -103,6 +103,7 @@ surface_reach(const SweetSurface *s)
+ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern "C" boolean_t pmap_is_modified(ppnum_t pn);
+ extern "C" void pmap_clear_modify(ppnum_t pn);
++extern "C" bool sagit_try_begin(unsigned part);                         /* bsd/dev/sagit_data.h */
+ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
+ 
+ extern "C" void pmap_clear_refmod_options(ppnum_t pn, unsigned int mask, unsigned int options, void *arg);
+@@ -1176,6 +1177,7 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		OSSafeReleaseNULL(s);
+ 		uint32_t rows = seen ? sagit_panel_rows() : 0;
+ 		if (!rows || args->scalarOutputCount < 4) { break; }      /* a library that doesn't know about the strip's rows gets nothing */
++		if (!sagit_try_begin(3)) { break; }     /* SAGIT_TRY_PANEL: the last two starts ended in its first minute */
+ 		uint32_t handle = 0;
+ 		struct sweet_gpu_bo *b = NULL;
+ 		for (uint32_t i = 0; i < fBoCap; i++) {
+-- 
+2.53.0
+
