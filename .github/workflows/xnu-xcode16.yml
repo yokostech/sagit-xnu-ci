@@ -44,7 +44,18 @@ jobs:
 
       - name: Set paths and tools
         run: |
-          brew install bash
+          # build.sh needs a newer bash than macOS has. Homebrew builds it and its libraries from source on Intel (slow).
+          sha=9599b22ecd1d5787ad7d3b7bf0c59f312b3396d1e281175dd1f8a4014da621ff
+          for u in https://ftp.gnu.org/gnu https://mirrors.kernel.org/gnu https://ftpmirror.gnu.org; do
+            curl -fsSL --retry 3 -m 180 -o "$RUNNER_TEMP/bash.tgz" "$u/bash/bash-5.2.37.tar.gz" &&
+              echo "$sha  $RUNNER_TEMP/bash.tgz" | shasum -a 256 -c - && break
+          done
+          echo "$sha  $RUNNER_TEMP/bash.tgz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/bash-src"
+          tar -xzf "$RUNNER_TEMP/bash.tgz" -C "$RUNNER_TEMP/bash-src" --strip-components 1
+          (cd "$RUNNER_TEMP/bash-src" && ./configure --prefix="$RUNNER_TEMP/bash" --disable-nls > configure.out 2>&1 &&
+            make -j4 > make.out 2>&1 && make install > install.out 2>&1) || { tail -n 40 "$RUNNER_TEMP"/bash-src/*.out; exit 1; }
+          "$RUNNER_TEMP/bash/bin/bash" --version | head -n 1
           # build.sh wants these two commands to exist but must never use them here
           mkdir "$RUNNER_TEMP/stubs" "$RUNNER_TEMP/out"
           for t in xcodes gum; do
@@ -86,7 +97,7 @@ jobs:
           MAKEFLAGS: -k
         run: |
           cd "$SAGIT_WORK"
-          PATH="$RUNNER_TEMP/stubs:$PATH" "$(brew --prefix)/bin/bash" build.sh > "$SAGIT_OUT/kernel-build.log" 2>&1 < /dev/null ||
+          PATH="$RUNNER_TEMP/stubs:$PATH" "$RUNNER_TEMP/bash/bin/bash" build.sh > "$SAGIT_OUT/kernel-build.log" 2>&1 < /dev/null ||
             { echo "build.sh failed"; tail -n 40 "$SAGIT_OUT/kernel-build.log" | cut -c1-400; exit 1; }
 
       - name: Fail if a KDK was downloaded or used
