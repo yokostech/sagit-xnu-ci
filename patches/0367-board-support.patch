@@ -1,0 +1,140 @@
+From 822929a7ab249af9d15974ac7660240579751e7e Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:40:22 +0100
+Subject: [PATCH] sagit: the status strip leaves once iOS runs well
+ (sagit_profile=3)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_strip.h                 | 20 ++++++++++++++++++++
+ bsd/dev/sweet_perf.c                  | 25 +++++++++++++++++++++++--
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  2 +-
+ pexpert/gen/bootargs.c                |  6 ++++--
+ 4 files changed, 48 insertions(+), 5 deletions(-)
+
+diff --git a/bsd/dev/sagit_strip.h b/bsd/dev/sagit_strip.h
+index 1f444c3..f070b0c 100644
+--- a/bsd/dev/sagit_strip.h
++++ b/bsd/dev/sagit_strip.h
+@@ -25,4 +25,24 @@ sagit_strip_sound(char *row, size_t size, unsigned sec, int sound, const char *l
+ 	}
+ 	return false;
+ }
++
++/*
++ * Boot-arg sagit_strip=SECONDS (sagit_profile=3 sets 180): the strip leaves that long after iOS's first pictures,
++ * so the whole dock is visible and a swipe from the bottom edge starts anywhere. It stays or comes back while there is
++ * something the owner should see. 0 or absent: always there, as before.
++ */
++struct sagit_strip_in {
++	unsigned limit;         /* sagit_strip */
++	unsigned ui_s;          /* seconds since iOS's first pictures, 0: none yet */
++	unsigned alert_s;       /* seconds since the last crash or fault, ~0u: none */
++	unsigned toggle_s;      /* seconds since Volume Up was held, ~0u: never */
++	const char *saved;      /* sagit_data_code(): "" not asked for, "SAVED#n ", else something is wrong */
++	bool special;           /* safe mode, CPU only, a radio test */
++};
++static bool
++sagit_strip_hidden(const struct sagit_strip_in *in)
++{
++	return in->limit != 0 && in->ui_s > in->limit && in->alert_s >= 120 && in->toggle_s >= 20 && !in->special &&
++	       (in->saved[0] == 0 || strncmp(in->saved, "SAVED#", 6) == 0);
++}
+ #endif
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 39b0782..9d1de39 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -748,7 +748,7 @@ sagit_input_note(const char *fmt, ...)
+ 	lck_mtx_unlock(&sagit_input_trace_lock);
+ }
+ 
+-static uint64_t ov_alert_abs;
++static uint64_t ov_alert_abs, ov_toggle_abs;
+ static bool ov_toggled;
+ static int ov_forced = -1;
+ 
+@@ -763,6 +763,14 @@ sagit_overlay_toggle(void)
+ {
+ 	bool was = __atomic_load_n(&ov_toggled, __ATOMIC_ACQUIRE);
+ 	__atomic_store_n(&ov_toggled, !was, __ATOMIC_RELEASE);
++	__atomic_store_n(&ov_toggle_abs, mach_absolute_time(), __ATOMIC_RELEASE);
++}
++
++static unsigned
++ov_age(const uint64_t *at)
++{
++	uint64_t t = __atomic_load_n(at, __ATOMIC_ACQUIRE);
++	return t ? (unsigned)MIN(perf_ns(mach_absolute_time() - t) / NSEC_PER_SEC, 0xfffffffeull) : ~0u;
+ }
+ 
+ static bool
+@@ -899,7 +907,7 @@ ov_compact(const char *extra2)
+ 		char gauge[68];
+ 		if (sagit_gauge_line(gauge)) { strlcpy(rows[1],gauge,sizeof(rows[1])); }
+ 	}
+-	char wifi[SAGIT_STATUS_COLS + 1];
++	char wifi[SAGIT_STATUS_COLS + 1] = "";
+ 	/* the radios: 3 of every 5 seconds, in turns when both are on */
+ 	if (sec % 5 >= 2 && (sec % 10 >= 5 ? sagit_bt_state(wifi, sizeof(wifi)) || sagit_modem_state(wifi, sizeof(wifi)) :
+ 	    sagit_modem_state(wifi, sizeof(wifi)) || sagit_bt_state(wifi, sizeof(wifi)))) {
+@@ -937,6 +945,19 @@ ov_compact(const char *extra2)
+ 		snprintf(tagged, sizeof(tagged), "%s%s %s%s%s%s", SAGIT_BUILD_TAG, mode, saved,
+ 		    fshow ? fcode : "", fshow ? " " : "", rows[0]);
+ 		strlcpy(rows[0], tagged, sizeof(rows[0]));
++
++		static int limit = -1;
++		static clock_sec_t ui_at;
++		if (limit < 0) {
++			int v = 0;
++			limit = PE_parse_boot_argn("sagit_strip", &v, sizeof(v)) && v > 0 ? v : 0;
++		}
++		if (ui_at == 0 && p > 100) { ui_at = sec; }
++		struct sagit_strip_in hide = {
++			.limit = (unsigned)limit, .ui_s = ui_at ? (unsigned)(sec - ui_at) : 0, .alert_s = ov_age(&ov_alert_abs),
++			.toggle_s = ov_age(&ov_toggle_abs), .saved = saved, .special = mode[0] != 0 || wifi[0] != 0,
++		};
++		if (sagit_strip_hidden(&hide)) { n = 0; }
+ 	}
+ 	const char *lines[SAGIT_STATUS_ROWS] = {rows[0], rows[1]};
+ 	sagit_overlay_compact(lines, n);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 39f5a43..be51d95 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1726,7 +1726,7 @@ AppleCLCD::overlayCompact(const char *const *lines, uint32_t count)
+ 	stripRestore();
+ 	if (strip_n != count) { SagitPace::invalidate(); }
+ 	if (count != 2) { strip_visibility(false); }
+-	if (fast_strip_valid && count < 2) { strip_full_next = true; }
++	if ((fast_strip_valid && count < 2) || (strip_n && !count)) { strip_full_next = true; }
+ 	fast_strip_valid = false;
+ 	strip_n = MIN(count, STRIP_ROWS);
+ 	for (uint32_t i = 0; i < strip_n; i++) {
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 11b5321..0c72970 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -203,6 +203,8 @@ gotit:
+ static char sagit_profile_daily[] = SAGIT_PROFILE_DAILY;
+ /* 2: the same with sound and with the motor set up as Xiaomi does it (the parser takes the last value of a name) */
+ static char sagit_profile_sound[] = SAGIT_PROFILE_DAILY " sagit_audio=1 sagit_haptic=2";
++/* 3: 2, and the status strip leaves once iOS runs well (bsd/dev/sagit_strip.h) */
++static char sagit_profile_clean[] = SAGIT_PROFILE_DAILY " sagit_audio=1 sagit_haptic=2 sagit_strip=180";
+ 
+ /*
+  * SAGIT safe mode (2026-12-17): sagit_power.c sets this when Volume Up is held at its early prompt (sagit_power bit 32).
+@@ -246,8 +248,8 @@ static char *
+ sagit_profile_args(void)
+ {
+ 	int profile = 0;
+-	if (PE_parse_boot_argn_internal(PE_boot_args(), "sagit_profile", &profile, sizeof(profile), FALSE) && (profile == 1 || profile == 2)) {
+-		return profile == 2 ? sagit_profile_sound : sagit_profile_daily;
++	if (PE_parse_boot_argn_internal(PE_boot_args(), "sagit_profile", &profile, sizeof(profile), FALSE) && profile >= 1 && profile <= 3) {
++		return profile == 3 ? sagit_profile_clean : profile == 2 ? sagit_profile_sound : sagit_profile_daily;
+ 	}
+ 	return NULL;
+ }
+-- 
+2.53.0
+

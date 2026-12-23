@@ -1,0 +1,5276 @@
+From 900df79191df1bdbacfd773651194516c7654e87 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:58:04 +0100
+Subject: [PATCH] Motion, light and proximity sensors through the sensor
+ processor (off by default), safe mode drops Bluetooth
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h                  |    2 +-
+ bsd/dev/sweet_gpu.c                     |    3 +-
+ bsd/dev/sweet_perf.c                    |    3 +
+ bsd/dev/sweet_ufs.c                     |    2 +
+ iokit/Kernel/arm/SagitExt4.h            |  187 ++
+ iokit/Kernel/arm/SagitFat.h             |    2 +-
+ iokit/Kernel/arm/SagitSensors.cpp       | 3263 +++++++++++++++++++++++
+ iokit/Kernel/arm/hid/SagitSensorHID.cpp | 1613 +++++++++++
+ iokit/KernelConfigTables.cpp            |   50 +
+ iokit/conf/files.arm64                  |    2 +
+ pexpert/gen/bootargs.c                  |    2 +-
+ 11 files changed, 5125 insertions(+), 4 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitExt4.h
+ create mode 100644 iokit/Kernel/arm/SagitSensors.cpp
+ create mode 100644 iokit/Kernel/arm/hid/SagitSensorHID.cpp
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 53f1ccb..85a860d 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "rd0367"
++#define SAGIT_BUILD_TAG "sn0368"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index b20ba52..0e2ddb2 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1565,7 +1565,8 @@ int64_t sagit_pas_call(uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, u
+ int64_t
+ sagit_pas_call(uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1)
+ {
+-	if (a != 1 || (cmd != 1 && cmd != 2 && cmd != 5 && cmd != 7)) {
++	/* 1: sound processor, 12: sensor processor. Stock Android starts both this way. */
++	if ((a != 1 && a != 12) || (cmd != 1 && cmd != 2 && cmd != 5 && cmd != 7)) {
+ 		return -1;
+ 	}
+ 	return scm_call(2, cmd, arginfo, a, b, c, r1);
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 9d1de39..d9d8a0a 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -704,6 +704,7 @@ extern unsigned sagit_modem_rows(const char **rows, unsigned max);      /* Sagit
+ extern unsigned sagit_bt_rows(const char **rows, unsigned max);         /* the same for SagitBluetooth.cpp */
+ extern bool sagit_modem_state(char *out, size_t size);                  /* SagitModem.cpp */
+ extern bool sagit_bt_state(char *out, size_t size);                     /* SagitBluetooth.cpp */
++extern bool sagit_sensors_state(char *out, size_t size);                /* SagitSensors.cpp */
+ bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
+ void sagit_haptic_line(char *out, size_t size);
+ extern bool sagit_audio_line(char *out, size_t size);                   /* SagitAudio.cpp */
+@@ -913,6 +914,8 @@ ov_compact(const char *extra2)
+ 	    sagit_modem_state(wifi, sizeof(wifi)) || sagit_bt_state(wifi, sizeof(wifi)))) {
+ 		strlcpy(rows[1], wifi, sizeof(rows[1]));
+ 		n = 2;
++	} else if (sec % 5 >= 3 && sagit_sensors_state(rows[1], sizeof(rows[1]))) {
++		n = 2;
+ 	}
+ 	/* Owner, 2026-12-16: the last app that died, for 120 s, then 2 s of every 10. */
+ 	char app[SAGIT_STATUS_COLS + 1];
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 8a4bc0e..64cbaad 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -66,6 +66,7 @@ extern void sweet_keys_init(void);
+ extern void sweet_perf_init(void);
+ extern void sagit_modem_init(void);          /* SagitModem.cpp: off unless sagit_wifi=N */
+ extern void sagit_bluetooth_init(void);      /* SagitBluetooth.cpp: off unless sagit_bt=N */
++extern void sagit_sensors_init(void);        /* SagitSensors.cpp: off unless sagit_sensors=N */
+ extern void sagit_audio_init(void);          /* SagitAudio.cpp: off unless sagit_audio=N */
+ extern void sagit_fpc_start(void);           /* sagit_fpc.c, Job 4: off unless sagit_fpc=1 */
+ extern void sweet_gpu_init(void);
+@@ -1297,6 +1298,7 @@ sweet_ufs_init(bool probe_only)
+ 	sweet_gpu_init();
+ 	sailfish_wlan_init();
+ 	sagit_bluetooth_init();
++	sagit_sensors_init();
+ 	sagit_modem_init();
+ 	sagit_audio_init();
+ 	return 0;
+diff --git a/iokit/Kernel/arm/SagitExt4.h b/iokit/Kernel/arm/SagitExt4.h
+new file mode 100644
+index 0000000..a5e31d1
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitExt4.h
+@@ -0,0 +1,187 @@
++/*
++ * SagitExt4.h: one file out of the phone's own "persist" partition, read only: the sensor settings Android left there
++ * (/sensors/sns.reg). ext4 with extents or plain block lists, linear directories, block sizes 1 to 4 KB. There is no
++ * code here that writes, and part_open() lets this name through for reading only. The journal is not replayed: the
++ * file is years old, and what is read is checked by its size and by the registry's own layout.
++ */
++#define EXT4_FILE_MAX           0x40000u
++
++static uint32_t x4_le32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
++static uint32_t x4_le16(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8; }
++
++struct ext4 {
++	struct part p;
++	uint32_t block, per_group, inode_size, desc_size, first, inodes;
++	uint8_t *b1, *b2;                       /* one block each: directories and trees */
++};
++
++static bool
++x4_read(struct ext4 *f, uint64_t block, void *to)
++{
++	return block != 0 && part_read(&f->p, block * f->block, to, f->block) == 0;
++}
++
++static bool
++x4_open(struct ext4 *f, const char *part)
++{
++	uint8_t sb[256];
++	bzero(f, sizeof(*f));
++	if (!part_open(part, &f->p) || part_read(&f->p, 1024, sb, sizeof(sb)) != 0 || x4_le16(sb + 0x38) != 0xef53 ||
++	    x4_le32(sb + 0x18) > 2) {
++		return false;
++	}
++	f->block = 1024u << x4_le32(sb + 0x18);
++	f->first = x4_le32(sb + 0x14);
++	f->per_group = x4_le32(sb + 0x28);
++	f->inodes = x4_le32(sb);
++	f->inode_size = x4_le32(sb + 0x4c) == 0 ? 128 : x4_le16(sb + 0x58);
++	uint32_t incompat = x4_le32(sb + 0x60);
++	f->desc_size = (incompat & 0x80) != 0 ? x4_le16(sb + 0xfe) : 32;
++	/* known: filetype, needs recovery, extents, 64 bit, flex_bg, checksum seed. Anything else may change the layout. */
++	if ((incompat & ~(0x2u | 0x4u | 0x40u | 0x80u | 0x200u | 0x2000u)) != 0 || f->per_group == 0 || f->inode_size < 128 ||
++	    f->inode_size > f->block || f->desc_size < 32 || f->desc_size > f->block) {
++		return false;
++	}
++	f->b1 = (uint8_t *)IOMallocZeroData(f->block);
++	f->b2 = (uint8_t *)IOMallocZeroData(f->block);
++	return f->b1 != NULL && f->b2 != NULL;
++}
++
++static void
++x4_close(struct ext4 *f)
++{
++	if (f->b1 != NULL) { IOFreeData(f->b1, f->block); }
++	if (f->b2 != NULL) { IOFreeData(f->b2, f->block); }
++	f->b1 = f->b2 = NULL;
++}
++
++static bool
++x4_inode(struct ext4 *f, uint32_t n, uint8_t out[128])
++{
++	if (n == 0 || n > f->inodes) {
++		return false;
++	}
++	uint32_t g = (n - 1) / f->per_group, i = (n - 1) % f->per_group;
++	uint64_t desc = (uint64_t)(f->first + 1) * f->block + (uint64_t)g * f->desc_size;
++	uint8_t d[64];
++	bzero(d, sizeof(d));
++	if (part_read(&f->p, desc, d, MIN(f->desc_size, 64u)) != 0) {
++		return false;
++	}
++	uint64_t table = x4_le32(d + 8) | (f->desc_size >= 64 ? (uint64_t)x4_le32(d + 0x28) << 32 : 0);
++	return table != 0 && part_read(&f->p, table * f->block + (uint64_t)i * f->inode_size, out, 128) == 0;
++}
++
++/* the disk block of a file's block n; 0: a hole or something this reader does not know */
++static uint64_t
++x4_map(struct ext4 *f, const uint8_t inode[128], uint32_t n)
++{
++	const uint8_t *t = inode + 0x28;
++	if ((x4_le32(inode + 0x20) & 0x80000u) == 0) {          /* no extents: 12 direct blocks, one level more */
++		if (n < 12) {
++			return x4_le32(t + 4 * n);
++		}
++		n -= 12;
++		return n < f->block / 4 && x4_read(f, x4_le32(t + 48), f->b2) ? x4_le32(f->b2 + 4 * n) : 0;
++	}
++	uint32_t room = 60;
++	for (unsigned depth = 0; depth < 6; depth++) {
++		uint32_t entries = x4_le16(t + 2), level = x4_le16(t + 6);
++		if (x4_le16(t) != 0xf30a || 12 + entries * 12 > room) {
++			return 0;
++		}
++		uint64_t next = 0;
++		for (uint32_t i = 0; i < entries; i++) {
++			const uint8_t *e = t + 12 + 12 * i;
++			uint32_t from = x4_le32(e);
++			if (from > n) {
++				break;
++			}
++			if (level == 0) {
++				uint32_t len = x4_le16(e + 4);
++				if (len <= 32768 && n - from < len) {
++					return ((uint64_t)x4_le16(e + 6) << 32 | x4_le32(e + 8)) + (n - from);
++				}
++			} else {
++				next = (uint64_t)x4_le16(e + 8) << 32 | x4_le32(e + 4);
++			}
++		}
++		if (level == 0 || !x4_read(f, next, f->b2)) {
++			return 0;
++		}
++		t = f->b2;
++		room = f->block;
++	}
++	return 0;
++}
++
++static uint32_t
++x4_lookup(struct ext4 *f, uint32_t dir, const char *name)
++{
++	uint8_t inode[128];
++	size_t want = strlen(name);
++	if (!x4_inode(f, dir, inode) || (x4_le16(inode) & 0xf000) != 0x4000) {
++		return 0;
++	}
++	uint32_t blocks = x4_le32(inode + 4) / f->block;
++	for (uint32_t n = 0; n < blocks && n < 256; n++) {
++		if (!x4_read(f, x4_map(f, inode, n), f->b1)) {
++			continue;
++		}
++		for (uint32_t o = 0; o + 8 <= f->block;) {
++			const uint8_t *e = f->b1 + o;
++			uint32_t len = x4_le16(e + 4);
++			if (len < 8 || o + len > f->block) {
++				break;
++			}
++			if (x4_le32(e) != 0 && e[6] == want && 8 + want <= len && memcmp(e + 8, name, want) == 0) {
++				return x4_le32(e);
++			}
++			o += len;
++		}
++	}
++	return 0;
++}
++
++/* DIR/NAME of a partition's root; IOMallocZeroData(EXT4_FILE_MAX), *len the file's size */
++static uint8_t *
++ext4_file(const char *part, const char *dir, const char *name, uint32_t *len, const char **why)
++{
++	struct ext4 f;
++	uint8_t inode[128], *out = NULL;
++	uint32_t n = 0, size = 0;
++	bool ok = false;
++	*why = "no ext4 there";
++	if (x4_open(&f, part)) {
++		*why = "no such folder";
++		n = x4_lookup(&f, 2, dir);
++		if (n != 0) {
++			*why = "no such file";
++			n = x4_lookup(&f, n, name);
++		}
++		if (n != 0 && x4_inode(&f, n, inode) && (x4_le16(inode) & 0xf000) == 0x8000) {
++			size = x4_le32(inode + 4);
++			*why = "an odd size";
++			if (size != 0 && size <= EXT4_FILE_MAX && x4_le32(inode + 0x6c) == 0) {
++				out = (uint8_t *)IOMallocZeroData(EXT4_FILE_MAX);
++			}
++		}
++		ok = out != NULL;
++		for (uint32_t i = 0; ok && i * f.block < size; i++) {
++			uint64_t b = x4_map(&f, inode, i);
++			uint32_t left = MIN(size - i * f.block, f.block);
++			if (b != 0) {
++				ok = x4_read(&f, b, f.b1);
++				memcpy(out + i * f.block, f.b1, left);
++			}
++			*why = "not readable";
++		}
++	}
++	x4_close(&f);
++	if (!ok && out != NULL) {
++		IOFreeData(out, EXT4_FILE_MAX);
++		out = NULL;
++	}
++	*len = ok ? size : 0;
++	return out;
++}
+diff --git a/iokit/Kernel/arm/SagitFat.h b/iokit/Kernel/arm/SagitFat.h
+index 27732fc..6719de0 100644
+--- a/iokit/Kernel/arm/SagitFat.h
++++ b/iokit/Kernel/arm/SagitFat.h
+@@ -18,7 +18,7 @@ static uint8_t part_blk[4096] __attribute__((aligned(16)));     /* the including
+ static bool
+ part_open(const char *name, struct part *p)
+ {
+-	static const char *const allowed[] = { "modem", "modemst1", "modemst2", "fsg", "fsc", "bluetooth" };
++	static const char *const allowed[] = { "modem", "modemst1", "modemst2", "fsg", "fsc", "bluetooth", "persist" };
+ 	for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+ 		if (strcmp(name, allowed[i]) != 0) {
+ 			continue;
+diff --git a/iokit/Kernel/arm/SagitSensors.cpp b/iokit/Kernel/arm/SagitSensors.cpp
+new file mode 100644
+index 0000000..76b20f5
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitSensors.cpp
+@@ -0,0 +1,3263 @@
++/*
++ * SagitSensors: made by sensors-20261223/port.py from the ios-taimen project's TaimenSensors.cpp (MIT, Pixel 2 XL, the same
++ * chip). Its own notes follow; for the Mi 6 these things differ: the firmware (slpi_v2.*) is read from the phone's own
++ * "modem" partition and the sensor settings (sns.reg) from its "persist" partition, both read only; the carve-out lies at
++ * 0x94700000 (Xiaomi's device tree); TrustZone is called under the one lock of all secure calls; the start waits for iOS's
++ * first pictures; boot-arg sagit_sensors=N (0 off, the default; 8 all; 1 a still phone without the SLPI; 9 the VM's
++ * simulated phone that is turned and covered).
++ *
++ * TaimenSensors: the SLPI (Snapdragon sensor DSP) side of docs/taimen-sensors-plan.md. The Pixel 2
++ * XL's accelerometer, gyro, compass, light and proximity sensors sit on the SSC's own buses, which
++ * the application processor cannot reach: only the SLPI firmware can, and it hands samples out over
++ * QMI (the Sensor Manager service) once it runs.
++ *
++ * 0336, plan M1 (sagit_sensors>=2; sagit_sensors=1 is the synthetic accelerometer of SweetHID.cpp
++ * alone): a read-only census of what booting the SLPI needs, nothing written:
++ *   - the APPS<->SLPI SMEM partition (hosts 0 and 3) and its items: SMP2P out 430 ("master-kernel",
++ *     ours to create) and in 481 (the SLPI's "slave-kernel"), GLINK 478/479/480, and global item
++ *     424 (the SLPI's crash reason);
++ *   - TrustZone's PAS support for the SLPI (id 12);
++ *   - the firmware and the sensor registry in the iOS root, /usr/standalone/firmware/taimen-sensors/
++ *     (slpi_v2.mdt, slpi_v2.bNN, sns.reg: mkrootfix.py --sensors-fw), the image's segments
++ *     against its carve-out (pil_slpi_region 0x94b00000 + 15 MB, below XNU's RAM).
++ * SMEM is read as TaimenAudio.cpp reads it; only a partition APPS is a host of is opened (another
++ * pair's header hung a CPU, boot 109).
++ *
++ * 0338, plan M2 (sagit_sensors>=3): boot it, as TaimenAudio.cpp's stage 2 boots the ADSP. Never over
++ * stale state (item 481 present: the SLPI ran since the reset). Proxy votes: SSC CX at turbo (RPM
++ * "rwsc" level 0x180) and the LVS2 1.8 V switch (RPM "vsa" 2, swen). Our SMP2P out item 430 with
++ * "master-kernel" = 0 (doorbell APCS IPC bit 26). Then TZ PAS 12: the metadata from a pool in free
++ * low RAM (0x8a800000, after TaimenAudio's at 0x8a000000), PAS_INIT_IMAGE, PAS_MEM_SETUP over the
++ * carve-out, the segments copied to paddr - lo, PAS_AUTH_AND_RESET; then 5 s for the SLPI's SMP2P
++ * item 481 and its "slave-kernel" READY bit, else its crash reason (item 424).
++ *
++ * 0340, plan M3 (sagit_sensors>=4), in the same thread right after a READY SLPI: GLINK on the "dsps"
++ * edge (descriptor 478, our TX FIFO 479, the SLPI's FIFO 480 in the APPS<->SLPI partition; doorbell
++ * APCS IPC bit 27), QRTR on IPCRTR (we are node 1) with a pd-mapper that answers no domains, and the
++ * sensor registry server SNS_REG (QMI svc 0x10f, v2, inst 0) answering group reads (0x04) from
++ * sns.reg by the static group table of the Linux qcom_sns_reg driver (plan 2.2, re-typed: it is
++ * data). SNS_SMGR (0x100) is only logged when it appears: talking to it is M4. A copy of
++ * TaimenAudio.cpp's lpass GLINK/QRTR code with this edge's partition and doorbell; the audio code is
++ * untouched. Polled: 2 ms for the first 20 s (then the "M3:" summary), 20 ms after that, serving the
++ * registry for as long as the SLPI runs. Stage numbers: 7 GLINK, 8 QRTR, 9 registry.
++ * Boot 180: all of it worked; the SLPI is QRTR node 9, SNS_SMGR v1 inst 50.
++ *
++ * 0341, plan M4 (sagit_sensors>=5): a QMI client of SNS_SMGR (0x100) on our port 0x4003, once SMGR
++ * is up and its registry reads went quiet: ALL_SENSOR_INFO (0x05), then SINGLE_SENSOR_INFO (0x06)
++ * for each sensor, one log line per data type (stage 10). Messages as the Linux qcom_smgr driver
++ * describes them (plan 2.2, re-typed); TLVs it does not describe are logged, not refused.
++ * Plan M5 (sagit_sensors>=6): BUFFERING (0x21) add for the accelerometer (the sensor whose type is
++ * "ACCEL", data type 0) at 50 Hz (sagit_accelhz=N), one sample per report; its BUFFERING_REPORT
++ * indications (0x22) carry Q16.16 samples, mapped to iOS milli-g by one table (sagit_accelmap=,
++ * default "+y+x-z" from the plan: Linux's SMGR mount matrix, then iOS = -Android / 9.80665) into
++ * SweetHID's accelerometer (sweet_hid_accel_sample) (stage 11).
++ *
++ * 0344, plan M6 (sagit_sensors>=7): the gyro (type GYRO) and the magnetometer (type MAG) stream as the
++ * accelerometer does, each in a BUFFERING report of its own asked for right after the accelerometer's
++ * answer (report id = sensor id, one sample per report, as the Linux driver streams every sensor), 50 Hz
++ * each (sagit_gyrohz=, sagit_maghz=); stage 12. The accelerometer's default axis map is -y-x+z now:
++ * boot 185 read iOS z = -1 g lying face up with it, where 0341's +y+x-z read +1 g. So SMGR's frame is
++ * north-east-down (z into the back) and iOS's acceleration -(SMGR y, SMGR x, -SMGR z) / g; the x and y
++ * signs follow from that frame, not yet checked with a tilt. The gyro and the magnetometer come in the
++ * same frame (Qualcomm's SMGR rotates every sensor into it from the registry; the Linux driver has one
++ * mount matrix for all three), and iOS takes rotation (right hand) and field as Android has them, without
++ * the accelerometer's sign flip: their default maps are the accelerometer's negated, +y+x-z
++ * (sagit_gyromap=, sagit_magmap= override them). Units: SMGR's gyro is rad/s and its field Gauss, both
++ * Q16.16 (the census resolutions 0.00122 rad/s = the LSM6DSM's 70 mdps and 0.001495 G = the AK09915's
++ * 0.15 uT); locationd's CLGyro and CLMagnetometer HID callbacks copy kIOHIDEventFieldGyroX.. and
++ * CompassX.. unscaled into CoreMotion's rotation rate (rad/s) and magnetic field (uT), so the gyro goes
++ * through as IOFixed and the field x100. They feed SweetHIDGyro (sweet_hid_gyro_sample, in place of its
++ * still samples) and SweetHIDCompass (sweet_hid_compass_sample).
++ *
++ * 0345, plan M7 (sagit_sensors>=8): proximity (PROX_LIGHT data type 0, 10 Hz), ambient light (PROX_LIGHT
++ * data type 1, 5 Hz, report id 0x29: the next id no sensor has) and pressure (PRESSURE data type 0,
++ * 10 Hz) stream the same way after M6's (sagit_proxhz=, sagit_alshz=, sagit_presshz=); stage 13. The
++ * SMGR has no on-change request in the open description: the Linux driver streams proximity like any
++ * sensor. Proximity: the integer part's low bit of the first value, 1 near (the Linux driver), into
++ * SweetHIDProx (sweet_hid_prox_sample). Light: the first value, lux (range 32767, resolution 1; not in
++ * the open description, so the first samples log all three values), into SweetHIDALS
++ * (sweet_hid_als_sample). Pressure: the first value in hPa (range 1100, resolution 0.0018 = the BMP280's
++ * 0.18 Pa), into SweetHIDPressure as kPa (sweet_hid_pressure_sample), the unit locationd's CLPressure
++ * works in.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <sys/param.h>
++
++extern "C" void sagit_sensors_init(void);
++extern "C" bool sagit_sensors_state(char *out, size_t size);
++extern "C" int64_t sagit_pas_call(uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1);
++extern "C" bool sagit_rpm_select(void);                                /* sweet_rpm.c */
++extern "C" boolean_t pmap_valid_page(ppnum_t pn);
++extern "C" uint64_t sweet_fb_stat_swaps;                                /* iOS pictures, SweetFramebuffer.cpp */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define LOG(fmt, ...)           IOLog("SAGIT SENSORS: " fmt "\n", ##__VA_ARGS__)
++
++#define SMEM_PA                 0x86000000ull
++#define SMEM_SIZE               0x00200000u
++#define HOST_APPS               0
++#define HOST_SLPI               3
++#define SLPI_PAS_ID             12
++#define SLPI_PA                 0x94700000ull   /* pil_slpi_region in Xiaomi's msm8998.dtsi */
++#define SLPI_SIZE               0x00f00000u
++#define SCM_FN(svc, cmd)        (0x42000000u | ((uint32_t)(svc) << 8) | (uint32_t)(cmd))
++#define TCSR_MUTEX_PA           0x01F40000ull
++#define SMEM_HWLOCK             3
++#define APCS_GLB_PA             0x17911000ull
++#define APCS_IPC                0x008
++#define SLPI_SMP2P_BIT          26
++#define ITEM_SMP2P_OUT          430             /* apps -> slpi */
++#define ITEM_SMP2P_IN           481             /* slpi -> apps */
++#define ITEM_CRASH              424
++#define POOL_PA                 0x8A800000ull   /* free low RAM (88f00000-8aafffff), after the sound driver's pool */
++#define POOL_SIZE               0x00100000ull
++#define SMP2P_MAGIC             0x504D5324u     /* "$SMP" */
++#define SMP2P_MAX_ENTRY         16
++#define SLAVE_ERR_FATAL         (1u << 0)
++#define SLAVE_READY             (1u << 1)
++#define RPM_RWSC                0x63737772u     /* "rwsc" */
++#define RPM_VSA                 0x00617376u     /* "vsa" */
++#define RPM_SWEN                0x6e657773u     /* "swen" */
++
++extern "C" bool sweet_rpm_rail_level(uint32_t type, uint32_t level);
++extern "C" bool sweet_rpm_kv_both(const char *what, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
++extern "C" int sweet_hid_accel_sample(int mx, int my, int mz);        /* hid/SweetHID.cpp, 0341 */
++extern "C" int sweet_hid_gyro_sample(int x, int y, int z);            /* 0344: IOFixed rad/s */
++extern "C" int sweet_hid_compass_sample(int x, int y, int z);         /* 0344: IOFixed microtesla */
++extern "C" int sweet_hid_prox_sample(int is_near);                    /* 0345: 1 near, 0 far */
++extern "C" int sweet_hid_als_sample(int lux);                         /* 0345 */
++extern "C" int sweet_hid_pressure_sample(int kpa);                    /* 0345: IOFixed kPa */
++
++#define PT_LOAD                 1
++#define MDT_TYPE_MASK           (7u << 24)
++#define MDT_TYPE_HASH           (2u << 24)
++#define MDT_RELOCATABLE         (1u << 27)
++
++struct elf32_ehdr {
++	uint8_t  e_ident[16];
++	uint16_t e_type, e_machine;
++	uint32_t e_version, e_entry, e_phoff, e_shoff, e_flags;
++	uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
++} __attribute__((packed));
++struct elf32_phdr {
++	uint32_t p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align;
++} __attribute__((packed));
++
++struct smem_global_entry { uint32_t allocated, offset, size, aux_base; } __attribute__((packed));
++struct smem_header {
++	uint32_t proc_comm[16];
++	uint32_t version[32];
++	uint32_t initialized, free_offset, available, reserved;
++	struct smem_global_entry toc[512];
++} __attribute__((packed));
++struct smem_pt_entry { uint32_t offset, size, flags; uint16_t host0, host1; uint32_t cacheline, rsvd[7]; } __attribute__((packed));
++struct smem_pt { uint8_t magic[4]; uint32_t version, num_entries, rsvd[5]; } __attribute__((packed));
++struct smem_part_hdr { uint8_t magic[4]; uint16_t host0, host1; uint32_t size, free_uncached, free_cached, rsvd[3]; } __attribute__((packed));
++struct smem_priv_entry { uint16_t canary, item; uint32_t size; uint16_t pad_data, pad_hdr; uint32_t rsvd; } __attribute__((packed));
++struct smp2p_hdr { uint32_t magic; uint8_t version, features[3]; uint16_t local_pid, remote_pid, total, valid; uint32_t flags; } __attribute__((packed));
++struct smp2p_entry { char name[16]; uint32_t value; } __attribute__((packed));
++
++static inline void mb(void) { __asm__ volatile ("dsb sy" ::: "memory"); }
++
++static uint8_t *smem;
++
++static uint64_t
++now_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000;
++}
++
++/* ---------------------------------------------------------------- TrustZone (as TaimenAudio.cpp) */
++
++static uint64_t
++scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *res1)
++{
++	return (uint64_t)sagit_pas_call(fn & 0xff, (uint32_t)arginfo, a, b, c, res1);
++}
++
++/* ---------------------------------------------------------------- files: the phone's own partitions, read only */
++
++#include "SagitFat.h"
++#include "SagitExt4.h"
++
++static struct fat *fw_fat;
++static const char *sn_step = "waits for iOS", *sn_why = "";
++
++static int
++fw_load(const char *name, uint32_t max, void **data, uint32_t *len)
++{
++	struct fat_file ff;
++	char path[40];
++	*data = NULL;
++	*len = 0;
++	if (strcmp(name, "sns.reg") == 0) {
++		const char *why;
++		*data = ext4_file("persist", "sensors", name, len, &why);
++		if (*data == NULL) {
++			sn_why = why;
++			LOG("persist: sensors/sns.reg: %s", why);
++		}
++		return *data != NULL ? 0 : ENOENT;
++	}
++	if (fw_fat == NULL) {
++		struct fat *f = (struct fat *)IOMallocZeroData(sizeof(struct fat));
++		if (f == NULL || !fat_mount(f, "modem")) {
++			return ENOENT;
++		}
++		fw_fat = f;
++	}
++	snprintf(path, sizeof(path), "image/%s", name);
++	if (!fat_open_path(fw_fat, path, &ff) || ff.size == 0 || ff.size > max) {
++		return ENOENT;
++	}
++	uint8_t *to = (uint8_t *)IOMallocZeroData(ff.size);
++	if (to == NULL || fat_read(fw_fat, &ff, 0, to, ff.size) != 0) {
++		if (to != NULL) { IOFreeData(to, ff.size); }
++		return EIO;
++	}
++	*data = to;
++	*len = ff.size;
++	return 0;
++}
++
++static void
++fw_free(void *data, uint32_t len)
++{
++	IOFreeData(data, len);          /* sns.reg is kept, never freed */
++}
++
++/* ---------------------------------------------------------------- SMEM (as TaimenAudio.cpp, read only) */
++
++static struct smem_pt_entry *
++smem_pt_find(uint16_t a, uint16_t b)
++{
++	struct smem_pt *pt = (struct smem_pt *)(smem + SMEM_SIZE - 0x1000);
++	struct smem_pt_entry *e = (struct smem_pt_entry *)(pt + 1);
++
++	if (memcmp(pt->magic, "$TOC", 4) != 0 || pt->num_entries > 64) {
++		return NULL;
++	}
++	for (uint32_t i = 0; i < pt->num_entries; i++) {
++		if (e[i].offset != 0 && e[i].size != 0 && e[i].offset < SMEM_SIZE &&
++		    ((e[i].host0 == a && e[i].host1 == b) || (e[i].host0 == b && e[i].host1 == a))) {
++			return &e[i];
++		}
++	}
++	return NULL;
++}
++
++static void *
++smem_part_get(struct smem_part_hdr *p, uint32_t cacheline, uint16_t item, uint32_t *size)
++{
++	uint8_t *e, *end;
++
++	if (p == NULL || memcmp(p->magic, "$PRT", 4) != 0 || p->free_uncached > p->size ||
++	    p->free_cached > p->size || p->free_uncached > p->free_cached) {
++		return NULL;
++	}
++	e = (uint8_t *)p + sizeof(*p);
++	end = (uint8_t *)p + p->free_uncached;
++	while (e + sizeof(struct smem_priv_entry) <= end) {
++		struct smem_priv_entry *h = (struct smem_priv_entry *)e;
++		if (h->canary != 0xA5A5) {
++			return NULL;
++		}
++		if (h->item == item) {
++			*size = h->size - h->pad_data;
++			return e + sizeof(*h) + h->pad_hdr;
++		}
++		e += sizeof(*h) + h->pad_hdr + h->size;
++	}
++	uint32_t cl = cacheline != 0 ? cacheline : 8;
++	uint32_t hdr = (uint32_t)((sizeof(struct smem_priv_entry) + cl - 1) / cl * cl);
++	e = (uint8_t *)p + p->size - hdr;
++	end = (uint8_t *)p + p->free_cached;
++	while (e > end && e >= (uint8_t *)p + sizeof(*p)) {
++		struct smem_priv_entry *h = (struct smem_priv_entry *)e;
++		if (h->canary != 0xA5A5 || h->size > p->size) {
++			return NULL;
++		}
++		if (h->item == item) {
++			*size = h->size - h->pad_data;
++			return e - h->size;
++		}
++		e -= h->size + hdr;
++	}
++	return NULL;
++}
++
++static void
++smem_census(void)
++{
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(SMEM_PA, SMEM_SIZE, kIODirectionIn);
++	IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache | kIOMapReadOnly) : NULL;
++	OSSafeReleaseNULL(md);
++	if (map == NULL) {
++		LOG("2: SMEM map failed");
++		return;
++	}
++	smem = (uint8_t *)map->getVirtualAddress();
++	struct smem_header *g = (struct smem_header *)smem;
++	char glob[48];
++	if (g->toc[424].allocated && g->toc[424].offset < SMEM_SIZE) {
++		snprintf(glob, sizeof(glob), "crash reason 424: %u bytes", g->toc[424].size);
++	} else {
++		snprintf(glob, sizeof(glob), "crash reason 424 absent");
++	}
++	struct smem_pt_entry *pe = smem_pt_find(HOST_APPS, HOST_SLPI);
++	if (pe == NULL) {
++		LOG("2: no APPS<->SLPI SMEM partition (hosts 0/3); %s", glob);
++		map->release();
++		smem = NULL;
++		return;
++	}
++	struct smem_part_hdr *p = (struct smem_part_hdr *)(smem + pe->offset);
++	static const uint16_t items[] = { 430, 481, 478, 479, 480 };
++	char line[160];
++	size_t n = 0;
++	bool stale = false;
++	for (unsigned i = 0; i < sizeof(items) / sizeof(items[0]) && n + 24 < sizeof(line); i++) {
++		uint32_t size = 0;
++		void *v = smem_part_get(p, pe->cacheline, items[i], &size);
++		n += (size_t)snprintf(line + n, sizeof(line) - n, " %u=%s", items[i], v != NULL ? "" : "absent");
++		if (v != NULL) {
++			n += (size_t)snprintf(line + n, sizeof(line) - n, "%u", size);
++			stale = stale || items[i] == 481;
++		}
++	}
++	LOG("2: APPS<->SLPI partition @%#x + %#x (header %.4s, hosts %u/%u, cacheline %u, used %u/%u); items%s; %s",
++	    pe->offset, pe->size, p->magic, p->host0, p->host1, pe->cacheline, p->free_uncached, p->size, line, glob);
++	if (stale) {
++		LOG("2: item 481 exists: the SLPI ran since the last reset (stale state: M2 would stop here)");
++	}
++	map->release();
++	smem = NULL;
++}
++
++/* ---------------------------------------------------------------- firmware and registry */
++
++static void
++fw_census(void)
++{
++	void *mdt = NULL;
++	uint32_t mdt_len = 0;
++	int err = fw_load("slpi_v2.mdt", 1u << 20, &mdt, &mdt_len);
++	if (err != 0) {
++		LOG("4: no image/slpi_v2.mdt on the modem partition (%d)", err);
++		return;
++	}
++	const struct elf32_ehdr *eh = (const struct elf32_ehdr *)mdt;
++	if (mdt_len < sizeof(*eh) || memcmp(eh->e_ident, "\177ELF", 4) != 0 || eh->e_ident[4] != 1 ||
++	    eh->e_phentsize != sizeof(struct elf32_phdr) ||
++	    eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(struct elf32_phdr) > mdt_len) {
++		LOG("4: slpi_v2.mdt (%u bytes) is not a 32-bit ELF with its program headers", mdt_len);
++		fw_free(mdt, mdt_len);
++		return;
++	}
++	const struct elf32_phdr *ph = (const struct elf32_phdr *)((const uint8_t *)mdt + eh->e_phoff);
++	uint32_t lo = 0xffffffffu, hi = 0;
++	unsigned want = 0, have = 0, reloc = 0;
++	uint64_t total = mdt_len;
++	for (unsigned i = 0; i < eh->e_phnum; i++) {
++		if (ph[i].p_type != PT_LOAD || (ph[i].p_flags & MDT_TYPE_MASK) == MDT_TYPE_HASH || ph[i].p_memsz == 0) {
++			continue;
++		}
++		reloc |= (ph[i].p_flags & MDT_RELOCATABLE) != 0;
++		lo = ph[i].p_paddr < lo ? ph[i].p_paddr : lo;
++		hi = ph[i].p_paddr + ph[i].p_memsz > hi ? ph[i].p_paddr + ph[i].p_memsz : hi;
++		if (ph[i].p_filesz == 0) {
++			continue;
++		}
++		want++;
++		char path[96];
++		snprintf(path, sizeof(path), "slpi_v2.b%02u", i);
++		void *seg = NULL;
++		uint32_t len = 0;
++		if (fw_load(path, 16u << 20, &seg, &len) == 0) {
++			if (len == ph[i].p_filesz) {
++				have++;
++				total += len;
++			} else {
++				LOG("4: segment %u: %u bytes, the header says %u", i, len, ph[i].p_filesz);
++			}
++			fw_free(seg, len);
++		} else {
++			LOG("4: segment %u (paddr %#x, filesz %#x): slpi_v2.b%02u missing", i, ph[i].p_paddr, ph[i].p_filesz, i);
++		}
++	}
++	bool fits = hi > lo && hi - lo <= SLPI_SIZE;
++	LOG("4: slpi_v2.mdt %u bytes, %u program headers, %u/%u segments (%llu bytes in all), %s, image %#x..%#x "
++	    "(%u KB) %s the carve-out %#llx + %u MB", mdt_len, eh->e_phnum, have, want, total,
++	    reloc ? "relocatable" : "NOT relocatable", lo, hi, (hi - lo) >> 10, fits ? "fits" : "does NOT fit",
++	    SLPI_PA, SLPI_SIZE >> 20);
++	fw_free(mdt, mdt_len);
++
++}
++
++/* ---------------------------------------------------------------- M2: the SLPI by PAS (0338) */
++
++static IOMemoryMap *rw_map, *pool_map;
++static uint8_t *pool;
++static uint64_t pool_used;
++static volatile uint32_t *smem_mutex, *apcs;
++static struct smem_part_hdr *slpi_part;
++static uint32_t slpi_cacheline;
++
++static bool
++open_rw(void)
++{
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(SMEM_PA, SMEM_SIZE, kIODirectionInOut);
++	rw_map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++	OSSafeReleaseNULL(md);
++	md = IOMemoryDescriptor::withPhysicalAddress(POOL_PA, POOL_SIZE, kIODirectionInOut);
++	pool_map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++	OSSafeReleaseNULL(md);
++	smem_mutex = (volatile uint32_t *)ml_io_map(TCSR_MUTEX_PA + SMEM_HWLOCK * 0x1000, 0x1000);
++	apcs = (volatile uint32_t *)ml_io_map(APCS_GLB_PA, 0x1000);
++	if (rw_map == NULL || pool_map == NULL || smem_mutex == NULL || apcs == NULL) {
++		LOG("6: maps failed (smem %p, pool %p, mutex %p, apcs %p)", rw_map, pool_map, smem_mutex, apcs);
++		return false;
++	}
++	smem = (uint8_t *)rw_map->getVirtualAddress();
++	pool = (uint8_t *)pool_map->getVirtualAddress();
++	struct smem_pt_entry *pe = smem_pt_find(HOST_APPS, HOST_SLPI);
++	if (pe == NULL) {
++		LOG("6: no APPS<->SLPI partition");
++		return false;
++	}
++	slpi_part = (struct smem_part_hdr *)(smem + pe->offset);
++	slpi_cacheline = pe->cacheline;
++	return memcmp(slpi_part->magic, "$PRT", 4) == 0;
++}
++
++static void *
++pool_alloc(uint64_t size, uint64_t *pa)
++{
++	size = (size + 0xfff) & ~0xfffull;
++	if (pool == NULL || pool_used + size > POOL_SIZE) {
++		return NULL;
++	}
++	*pa = POOL_PA + pool_used;
++	void *va = pool + pool_used;
++	pool_used += size;
++	bzero(va, size);
++	return va;
++}
++
++/* The TCSR hwlock: write the APPS id 1, ours if it reads back (shared with TaimenAudio and TaimenModem). */
++static bool
++smem_lock(void)
++{
++	for (unsigned i = 0; i < 100000; i++) {
++		*smem_mutex = 1;
++		mb();
++		if (*smem_mutex == 1) {
++			return true;
++		}
++		IODelay(1);
++	}
++	return false;
++}
++
++static void
++smem_unlock(void)
++{
++	mb();
++	*smem_mutex = 0;
++	mb();
++}
++
++static void *
++smem_alloc(uint16_t item, uint32_t size)
++{
++	struct smem_part_hdr *p = slpi_part;
++	uint32_t aligned = (size + 7) & ~7u, need = sizeof(struct smem_priv_entry) + aligned, n = 0;
++	void *v = smem_part_get(p, slpi_cacheline, item, &n);
++	if (v != NULL || !smem_lock()) {
++		return v;
++	}
++	v = smem_part_get(p, slpi_cacheline, item, &n);
++	if (v == NULL && p->free_uncached + need <= p->free_cached) {
++		struct smem_priv_entry *h = (struct smem_priv_entry *)((uint8_t *)p + p->free_uncached);
++		h->canary = 0xA5A5;
++		h->item = item;
++		h->size = aligned;
++		h->pad_data = (uint16_t)(aligned - size);
++		h->pad_hdr = 0;
++		h->rsvd = 0;
++		v = h + 1;
++		bzero(v, aligned);
++		mb();
++		p->free_uncached += need;
++		mb();
++	} else if (v == NULL) {
++		LOG("6: SMEM partition full: %#x..%#x, need %#x", p->free_uncached, p->free_cached, need);
++	}
++	smem_unlock();
++	return v;
++}
++
++static void
++apcs_kick(unsigned bit)
++{
++	mb();
++	apcs[APCS_IPC / 4] = 1u << bit;
++	mb();
++}
++
++static volatile uint32_t *
++smp2p_find(struct smp2p_hdr *h, const char *name)
++{
++	struct smp2p_entry *e = (struct smp2p_entry *)(h + 1);
++	char want[16] = {};
++	memcpy(want, name, strlen(name) < 16 ? strlen(name) : 15);
++	for (uint32_t i = 0; i < h->valid && i < SMP2P_MAX_ENTRY; i++) {
++		if (memcmp(e[i].name, want, 16) == 0) {
++			return &e[i].value;
++		}
++	}
++	return NULL;
++}
++
++static struct smp2p_hdr *
++smp2p_create_out(void)
++{
++	struct smp2p_hdr *o = (struct smp2p_hdr *)smem_alloc(ITEM_SMP2P_OUT,
++	    sizeof(struct smp2p_hdr) + SMP2P_MAX_ENTRY * sizeof(struct smp2p_entry));
++	if (o == NULL || o->version != 0) {
++		return o;
++	}
++	o->magic = SMP2P_MAGIC;
++	o->local_pid = HOST_APPS;
++	o->remote_pid = HOST_SLPI;
++	o->total = SMP2P_MAX_ENTRY;
++	o->valid = 0;
++	o->features[0] = 1;                         /* SSR_ACK */
++	mb();
++	o->version = 1;                             /* validates the item */
++	apcs_kick(SLPI_SMP2P_BIT);
++	return o;
++}
++
++static bool
++smp2p_add(struct smp2p_hdr *o, const char *name, uint32_t value)
++{
++	struct smp2p_entry *e = (struct smp2p_entry *)(o + 1);
++	if (smp2p_find(o, name) != NULL) {
++		return true;
++	}
++	if (o->valid >= o->total || o->valid >= SMP2P_MAX_ENTRY) {
++		return false;
++	}
++	bzero(e[o->valid].name, sizeof(e[o->valid].name));
++	memcpy(e[o->valid].name, name, strlen(name) < 16 ? strlen(name) : 15);
++	e[o->valid].value = value;
++	mb();
++	o->valid++;
++	apcs_kick(SLPI_SMP2P_BIT);
++	return true;
++}
++
++static void
++crash_reason(void)
++{
++	struct smem_header *g = (struct smem_header *)smem;
++	uint32_t n = 0;
++	const char *r = NULL;
++	if (g->toc[ITEM_CRASH].allocated && g->toc[ITEM_CRASH].offset < SMEM_SIZE) {
++		r = (const char *)(smem + g->toc[ITEM_CRASH].offset);
++		n = g->toc[ITEM_CRASH].size;
++	} else {
++		r = (const char *)smem_part_get(slpi_part, slpi_cacheline, ITEM_CRASH, &n);
++	}
++	if (r == NULL || n == 0) {
++		LOG("6: no crash reason (item %u)", ITEM_CRASH);
++		return;
++	}
++	char buf[160];
++	uint32_t k = 0;
++	for (uint32_t i = 0; i < n && k + 1 < sizeof(buf); i++) {
++		if (r[i] == 0) {
++			break;
++		}
++		buf[k++] = (r[i] >= 0x20 && r[i] < 0x7f) ? r[i] : '.';
++	}
++	buf[k] = 0;
++	LOG("6: crash reason (item %u, %u bytes): %s", ITEM_CRASH, n, buf);
++}
++
++/* mainline qcom_mdt_load + qcom_scm_pas_auth_and_reset, the segments from the root */
++static bool
++pas_boot(void)
++{
++	void *mdt = NULL;
++	uint32_t mdt_len = 0;
++	if (fw_load("slpi_v2.mdt", 1u << 20, &mdt, &mdt_len) != 0) {
++		LOG("6: no slpi_v2.mdt");
++		return false;
++	}
++	const struct elf32_ehdr *eh = (const struct elf32_ehdr *)mdt;
++	const struct elf32_phdr *ph = (const struct elf32_phdr *)((const uint8_t *)mdt + eh->e_phoff);
++	uint64_t meta_pa = 0, r1 = 0;
++	uint8_t *meta = (uint8_t *)pool_alloc(mdt_len, &meta_pa);
++	if (meta == NULL) {
++		LOG("6: no pool room for the %u-byte metadata", mdt_len);
++		fw_free(mdt, mdt_len);
++		return false;
++	}
++	memcpy(meta, mdt, mdt_len);
++	mb();
++	uint64_t r = scm(SCM_FN(2, 1), 2u | (2u << 6), SLPI_PAS_ID, meta_pa, 0, &r1);
++	LOG("6: PAS_INIT_IMAGE(%u, meta %#llx, %u bytes) -> %lld/%llu", SLPI_PAS_ID, meta_pa, mdt_len, (long long)r, r1);
++	if (r != 0 || r1 != 0) {
++		fw_free(mdt, mdt_len);
++		return false;
++	}
++	uint32_t lo = ~0u, hi = 0;
++	for (unsigned i = 0; i < eh->e_phnum; i++) {
++		if (ph[i].p_type != PT_LOAD || (ph[i].p_flags & MDT_TYPE_MASK) == MDT_TYPE_HASH || ph[i].p_memsz == 0) {
++			continue;
++		}
++		lo = ph[i].p_paddr < lo ? ph[i].p_paddr : lo;
++		uint32_t end = (ph[i].p_paddr + ph[i].p_memsz + 0xfff) & ~0xfffu;
++		hi = end > hi ? end : hi;
++	}
++	if (hi <= lo || hi - lo > SLPI_SIZE) {
++		LOG("6: image %#x..%#x does not fit the carve-out", lo, hi);
++		fw_free(mdt, mdt_len);
++		return false;
++	}
++	r = scm(SCM_FN(2, 2), 3, SLPI_PAS_ID, SLPI_PA, hi - lo, &r1);
++	LOG("6: PAS_MEM_SETUP(%#llx + %#x) for %#x..%#x -> %lld/%llu", SLPI_PA, hi - lo, lo, hi, (long long)r, r1);
++	if (r != 0 || r1 != 0) {
++		fw_free(mdt, mdt_len);
++		return false;
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(SLPI_PA, SLPI_SIZE, kIODirectionInOut);
++	IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++	OSSafeReleaseNULL(md);
++	if (map == NULL) {
++		LOG("6: carve-out map failed");
++		fw_free(mdt, mdt_len);
++		return false;
++	}
++	uint8_t *region = (uint8_t *)map->getVirtualAddress();
++	bool ok = true;
++	uint64_t copied = 0, t0 = now_ms();
++	for (unsigned i = 0; i < eh->e_phnum && ok; i++) {
++		if (ph[i].p_type != PT_LOAD || (ph[i].p_flags & MDT_TYPE_MASK) == MDT_TYPE_HASH || ph[i].p_memsz == 0) {
++			continue;
++		}
++		uint64_t off = (uint64_t)ph[i].p_paddr - lo;
++		if (off + ph[i].p_memsz > SLPI_SIZE || ph[i].p_filesz > ph[i].p_memsz) {
++			LOG("6: segment %u (paddr %#x, memsz %#x) does not fit", i, ph[i].p_paddr, ph[i].p_memsz);
++			ok = false;
++			break;
++		}
++		if (ph[i].p_filesz != 0) {
++			char path[96];
++			snprintf(path, sizeof(path), "slpi_v2.b%02u", i);
++			void *seg = NULL;
++			uint32_t len = 0;
++			if (fw_load(path, 16u << 20, &seg, &len) != 0 || len != ph[i].p_filesz) {
++				LOG("6: slpi_v2.b%02u missing or %u bytes (want %u)", i, len, ph[i].p_filesz);
++				if (seg != NULL) {
++					fw_free(seg, len);
++				}
++				ok = false;
++				break;
++			}
++			memcpy(region + off, seg, len);
++			copied += len;
++			fw_free(seg, len);
++		}
++		if (ph[i].p_memsz > ph[i].p_filesz) {
++			bzero(region + off + ph[i].p_filesz, ph[i].p_memsz - ph[i].p_filesz);
++		}
++	}
++	mb();
++	map->release();
++	fw_free(mdt, mdt_len);
++	if (!ok) {
++		return false;
++	}
++	LOG("6: %llu bytes of segments into the carve-out in %llu ms", copied, now_ms() - t0);
++	r = scm(SCM_FN(2, 5), 1, SLPI_PAS_ID, 0, 0, &r1);
++	LOG("6: PAS_AUTH_AND_RESET(%u) -> %lld/%llu", SLPI_PAS_ID, (long long)r, r1);
++	return r == 0 && r1 == 0;
++}
++
++static uint64_t t_reset;                /* now_ms() when AUTH_AND_RESET returned: the M3 log's t= base */
++
++/* true when the SLPI said READY (0340: M3 runs only then) */
++static bool
++slpi_boot(void)
++{
++	if (!open_rw()) {
++		return false;
++	}
++	uint32_t n = 0;
++	if (smem_part_get(slpi_part, slpi_cacheline, ITEM_SMP2P_IN, &n) != NULL) {
++		LOG("6: item %u exists: the SLPI ran since the reset; not booting it over stale state", ITEM_SMP2P_IN);
++		return false;
++	}
++	bool cx = sagit_rpm_select() && sweet_rpm_rail_level(RPM_RWSC, 0x180);
++	bool px = sweet_rpm_kv_both("lvs2 (SLPI px)", RPM_VSA, 2, RPM_SWEN, 1);
++	LOG("6: proxy votes: SSC CX turbo %s, LVS2 %s", cx ? "ok" : "FAILED", px ? "ok" : "FAILED");
++	if (!cx || !px) {
++		return false;
++	}
++	struct smp2p_hdr *out = smp2p_create_out();
++	if (out == NULL || !smp2p_add(out, "master-kernel", 0)) {
++		LOG("6: SMP2P out (item %u) failed", ITEM_SMP2P_OUT);
++		return false;
++	}
++	uint64_t tstart = now_ms();
++	if (!pas_boot()) {
++		crash_reason();
++		return false;
++	}
++	uint64_t t1 = now_ms(), seen = 0;
++	t_reset = t1;
++	struct smp2p_hdr *in = NULL;
++	volatile uint32_t *slave = NULL;
++	while (now_ms() - t1 < 5000) {
++		if (in == NULL && (in = (struct smp2p_hdr *)smem_part_get(slpi_part, slpi_cacheline, ITEM_SMP2P_IN, &n)) != NULL) {
++			seen = now_ms() - t1;
++		}
++		if (in != NULL && in->magic == SMP2P_MAGIC && slave == NULL) {
++			slave = smp2p_find(in, "slave-kernel");
++		}
++		if (slave != NULL && (*slave & (SLAVE_READY | SLAVE_ERR_FATAL)) != 0) {
++			break;
++		}
++		IOSleep(1);
++	}
++	if (in == NULL) {
++		LOG("6: no SMP2P from the SLPI (item %u) within 5 s of the reset", ITEM_SMP2P_IN);
++		crash_reason();
++		return false;
++	}
++	LOG("6: SLPI SMP2P item %u after %llu ms: v%u features %#x pids %u->%u, %u/%u entries", ITEM_SMP2P_IN, seen,
++	    in->version, in->features[0], in->local_pid, in->remote_pid, in->valid, in->total);
++	struct smp2p_entry *e = (struct smp2p_entry *)(in + 1);
++	for (uint32_t i = 0; i < in->valid && i < SMP2P_MAX_ENTRY; i++) {
++		char nm[17] = {};
++		memcpy(nm, e[i].name, 16);
++		LOG("6:   entry '%s' = %#x", nm, e[i].value);
++	}
++	if (slave == NULL || (*slave & SLAVE_ERR_FATAL) != 0 || (*slave & SLAVE_READY) == 0) {
++		LOG("6: SLPI not ready: slave-kernel %s %#x", slave != NULL ? "=" : "absent", slave != NULL ? *slave : 0);
++		crash_reason();
++		return false;
++	}
++	sn_step = "SLPI ready";
++	LOG("6: M2 SLPI READY %llu ms after AUTH_AND_RESET (%llu ms from the first SCM call)", now_ms() - t1,
++	    now_ms() - tstart);
++	return true;
++}
++
++/* ---------------------------------------------------------------- M3: GLINK on the dsps edge (0340) */
++
++/*
++ * TaimenAudio.cpp's multi-channel GLINK (channels by name, a table of the remote's RX intents, a TX
++ * queue), copied with the SLPI's partition and doorbell. The SLPI opens its channels; we open-ack
++ * all of them and answer IPCRTR, the only one with a client here.
++ */
++
++#define SLPI_GLINK_BIT          27              /* APCS IPC, "dsps" irq-mask 0x8000000 */
++#define ITEM_GLINK_DESC         478
++#define ITEM_GLINK_FIFO_TX      479             /* apps -> slpi */
++#define ITEM_GLINK_FIFO_RX      480             /* slpi -> apps */
++#define GLINK_TX_SIZE           0x4000
++#define GLINK_FEATURES          1               /* INTENT_REUSE */
++
++enum {
++	CMD_VERSION = 0, CMD_VERSION_ACK = 1, CMD_OPEN = 2, CMD_CLOSE = 3, CMD_OPEN_ACK = 4, CMD_INTENT = 5,
++	CMD_RX_DONE = 6, CMD_RX_INTENT_REQ = 7, CMD_RX_INTENT_REQ_ACK = 8, CMD_TX_DATA = 9, CMD_CLOSE_ACK = 11,
++	CMD_TX_DATA_CONT = 12, CMD_READ_NOTIF = 13, CMD_RX_DONE_W_REUSE = 14, CMD_SIGNALS = 15,
++};
++
++#define MAX_CHANS               12
++#define OUR_INTENTS             8
++#define OUR_INTENT_SIZE         0x4400
++#define MAX_RINTENTS            256
++#define TXQ_LEN                 32
++
++struct glink_msg { uint16_t cmd, p1; uint32_t p2; } __attribute__((packed));
++struct glink_data_hdr { struct glink_msg m; uint32_t chunk, left; } __attribute__((packed));
++
++typedef void (*glink_rx_t)(const uint8_t *data, uint32_t len);
++
++struct rintent { uint32_t id, size; bool used; };
++struct chan {
++	char       name[32];
++	glink_rx_t rx;                          /* NULL: not ours, only open-acked */
++	uint16_t   lcid;
++	uint32_t   rcid;
++	bool       remote_open, open_sent, open_acked, intents_sent, intent_req_sent, ri_logged;
++	struct rintent ri[MAX_RINTENTS];
++	uint32_t   ri_count;
++	uint8_t   *asm_buf;                     /* reassembly, OUR_INTENT_SIZE */
++	uint32_t   asm_len;
++	void      *txq[TXQ_LEN];
++	uint32_t   txq_len[TXQ_LEN];
++	uint32_t   txq_head, txq_tail, txq_drops;
++	uint32_t   rx_pkts, tx_pkts, ri_lost, intent_reqs;
++};
++
++static volatile uint32_t *g_desc;               /* [0] tx tail [1] tx head [2] rx tail [3] rx head */
++static uint8_t *g_tx, *g_rx;
++static uint32_t g_rx_len, g_features = GLINK_FEATURES, g_next_intent = 1, g_chans;
++static struct chan *g_ch;                       /* MAX_CHANS */
++static uint32_t g_rx_msgs, g_tx_msgs;
++static uint32_t g_rver, g_rfeat;                /* the SLPI's VERSION (or VERSION_ACK) */
++static bool g_rver_seen, g_dead;
++
++static unsigned
++ms(void)
++{
++	return (unsigned)(now_ms() - t_reset);
++}
++#define T   ms() / 1000, ms() % 1000
++
++static uint32_t
++rx_avail(void)
++{
++	uint32_t h = g_desc[3], t = g_desc[2];
++	return h >= t ? h - t : g_rx_len - t + h;
++}
++
++static void
++rx_peek(uint32_t off, void *dst, uint32_t n)
++{
++	uint32_t t = g_desc[2] + off;
++	if (t >= g_rx_len) {
++		t -= g_rx_len;
++	}
++	uint32_t n1 = MIN(n, g_rx_len - t);
++	memcpy(dst, g_rx + t, n1);
++	if (n > n1) {
++		memcpy((uint8_t *)dst + n1, g_rx, n - n1);
++	}
++}
++
++static void
++rx_advance(uint32_t n)
++{
++	uint32_t t = g_desc[2] + n;
++	if (t >= g_rx_len) {
++		t -= g_rx_len;
++	}
++	mb();
++	g_desc[2] = t;
++}
++
++static uint32_t
++tx_put(uint32_t head, const void *src, uint32_t n)
++{
++	uint32_t n1 = MIN(n, GLINK_TX_SIZE - head);
++	memcpy(g_tx + head, src, n1);
++	if (n > n1) {
++		memcpy(g_tx, (const uint8_t *)src + n1, n - n1);
++	}
++	head += n;
++	return head >= GLINK_TX_SIZE ? head - GLINK_TX_SIZE : head;
++}
++
++static bool
++tx_write(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
++{
++	uint32_t head = 0, tail, avail, n;
++
++	for (n = 0; n < 1000; n++) {
++		head = g_desc[1];
++		tail = g_desc[0];
++		avail = tail <= head ? GLINK_TX_SIZE - head + tail : tail - head;
++		avail = avail < 8 ? 0 : avail - 8;
++		if (avail >= ((hlen + dlen + 7) & ~7u)) {
++			break;
++		}
++		IODelay(100);
++	}
++	if (n == 1000) {
++		LOG("7: t=%u.%03u glink TX FIFO full (head %#x tail %#x)", T, g_desc[1], g_desc[0]);
++		return false;
++	}
++	head = tx_put(head, hdr, hlen);
++	if (dlen != 0) {
++		head = tx_put(head, data, dlen);
++	}
++	head = (head + 7) & ~7u;
++	if (head >= GLINK_TX_SIZE) {
++		head -= GLINK_TX_SIZE;
++	}
++	mb();
++	g_desc[1] = head;
++	mb();
++	apcs_kick(SLPI_GLINK_BIT);
++	g_tx_msgs++;
++	return true;
++}
++
++static void
++send_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
++{
++	struct glink_msg m = { cmd, p1, p2 };
++	tx_write(&m, sizeof(m), NULL, 0);
++}
++
++static struct chan *
++by_name(const char *name)
++{
++	for (uint32_t i = 0; i < g_chans; i++) {
++		if (strcmp(g_ch[i].name, name) == 0) {
++			return &g_ch[i];
++		}
++	}
++	return NULL;
++}
++
++static struct chan *
++by_rcid(uint32_t rcid)
++{
++	for (uint32_t i = 0; i < g_chans; i++) {
++		if (g_ch[i].remote_open && g_ch[i].rcid == rcid) {
++			return &g_ch[i];
++		}
++	}
++	return NULL;
++}
++
++static struct chan *
++add_chan(const char *name)
++{
++	if (g_chans == MAX_CHANS) {
++		return NULL;
++	}
++	struct chan *c = &g_ch[g_chans];
++	bzero(c, sizeof(*c));
++	strlcpy(c->name, name, sizeof(c->name));
++	c->lcid = (uint16_t)(g_chans + 1);
++	g_chans++;
++	return c;
++}
++
++static void
++glink_register(const char *name, glink_rx_t rx)
++{
++	struct chan *c = by_name(name);
++	if (c == NULL) {
++		c = add_chan(name);
++	}
++	if (c != NULL) {
++		c->rx = rx;
++		c->asm_buf = (uint8_t *)IOMallocZero(OUR_INTENT_SIZE);
++	}
++}
++
++static void
++send_open(struct chan *c)
++{
++	struct { struct glink_msg m; char name[32]; } req;
++	uint32_t len = (uint32_t)strlen(c->name) + 1;
++
++	bzero(&req, sizeof(req));
++	req.m.cmd = CMD_OPEN;
++	req.m.p1 = c->lcid;
++	req.m.p2 = len;
++	memcpy(req.name, c->name, len);
++	tx_write(&req, (8 + len + 7) & ~7u, NULL, 0);
++	c->open_sent = true;
++	LOG("7: t=%u.%03u glink OPEN \"%s\" lcid %u", T, c->name, c->lcid);
++}
++
++static void
++advertise_intents(struct chan *c, uint32_t count, uint32_t size)
++{
++	struct { struct glink_msg m; uint32_t pair[2 * OUR_INTENTS]; } m;
++
++	count = MIN(count, (uint32_t)OUR_INTENTS);
++	m.m.cmd = CMD_INTENT;
++	m.m.p1 = c->lcid;
++	m.m.p2 = count;
++	for (uint32_t i = 0; i < count; i++) {
++		m.pair[2 * i] = size;
++		m.pair[2 * i + 1] = g_next_intent++;
++	}
++	tx_write(&m, sizeof(struct glink_msg) + 8 * count, NULL, 0);
++}
++
++static bool
++chan_up(const struct chan *c)
++{
++	return c->remote_open && c->open_acked;
++}
++
++static bool
++glink_chan_up(const char *name)
++{
++	struct chan *c = by_name(name);
++	return c != NULL && chan_up(c);
++}
++
++static bool
++try_send(struct chan *c, const void *data, uint32_t len)
++{
++	uint32_t i;
++
++	for (i = 0; i < c->ri_count; i++) {
++		if (!c->ri[i].used && c->ri[i].size >= len) {
++			break;
++		}
++	}
++	if (i == c->ri_count) {
++		if (!c->intent_req_sent) {
++			if (c->intent_reqs < 4) {
++				LOG("7: t=%u.%03u glink \"%s\": no SLPI intent for %u bytes (%u known), asking", T, c->name, len,
++				    c->ri_count);
++			}
++			send_cmd(CMD_RX_INTENT_REQ, c->lcid, len);
++			c->intent_req_sent = true;
++			c->intent_reqs++;
++		}
++		return false;
++	}
++	struct glink_data_hdr h = { { CMD_TX_DATA, c->lcid, c->ri[i].id }, len, 0 };
++	c->ri[i].used = true;
++	c->tx_pkts++;
++	return tx_write(&h, sizeof(h), data, len);
++}
++
++static void
++pump(struct chan *c)
++{
++	while (chan_up(c) && c->txq_head != c->txq_tail &&
++	    try_send(c, c->txq[c->txq_head % TXQ_LEN], c->txq_len[c->txq_head % TXQ_LEN])) {
++		IOFree(c->txq[c->txq_head % TXQ_LEN], c->txq_len[c->txq_head % TXQ_LEN]);
++		c->txq_head++;
++	}
++}
++
++/* queue a packet: it goes out when the channel is up and the SLPI has an intent for it */
++static bool
++glink_send(const char *name, const void *data, uint32_t len)
++{
++	struct chan *c = by_name(name);
++	void *copy;
++
++	if (c == NULL || c->txq_tail - c->txq_head >= TXQ_LEN || len == 0 || (copy = IOMalloc(len)) == NULL) {
++		if (c != NULL) {
++			c->txq_drops++;
++		}
++		return false;
++	}
++	memcpy(copy, data, len);
++	c->txq[c->txq_tail % TXQ_LEN] = copy;
++	c->txq_len[c->txq_tail % TXQ_LEN] = len;
++	c->txq_tail++;
++	pump(c);
++	return true;
++}
++
++static bool
++rx_one(void)
++{
++	struct glink_msg m;
++	uint32_t avail = rx_avail(), n;
++	struct chan *c;
++
++	if (avail < sizeof(m)) {
++		return false;
++	}
++	rx_peek(0, &m, sizeof(m));
++	g_rx_msgs++;
++
++	switch (m.cmd) {
++	case CMD_VERSION:
++		LOG("7: t=%u.%03u glink SLPI VERSION %u features %#x (ours %#x)", T, m.p1, m.p2, g_features);
++		rx_advance(8);
++		g_rver = m.p1;
++		g_rfeat = m.p2;
++		g_rver_seen = true;
++		if (m.p1 != 0) {
++			g_features &= m.p2;
++			send_cmd(CMD_VERSION_ACK, 1, g_features);
++		}
++		break;
++	case CMD_VERSION_ACK:
++		LOG("7: t=%u.%03u glink SLPI VERSION_ACK %u features %#x", T, m.p1, m.p2);
++		rx_advance(8);
++		if (!g_rver_seen) {
++			g_rver = m.p1;
++			g_rfeat = m.p2;
++			g_rver_seen = true;
++		}
++		if (m.p1 != 0 && m.p2 != g_features) {
++			g_features &= m.p2;
++			send_cmd(CMD_VERSION, 1, g_features);
++		}
++		break;
++	case CMD_OPEN: {
++		char name[33];
++		n = (8 + m.p2 + 7) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		bzero(name, sizeof(name));
++		rx_peek(8, name, MIN(m.p2, 32u));
++		rx_advance(n);
++		c = by_name(name);
++		if (c == NULL) {
++			c = add_chan(name);
++		}
++		LOG("7: t=%u.%03u glink SLPI OPEN \"%s\" rcid %u%s", T, name, m.p1,
++		    c == NULL ? " (no slot: not acked)" : c->rx != NULL ? " (ours)" : " (no client: open-ack only)");
++		if (c != NULL) {
++			c->rcid = m.p1;
++			c->remote_open = true;
++			send_cmd(CMD_OPEN_ACK, (uint16_t)c->rcid, 0);
++			if (c->rx != NULL && !c->open_sent) {
++				send_open(c);
++			}
++		}
++		break;
++	}
++	case CMD_OPEN_ACK:
++		rx_advance(8);
++		for (uint32_t i = 0; i < g_chans; i++) {
++			if (g_ch[i].lcid == m.p1) {
++				g_ch[i].open_acked = true;
++				LOG("7: t=%u.%03u glink OPEN_ACK \"%s\" (lcid %u, %#x)", T, g_ch[i].name, m.p1, m.p2);
++			}
++		}
++		break;
++	case CMD_CLOSE:
++		rx_advance(8);
++		c = by_rcid(m.p1);
++		LOG("7: t=%u.%03u glink SLPI CLOSE rcid %u \"%s\"", T, m.p1, c != NULL ? c->name : "?");
++		send_cmd(CMD_CLOSE_ACK, (uint16_t)m.p1, 0);
++		if (c != NULL) {
++			c->remote_open = false;
++			c->ri_count = 0;
++		}
++		break;
++	case CMD_INTENT:
++		n = (8 + 8 * m.p2 + 7) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		c = by_rcid(m.p1);
++		for (uint32_t i = 0; c != NULL && i < m.p2; i++) {
++			uint32_t pair[2];
++			rx_peek(8 + 8 * i, pair, 8);
++			if (c->ri_count < MAX_RINTENTS) {
++				c->ri[c->ri_count].size = pair[0];
++				c->ri[c->ri_count].id = pair[1];
++				c->ri[c->ri_count].used = false;
++				c->ri_count++;
++			} else {
++				c->ri_lost++;
++			}
++		}
++		rx_advance(n);
++		if (c != NULL) {
++			if (!c->ri_logged && c->ri_count != 0) {
++				c->ri_logged = true;
++				LOG("7: t=%u.%03u glink \"%s\": the SLPI gives %u intents, the first %u bytes", T, c->name, m.p2,
++				    c->ri[0].size);
++			}
++			c->intent_req_sent = false;
++			pump(c);
++		}
++		break;
++	case CMD_RX_DONE:
++	case CMD_RX_DONE_W_REUSE:
++		rx_advance(8);
++		c = by_rcid(m.p1);
++		for (uint32_t i = 0; c != NULL && i < c->ri_count; i++) {
++			if (c->ri[i].id == m.p2) {
++				if (m.cmd == CMD_RX_DONE_W_REUSE) {
++					c->ri[i].used = false;
++				} else {
++					c->ri[i] = c->ri[--c->ri_count];
++				}
++				break;
++			}
++		}
++		if (c != NULL) {
++			pump(c);
++		}
++		break;
++	case CMD_RX_INTENT_REQ:
++		rx_advance(8);
++		c = by_rcid(m.p1);
++		LOG("7: t=%u.%03u glink \"%s\" wants an intent of %u bytes", T, c != NULL ? c->name : "?", m.p2);
++		if (c != NULL) {
++			advertise_intents(c, 1, MAX(m.p2, (uint32_t)OUR_INTENT_SIZE));
++			send_cmd(CMD_RX_INTENT_REQ_ACK, c->lcid, 1);
++		}
++		break;
++	case CMD_RX_INTENT_REQ_ACK:
++		rx_advance(8);
++		c = by_rcid(m.p1);
++		if (c != NULL && m.p2 == 0) {
++			c->intent_req_sent = false;
++		}
++		break;
++	case CMD_CLOSE_ACK:
++	case CMD_SIGNALS:
++		rx_advance(8);
++		break;
++	case CMD_READ_NOTIF:
++		rx_advance(8);
++		apcs_kick(SLPI_GLINK_BIT);
++		break;
++	case CMD_TX_DATA:
++	case CMD_TX_DATA_CONT: {
++		uint32_t hdr[2];
++		if (avail < 16) {
++			return false;
++		}
++		rx_peek(8, hdr, 8);                     /* chunk_size, left_size */
++		n = (16 + hdr[0] + 7) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		c = by_rcid(m.p1);
++		if (c != NULL && c->asm_buf != NULL) {
++			if (m.cmd == CMD_TX_DATA) {
++				c->asm_len = 0;
++			}
++			if (c->asm_len + hdr[0] <= OUR_INTENT_SIZE) {
++				rx_peek(16, c->asm_buf + c->asm_len, hdr[0]);
++				c->asm_len += hdr[0];
++			}
++		}
++		rx_advance(n);
++		if (hdr[1] == 0 && c != NULL) {
++			c->rx_pkts++;
++			if (c->rx != NULL) {
++				c->rx(c->asm_buf, c->asm_len);
++			}
++			if (g_features & 1) {
++				send_cmd(CMD_RX_DONE_W_REUSE, c->lcid, m.p2);
++			} else {
++				send_cmd(CMD_RX_DONE, c->lcid, m.p2);
++				advertise_intents(c, 1, OUR_INTENT_SIZE);
++			}
++		}
++		break;
++	}
++	default:
++		LOG("7: t=%u.%03u glink unknown cmd %u (%#x %#x), RX stopped", T, m.cmd, m.p1, m.p2);
++		g_dead = true;
++		return false;
++	}
++	return true;
++}
++
++static bool
++glink_init(void)
++{
++	uint32_t n = 0;
++	bool existed = smem_part_get(slpi_part, slpi_cacheline, ITEM_GLINK_DESC, &n) != NULL;
++
++	g_ch = (struct chan *)IOMallocZero(MAX_CHANS * sizeof(struct chan));
++	g_desc = (volatile uint32_t *)smem_alloc(ITEM_GLINK_DESC, 32);
++	g_tx = (uint8_t *)smem_alloc(ITEM_GLINK_FIFO_TX, GLINK_TX_SIZE);
++	if (g_ch == NULL || g_desc == NULL || g_tx == NULL) {
++		LOG("7: glink: no memory (chans %p, desc %p, tx %p)", g_ch, g_desc, g_tx);
++		g_dead = true;
++		return false;
++	}
++	g_desc[2] = 0;                              /* rx tail */
++	g_desc[1] = 0;                              /* tx head */
++	mb();
++	send_cmd(CMD_VERSION, 1, g_features);
++	LOG("7: t=%u.%03u glink descriptor %u %s, TX FIFO %u (%u bytes); sent VERSION 1 features %#x, doorbell bit %u",
++	    T, ITEM_GLINK_DESC, existed ? "existed" : "ours", ITEM_GLINK_FIFO_TX, GLINK_TX_SIZE, g_features, SLPI_GLINK_BIT);
++	return true;
++}
++
++static bool
++glink_poll(void)
++{
++	uint32_t rx0 = g_rx_msgs, tx0 = g_tx_msgs, sz = 0, i;
++
++	if (g_dead || g_desc == NULL) {
++		return false;
++	}
++	if (g_rx == NULL) {
++		g_rx = (uint8_t *)smem_part_get(slpi_part, slpi_cacheline, ITEM_GLINK_FIFO_RX, &sz);
++		if (g_rx == NULL) {
++			return false;
++		}
++		g_rx_len = sz;
++		LOG("7: t=%u.%03u SLPI RX FIFO (item %u), %u bytes", T, ITEM_GLINK_FIFO_RX, sz);
++		if (sz < 64) {
++			LOG("7: the SLPI's FIFO is too small; GLINK off");
++			g_dead = true;
++			return false;
++		}
++	}
++	for (i = 0; i < 64 && !g_dead && rx_one(); i++) {
++	}
++	for (i = 0; i < g_chans; i++) {
++		struct chan *c = &g_ch[i];
++		if (c->rx == NULL) {
++			continue;
++		}
++		/* the SLPI opens its channels first; if it has not after 8 s, open from our side */
++		if (!c->open_sent && ms() >= 8000) {
++			send_open(c);
++		}
++		if (chan_up(c) && !c->intents_sent) {
++			advertise_intents(c, OUR_INTENTS, OUR_INTENT_SIZE);
++			c->intents_sent = true;
++			LOG("7: t=%u.%03u glink \"%s\" open both ways (lcid %u, rcid %u); gave %u intents of %u bytes", T, c->name,
++			    c->lcid, c->rcid, OUR_INTENTS, OUR_INTENT_SIZE);
++		}
++		pump(c);
++	}
++	return g_rx_msgs != rx0 || g_tx_msgs != tx0;
++}
++
++static void
++glink_summary(void)
++{
++	LOG("7: glink: rx %u msgs, tx %u%s", g_rx_msgs, g_tx_msgs, g_dead ? " (DEAD)" : "");
++	for (uint32_t i = 0; i < g_chans; i++) {
++		struct chan *c = &g_ch[i];
++		LOG("7:  chan \"%s\" lcid %u rcid %u %s%s rx %u tx %u, SLPI intents %u (lost %u, asked %u), txq %u drops %u",
++		    c->name, c->lcid, c->rcid, chan_up(c) ? "UP" : c->remote_open ? "remote-open" : "down",
++		    c->rx == NULL ? " (no client)" : "", c->rx_pkts, c->tx_pkts, c->ri_count, c->ri_lost, c->intent_reqs,
++		    c->txq_tail - c->txq_head, c->txq_drops);
++	}
++}
++
++/* ---------------------------------------------------------------- M3: QRTR, pd-mapper (0340) */
++
++#define QCHAN                   "IPCRTR"
++#define QRTR_NODE_APPS          1
++#define QRTR_PORT_CTRL          0xFFFFFFFEu
++enum {
++	QRTR_TYPE_DATA = 1, QRTR_TYPE_HELLO = 2, QRTR_TYPE_BYE = 3, QRTR_TYPE_NEW_SERVER = 4, QRTR_TYPE_DEL_SERVER = 5,
++	QRTR_TYPE_DEL_CLIENT = 6, QRTR_TYPE_RESUME_TX = 7, QRTR_TYPE_EXIT = 8, QRTR_TYPE_PING = 9,
++	QRTR_TYPE_NEW_LOOKUP = 10, QRTR_TYPE_DEL_LOOKUP = 11,
++};
++/* a server's QRTR instance word: QMI version in bits 7:0, QMI instance in bits 15:8 */
++#define QRTR_INSTANCE(v, i)     ((uint32_t)(v) | ((uint32_t)(i) << 8))
++#define SVC_PDM                 0x40
++#define PDM_WORD                QRTR_INSTANCE(1, 1)     /* 0x101, as TaimenAudio's */
++#define PORT_PDM                0x4001
++#define SVC_SNS_REG             0x010F
++#define SNS_REG_WORD            QRTR_INSTANCE(2, 0)     /* 0x0002: REG/ qmi_add_server(0x10f, 2, 0) */
++#define PORT_SNS_REG            0x4002
++#define SVC_SNS_SMGR            0x0100
++#define PORT_SMGR_CLIENT        0x4003          /* 0341: our end of the SNS_SMGR conversation */
++#define QMI_REQ                 0
++#define QMI_RESP                2
++#define QMI_IND                 4
++
++struct qrtr_v1 { uint32_t version, type, src_node, src_port, confirm_rx, size, dst_node, dst_port; } __attribute__((packed));
++struct qrtr_v2 { uint8_t version, type, flags, optlen; uint32_t size; uint16_t src_node, src_port, dst_node, dst_port; } __attribute__((packed));
++struct qrtr_ctrl { uint32_t cmd, a, b, c, d; } __attribute__((packed));
++
++/* the unaligned little-endian fields of QRTR and QMI packets */
++static inline uint16_t ld16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
++static inline uint32_t ld32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
++static inline void st16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
++
++static uint32_t q_ver = 1, q_node = 0xFFFFFFFFu;
++static bool q_hello_rx, q_hello_sent, q_announced;
++static uint32_t q_hellos, q_lookups, q_pdreqs, q_other, q_resumes, q_byes;
++
++/* the SLPI's servers, from NEW_SERVER / DEL_SERVER */
++#define MAX_SERVERS             48
++static struct { uint32_t svc, word, node, port; } q_srv[MAX_SERVERS];
++static uint32_t q_nsrv;
++
++/* SNS_SMGR, the Sensor Manager: M4 talks to it from here (sagit_sensors>=5) */
++static uint32_t smgr_node = 0xFFFFFFFFu, smgr_port, smgr_word;
++static uint64_t smgr_up_ms;                     /* now_ms() when it appeared */
++static uint64_t reg_last_ms;                    /* now_ms() of the last registry group read */
++static int sens_level;                          /* sagit_sensors */
++
++static void
++qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port, const void *payload, uint32_t len)
++{
++	uint8_t buf[sizeof(struct qrtr_v1) + 512];
++	uint32_t n;
++
++	if (len > 512) {
++		return;
++	}
++	bzero(buf, sizeof(buf));
++	if (q_ver == 2) {
++		struct qrtr_v2 *h = (struct qrtr_v2 *)buf;
++		h->version = 2;
++		h->type = (uint8_t)type;
++		h->flags = type == QRTR_TYPE_DATA ? 1 : 0;
++		h->size = len;
++		h->src_node = QRTR_NODE_APPS;
++		h->src_port = (uint16_t)src_port;
++		h->dst_node = (uint16_t)dst_node;
++		h->dst_port = (uint16_t)dst_port;
++		n = sizeof(*h);
++	} else {
++		struct qrtr_v1 *h = (struct qrtr_v1 *)buf;
++		h->version = 1;
++		h->type = type;
++		h->src_node = QRTR_NODE_APPS;
++		h->src_port = src_port;
++		h->confirm_rx = type == QRTR_TYPE_DATA ? 1 : 0;
++		h->size = len;
++		h->dst_node = dst_node;
++		h->dst_port = dst_port;
++		n = sizeof(*h);
++	}
++	memcpy(buf + n, payload, len);
++	glink_send(QCHAN, buf, (n + len + 3) & ~3u);
++}
++
++static void
++send_ctrl(uint32_t type, uint32_t dst_node, uint32_t dst_port, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
++{
++	struct qrtr_ctrl m = { type, a, b, c, d };
++	qrtr_send(type, QRTR_PORT_CTRL, dst_node, dst_port, &m, sizeof(m));
++}
++
++static const uint8_t *
++qm_find(const uint8_t *d, uint32_t len, uint8_t type, uint16_t *tlen)
++{
++	uint32_t o = 7;
++
++	while (o + 3 <= len) {
++		uint16_t l = ld16(d + o + 1);
++		if (o + 3 + l > len) {
++			break;
++		}
++		if (d[o] == type) {
++			*tlen = l;
++			return d + o + 3;
++		}
++		o += 3 + l;
++	}
++	return NULL;
++}
++
++static uint32_t
++qm_tlv(uint8_t *m, uint32_t n, uint8_t type, const void *v, uint16_t len)
++{
++	m[n] = type;
++	st16(m + n + 1, len);
++	memcpy(m + n + 3, v, len);
++	return n + 3 + len;
++}
++
++/* The servreg locator (pd-mapper): no protection domains here (plan 2.1, as on the ADSP), so 0 domains. */
++static void
++pdm_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t *d, uint32_t len)
++{
++	uint8_t m[64];
++	char name[80];
++	uint16_t r[2] = { 0, 0 }, v, l = 0;
++	uint32_t n = 7;
++
++	m[0] = QMI_RESP;
++	st16(m + 1, txn);
++	st16(m + 3, msg);
++	name[0] = 0;
++	const uint8_t *s = qm_find(d, len, 1, &l);
++	if (s != NULL) {
++		l = (uint16_t)MIN((size_t)l, sizeof(name) - 1);
++		memcpy(name, s, l);
++		name[l] = 0;
++	}
++	n = qm_tlv(m, n, 2, r, 4);
++	if (msg == 0x21) {                          /* GET_DOMAIN_LIST */
++		v = 0;
++		n = qm_tlv(m, n, 0x10, &v, 2);          /* total_domains */
++		v = 1;
++		n = qm_tlv(m, n, 0x11, &v, 2);          /* db_rev_count */
++	}
++	st16(m + 5, (uint16_t)(n - 7));
++	qrtr_send(QRTR_TYPE_DATA, PORT_PDM, node, port, m, n);
++	q_pdreqs++;
++	LOG("8: t=%u.%03u pd-mapper: msg %#x \"%s\" from %u:%#x -> 0 domains", T, msg, name, node, port);
++}
++
++static void reg_rx(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len);
++static void smgr_rx(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len);
++
++static void
++srv_add(uint32_t svc, uint32_t word, uint32_t node, uint32_t port)
++{
++	for (uint32_t i = 0; i < q_nsrv; i++) {
++		if (q_srv[i].node == node && q_srv[i].port == port) {
++			q_srv[i].svc = svc;
++			q_srv[i].word = word;
++			return;
++		}
++	}
++	if (q_nsrv < MAX_SERVERS) {
++		q_srv[q_nsrv].svc = svc;
++		q_srv[q_nsrv].word = word;
++		q_srv[q_nsrv].node = node;
++		q_srv[q_nsrv].port = port;
++		q_nsrv++;
++	}
++}
++
++static void
++srv_del(uint32_t node, uint32_t port)
++{
++	for (uint32_t i = 0; i < q_nsrv; i++) {
++		if (q_srv[i].node == node && (q_srv[i].port == port || port == QRTR_PORT_CTRL)) {
++			q_srv[i] = q_srv[--q_nsrv];
++			i--;
++		}
++	}
++}
++
++/*
++ * M4's hook: the Sensor Manager is up. The instance is per SoC (plan 2.2: 50 on MSM8996/SDM660,
++ * MSM8998 not in the open table); M4 (sagit_sensors>=5) sends ALL_SENSOR_INFO (0x05) to
++ * smgr_node:smgr_port from here. M3 only logs it.
++ */
++static void
++smgr_appeared(uint32_t word, uint32_t node, uint32_t port)
++{
++	smgr_node = node;
++	smgr_port = port;
++	smgr_word = word;
++	smgr_up_ms = now_ms();
++	LOG("8: t=%u.%03u SNS_SMGR (svc 0x100) up: v%u inst %u (QRTR instance %#x), node %u port %#x; %s", T,
++	    word & 0xFF, word >> 8, word, node, port, sens_level >= 5 ? "M4 asks it for its sensors" : "not used before M4");
++}
++
++static void
++qrtr_rx(const uint8_t *p, uint32_t len)
++{
++	uint32_t type, src_node, src_port, dst_port, size, hlen, confirm;
++
++	if (len >= sizeof(struct qrtr_v1) && ld32(p) == 1) {
++		const struct qrtr_v1 *h = (const struct qrtr_v1 *)p;
++		type = h->type; src_node = h->src_node; src_port = h->src_port; dst_port = h->dst_port;
++		size = h->size; hlen = sizeof(*h); confirm = h->confirm_rx;
++		q_ver = 1;
++	} else if (len >= sizeof(struct qrtr_v2) && p[0] == 2) {
++		const struct qrtr_v2 *h = (const struct qrtr_v2 *)p;
++		type = h->type; src_node = h->src_node; src_port = h->src_port; dst_port = h->dst_port;
++		size = h->size; hlen = sizeof(*h) + h->optlen * 4; confirm = h->flags & 1;
++		src_port = src_port == 0xFFFE ? QRTR_PORT_CTRL : src_port;
++		dst_port = dst_port == 0xFFFE ? QRTR_PORT_CTRL : dst_port;
++		q_ver = 2;
++	} else {
++		LOG("8: t=%u.%03u qrtr: bad packet, %u bytes (%02x %02x %02x %02x)", T, len, len > 0 ? p[0] : 0,
++		    len > 1 ? p[1] : 0, len > 2 ? p[2] : 0, len > 3 ? p[3] : 0);
++		return;
++	}
++	if (hlen + size > len) {
++		LOG("8: t=%u.%03u qrtr: truncated (%u + %u > %u)", T, hlen, size, len);
++		return;
++	}
++	struct qrtr_ctrl c;
++	bzero(&c, sizeof(c));
++	memcpy(&c, p + hlen, MIN((uint32_t)sizeof(c), size));
++
++	switch (type) {
++	case QRTR_TYPE_HELLO:
++		q_node = src_node;
++		q_hello_rx = true;
++		q_hellos++;
++		q_hello_sent = false;                   /* (re)answer with our HELLO, then our servers */
++		q_announced = false;
++		LOG("8: t=%u.%03u qrtr v%u HELLO from node %u", T, q_ver, src_node);
++		break;
++	case QRTR_TYPE_BYE:
++		q_byes++;
++		srv_del(src_node, QRTR_PORT_CTRL);
++		LOG("8: t=%u.%03u qrtr BYE from node %u", T, src_node);
++		if (src_node == q_node) {
++			q_hello_rx = false;
++		}
++		break;
++	case QRTR_TYPE_NEW_SERVER:
++		if (c.a == 0 && c.b == 0) {
++			break;                          /* the end of a lookup's answer */
++		}
++		srv_add(c.a, c.b, c.c, c.d);
++		LOG("8: t=%u.%03u NEW_SERVER svc %#x v%u inst %u (%#x) node %u port %#x", T, c.a, c.b & 0xFF, c.b >> 8, c.b,
++		    c.c, c.d);
++		if (c.a == SVC_SNS_SMGR) {
++			smgr_appeared(c.b, c.c, c.d);
++		}
++		break;
++	case QRTR_TYPE_DEL_SERVER:
++		srv_del(c.c, c.d);
++		LOG("8: t=%u.%03u DEL_SERVER svc %#x v%u inst %u node %u port %#x", T, c.a, c.b & 0xFF, c.b >> 8, c.c, c.d);
++		if (c.a == SVC_SNS_SMGR) {
++			smgr_node = 0xFFFFFFFFu;
++		}
++		break;
++	case QRTR_TYPE_DEL_CLIENT:
++		if (q_other++ < 32) {
++			LOG("8: t=%u.%03u DEL_CLIENT node %u port %#x", T, c.a, c.b);
++		}
++		break;
++	case QRTR_TYPE_NEW_LOOKUP: {
++		bool pdm = c.a == 0 || c.a == SVC_PDM, reg = c.a == 0 || c.a == SVC_SNS_REG;
++		q_lookups++;
++		if (pdm) {
++			send_ctrl(QRTR_TYPE_NEW_SERVER, src_node, src_port, SVC_PDM, PDM_WORD, QRTR_NODE_APPS, PORT_PDM);
++		}
++		if (reg) {
++			send_ctrl(QRTR_TYPE_NEW_SERVER, src_node, src_port, SVC_SNS_REG, SNS_REG_WORD, QRTR_NODE_APPS, PORT_SNS_REG);
++		}
++		send_ctrl(QRTR_TYPE_NEW_SERVER, src_node, src_port, 0, 0, 0, 0);
++		LOG("8: t=%u.%03u lookup svc %#x (v%u inst %u) from %u:%#x -> %s", T, c.a, c.b & 0xFF, c.b >> 8, src_node, src_port,
++		    pdm && reg ? "pd-mapper + SNS_REG" : pdm ? "pd-mapper" : reg ? "SNS_REG" : "none here");
++		break;
++	}
++	case QRTR_TYPE_DEL_LOOKUP:
++		LOG("8: t=%u.%03u DEL_LOOKUP svc %#x from %u:%#x", T, c.a, src_node, src_port);
++		break;
++	case QRTR_TYPE_DATA:
++		if (confirm) {
++			struct qrtr_ctrl r = { QRTR_TYPE_RESUME_TX, QRTR_NODE_APPS, dst_port, 0, 0 };
++			qrtr_send(QRTR_TYPE_RESUME_TX, dst_port, src_node, src_port, &r, sizeof(r));
++		}
++		if (dst_port == PORT_PDM && size >= 7 && p[hlen] == QMI_REQ) {
++			pdm_rx(src_node, src_port, ld16(p + hlen + 1), ld16(p + hlen + 3), p + hlen, size);
++		} else if (dst_port == PORT_SNS_REG && size >= 7) {
++			reg_rx(src_node, src_port, p + hlen, size);
++		} else if (dst_port == PORT_SMGR_CLIENT && size >= 7) {
++			smgr_rx(src_node, src_port, p + hlen, size);
++		} else if (q_other++ < 32) {
++			LOG("8: t=%u.%03u DATA %u:%#x -> port %#x, %u bytes (QMI type %u msg %#x)", T, src_node, src_port, dst_port,
++			    size, size >= 7 ? p[hlen] : 0xFFu, size >= 7 ? ld16(p + hlen + 3) : 0xFFFFu);
++		}
++		break;
++	case QRTR_TYPE_RESUME_TX:
++		q_resumes++;
++		break;
++	default:
++		if (q_other++ < 32) {
++			LOG("8: t=%u.%03u qrtr type %u from %u:%#x, %u bytes", T, type, src_node, src_port, size);
++		}
++		break;
++	}
++}
++
++static void
++qrtr_poll(void)
++{
++	if (!glink_chan_up(QCHAN)) {
++		return;
++	}
++	if (!q_hello_sent) {
++		send_ctrl(QRTR_TYPE_HELLO, q_node, QRTR_PORT_CTRL, 0, 0, 0, 0);
++		q_hello_sent = true;
++		LOG("8: t=%u.%03u sent qrtr v%u HELLO (node %u) to node %#x", T, q_ver, QRTR_NODE_APPS, q_node);
++	}
++	if (q_hello_rx && !q_announced) {
++		send_ctrl(QRTR_TYPE_NEW_SERVER, q_node, QRTR_PORT_CTRL, SVC_PDM, PDM_WORD, QRTR_NODE_APPS, PORT_PDM);
++		send_ctrl(QRTR_TYPE_NEW_SERVER, q_node, QRTR_PORT_CTRL, SVC_SNS_REG, SNS_REG_WORD, QRTR_NODE_APPS, PORT_SNS_REG);
++		q_announced = true;
++		LOG("8: t=%u.%03u announced to node %u: pd-mapper 0x40 (instance %#x) port %#x, SNS_REG 0x10f (v2 inst 0, "
++		    "instance %#x) port %#x", T, q_node, PDM_WORD, PORT_PDM, SNS_REG_WORD, PORT_SNS_REG);
++	}
++}
++
++/* ---------------------------------------------------------------- M3: the SNS_REG server (0340) */
++
++/*
++ * The SLPI reads its configuration from the AP's registry: QMI SNS_REG (0x10f), one message, group
++ * read 0x04. Request TLV 0x01 = u16 group id. Response: 0x02 = u16 result (0 ok, 1 failure), 0x03 =
++ * u16 group id, 0x04 = u16 length + that many bytes (at most 256). A group is `size` bytes at
++ * `offset` of sns.reg (each group starts a 256-byte block). The table is the static map of the
++ * Linux qcom_sns_reg driver (plan 2.2), re-typed as data; groups 20 and 2980 carry its FIXME
++ * ("0x7e on some SoCs"): sagit_snsregfix=N serves those two with N bytes instead.
++ */
++
++#define SNS_REG_MSG_GROUP       0x04
++#define SNS_REG_DATA_MAX        0x100
++#define REG_SEEN_MAX            192
++
++struct reg_group { uint16_t id, off, size; };
++static const struct reg_group reg_groups[] = {
++	{ 0, 0x0000, 0x018 }, { 10, 0x0800, 0x018 }, { 20, 0x3000, 0x03a }, { 50, 0x0900, 0x005 },
++	{ 1000, 0x0a00, 0x003 }, { 1001, 0x0b00, 0x003 }, { 1010, 0x0c00, 0x003 }, { 1020, 0x0d00, 0x003 },
++	{ 1030, 0x4100, 0x018 }, { 1040, 0x0100, 0x080 }, { 1050, 0x3200, 0x100 }, { 1080, 0x3600, 0x080 },
++	{ 1081, 0x3700, 0x080 }, { 1090, 0x3300, 0x100 }, { 1091, 0x3400, 0x100 }, { 1110, 0x3800, 0x003 },
++	{ 1120, 0x3d00, 0x018 }, { 1130, 0x3e00, 0x018 }, { 1140, 0x4000, 0x018 },
++	{ 2000, 0x0200, 0x010 }, { 2001, 0x0300, 0x00c }, { 2002, 0x0400, 0x018 }, { 2050, 0x1100, 0x00c },
++	{ 2500, 0x0500, 0x015 }, { 2600, 0x0600, 0x0ea }, { 2610, 0x0700, 0x018 }, { 2620, 0x0e00, 0x024 },
++	{ 2630, 0x0f00, 0x018 }, { 2640, 0x1000, 0x00a }, { 2650, 0x1200, 0x0ac }, { 2660, 0x1400, 0x005 },
++	{ 2670, 0x1500, 0x010 }, { 2680, 0x1600, 0x00d }, { 2690, 0x1700, 0x100 }, { 2691, 0x2600, 0x100 },
++	{ 2692, 0x1800, 0x100 }, { 2693, 0x1900, 0x100 }, { 2694, 0x1a00, 0x100 }, { 2695, 0x1b00, 0x100 },
++	{ 2696, 0x1c00, 0x100 }, { 2697, 0x2f00, 0x100 }, { 2698, 0x2700, 0x100 }, { 2699, 0x2d00, 0x100 },
++	{ 2700, 0x1d00, 0x0e0 }, { 2701, 0x1e00, 0x0e0 }, { 2800, 0x1f00, 0x022 },
++	{ 2900, 0x2000, 0x004 }, { 2910, 0x2100, 0x004 }, { 2920, 0x2200, 0x004 }, { 2930, 0x2300, 0x004 },
++	{ 2940, 0x2400, 0x024 }, { 2950, 0x2500, 0x008 }, { 2960, 0x2800, 0x004 }, { 2970, 0x2900, 0x08f },
++	{ 2971, 0x2b00, 0x016 }, { 2980, 0x2a00, 0x03a }, { 2990, 0x2c00, 0x020 },
++	{ 3000, 0x2e00, 0x100 }, { 3010, 0x3100, 0x100 }, { 3020, 0x3500, 0x100 }, { 3040, 0x3a00, 0x014 },
++	{ 3050, 0x3900, 0x100 }, { 3060, 0x3b00, 0x100 }, { 3070, 0x3c00, 0x00c }, { 3080, 0x3f00, 0x05a },
++	{ 3090, 0x6000, 0x014 },
++	{ 3300, 0x4200, 0x00e }, { 3301, 0x4300, 0x00e }, { 3302, 0x4400, 0x00e }, { 3303, 0x4500, 0x00e },
++	{ 3304, 0x4600, 0x00e }, { 3305, 0x4700, 0x00e }, { 3306, 0x4800, 0x00e }, { 3307, 0x4900, 0x00e },
++	{ 3308, 0x4a00, 0x00e }, { 3309, 0x4b00, 0x00e }, { 3310, 0x4c00, 0x00e }, { 3311, 0x4d00, 0x00e },
++	{ 3312, 0x4e00, 0x00e }, { 3313, 0x4f00, 0x00e }, { 3314, 0x5000, 0x00e }, { 3315, 0x5100, 0x00e },
++	{ 3316, 0x5200, 0x00e }, { 3317, 0x5300, 0x00e }, { 3318, 0x5400, 0x00e }, { 3319, 0x5500, 0x00e },
++	{ 3320, 0x5600, 0x00e }, { 3321, 0x5700, 0x00e }, { 3322, 0x5800, 0x00e }, { 3323, 0x5900, 0x00e },
++	{ 3324, 0x5a00, 0x00e }, { 3325, 0x5b00, 0x00e }, { 3326, 0x5c00, 0x00e }, { 3327, 0x5d00, 0x00e },
++	{ 3328, 0x5e00, 0x00e }, { 3329, 0x5f00, 0x00e },
++	{ 3400, 0x6100, 0x01c },
++};
++#define REG_NGROUPS             (sizeof(reg_groups) / sizeof(reg_groups[0]))
++
++static uint8_t *reg_data;
++static uint32_t reg_len;
++static uint32_t reg_fix;                        /* sagit_snsregfix */
++static uint32_t reg_reqs, reg_req_ok, reg_req_fail, reg_other;
++static uint16_t reg_seen[REG_SEEN_MAX];
++static bool reg_seen_ok[REG_SEEN_MAX];
++static uint32_t reg_nseen, reg_served, reg_unknown;
++
++static uint32_t
++reg_size(const struct reg_group *g)
++{
++	return reg_fix != 0 && (g->id == 20 || g->id == 2980) ? reg_fix : g->size;
++}
++
++static const struct reg_group *
++reg_find(uint16_t id)
++{
++	for (unsigned i = 0; i < REG_NGROUPS; i++) {
++		if (reg_groups[i].id == id) {
++			return &reg_groups[i];
++		}
++	}
++	return NULL;
++}
++
++/* distinct groups, for the summary */
++static void
++reg_count(uint16_t id, bool ok)
++{
++	for (uint32_t i = 0; i < reg_nseen; i++) {
++		if (reg_seen[i] == id) {
++			if (ok && !reg_seen_ok[i]) {
++				reg_seen_ok[i] = true;
++				reg_served++;
++				reg_unknown--;
++			}
++			return;
++		}
++	}
++	if (reg_nseen < REG_SEEN_MAX) {
++		reg_seen[reg_nseen] = id;
++		reg_seen_ok[reg_nseen] = ok;
++		reg_nseen++;
++	}
++	if (ok) {
++		reg_served++;
++	} else {
++		reg_unknown++;
++	}
++}
++
++/* sns.reg from the root, kept for the SLPI's reads; how the table fits it, logged once */
++static void
++reg_load(void)
++{
++	int fix = 0;
++	void *d = NULL;
++	uint32_t n = 0;
++
++	if (PE_parse_boot_argn("sagit_snsregfix", &fix, sizeof(fix)) && fix > 0 && fix <= SNS_REG_DATA_MAX) {
++		reg_fix = (uint32_t)fix;
++		LOG("9: sagit_snsregfix=%#x: groups 20 and 2980 are served with %#x bytes (the table says 0x3a)", fix, fix);
++	}
++	if (fw_load("sns.reg", 1u << 20, &d, &n) != 0 || d == NULL || n == 0) {
++		LOG("9: no sns.reg: every group read will get a failure");
++		return;
++	}
++	reg_data = (uint8_t *)d;
++	reg_len = n;
++	unsigned beyond = 0, past_end = 0;
++	for (unsigned i = 0; i < REG_NGROUPS; i++) {
++		const struct reg_group *g = &reg_groups[i];
++		uint32_t size = reg_size(g), last = 0;
++		if (g->off + size > reg_len) {
++			past_end++;
++			LOG("9: sns.reg group %u (%#x + %#x) runs past the file's end (%#x)", g->id, g->off, size, reg_len);
++			continue;
++		}
++		for (uint32_t k = 0; k < SNS_REG_DATA_MAX && g->off + k < reg_len; k++) {
++			if (reg_data[g->off + k] != 0) {
++				last = k + 1;
++			}
++		}
++		if (last > size) {
++			beyond++;
++			LOG("9: sns.reg group %u @%#x: data up to +%#x, the table serves %#x bytes%s", g->id, g->off, last, size,
++			    g->id == 20 || g->id == 2980 ? " (REG/ FIXME: 0x7e on some SoCs; sagit_snsregfix=0x7e)" : "");
++		}
++	}
++	/* 256-byte blocks with data that no table group starts: groups this table does not know */
++	char extra[128];
++	unsigned nextra = 0;
++	size_t el = 0;
++	extra[0] = 0;
++	for (uint32_t b = 0; b < reg_len; b += 0x100) {
++		bool known = false, data = false;
++		for (unsigned i = 0; i < REG_NGROUPS && !known; i++) {
++			known = reg_groups[i].off == b;
++		}
++		for (uint32_t k = b; k < b + 0x100 && k < reg_len && !data; k++) {
++			data = reg_data[k] != 0;
++		}
++		if (!known && data) {
++			nextra++;
++			if (el + 8 < sizeof(extra)) {
++				el += (size_t)snprintf(extra + el, sizeof(extra) - el, " %#x", b);
++			}
++		}
++	}
++	LOG("9: sns.reg %u bytes for the registry server: %u table groups, %u with data past their size, %u past the "
++	    "end; %u blocks with data outside the table:%s", reg_len, (unsigned)REG_NGROUPS, beyond, past_end, nextra,
++	    nextra != 0 ? extra : " none");
++}
++
++static void
++reg_rx(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
++{
++	uint8_t type = d[0];
++	uint16_t txn = ld16(d + 1), msg = ld16(d + 3);
++
++	if (type != QMI_REQ || msg != SNS_REG_MSG_GROUP) {
++		/* REG/ answers nothing else either */
++		if (reg_other++ < 16) {
++			LOG("9: t=%u.%03u sns_reg: QMI type %u msg %#x txn %u from %u:%#x, %u bytes: not a group read, no answer",
++			    T, type, msg, txn, node, port, len);
++		}
++		return;
++	}
++	uint16_t tl = 0, id = 0;
++	const uint8_t *v = qm_find(d, len, 0x01, &tl);
++	bool have_id = v != NULL && tl >= 2;
++	if (have_id) {
++		memcpy(&id, v, 2);
++	}
++	const struct reg_group *g = have_id ? reg_find(id) : NULL;
++	uint32_t size = g != NULL ? reg_size(g) : 0;
++	bool ok = g != NULL && reg_data != NULL && g->off + size <= reg_len && size <= SNS_REG_DATA_MAX;
++
++	uint8_t m[7 + 5 + 5 + 3 + 2 + SNS_REG_DATA_MAX], data[2 + SNS_REG_DATA_MAX];
++	uint16_t result = ok ? 0 : 1, dl = (uint16_t)(ok ? size : 0);
++	uint32_t n = 7;
++	m[0] = QMI_RESP;
++	st16(m + 1, txn);
++	st16(m + 3, SNS_REG_MSG_GROUP);
++	n = qm_tlv(m, n, 0x02, &result, 2);
++	n = qm_tlv(m, n, 0x03, &id, 2);
++	memcpy(data, &dl, 2);
++	if (ok) {
++		memcpy(data + 2, reg_data + g->off, dl);
++	}
++	n = qm_tlv(m, n, 0x04, data, (uint16_t)(2 + dl));
++	st16(m + 5, (uint16_t)(n - 7));
++	qrtr_send(QRTR_TYPE_DATA, PORT_SNS_REG, node, port, m, n);
++
++	reg_reqs++;
++	reg_last_ms = now_ms();
++	if (ok) {
++		reg_req_ok++;
++	} else {
++		reg_req_fail++;
++	}
++	reg_count(id, ok);
++	if (ok) {
++		LOG("9: t=%u.%03u sns_reg group %u served: %#x + %#x (txn %u, %u:%#x)", T, id, g->off, size, txn, node, port);
++	} else {
++		LOG("9: t=%u.%03u sns_reg group %u %s: failure, 0 bytes (txn %u, %u:%#x)", T, id,
++		    !have_id ? "(no group TLV 0x01)" : g == NULL ? "UNKNOWN" : reg_data == NULL ? "no sns.reg" : "past the file",
++		    txn, node, port);
++	}
++}
++
++/* ---------------------------------------------------------------- M4/M5: the SNS_SMGR client (0341) */
++
++/*
++ * SNS_SMGR's messages as the Linux qcom_smgr driver describes them (plan 2.2; facts re-typed). A QMI
++ * message is a 7-byte header {u8 type, u16 txn, u16 msg, u16 length} and TLVs {u8 type, u16 length,
++ * value}; the counts of arrays inside these values are one byte.
++ *   0x05 ALL_SENSOR_INFO: no request TLVs. Response: 0x02 result, 0x03 {n, n x {u8 id, u8 len, type}}.
++ *   0x06 SINGLE_SENSOR_INFO: request 0x01 u8 sensor id. Response: 0x02 result, 0x03 {n, n x {u8 sensor
++ *        id, u8 data type, u8 len, name, u8 len, vendor, u32 val1, u16 max rate Hz, u16 val2, u16
++ *        current uA, u32 range, u32 resolution}}, 0x10 {n, u32[n]}, 0x11 u32, 0x12 {n, u64[n]},
++ *        0x13 native rates {n, n x {u8 count, u16 rates[count]}}, 0x14 {n, u32[n]}.
++ *   0x21 BUFFERING: request 0x01 u8 report id, 0x02 u8 action (1 add, 2 delete), 0x03 u32 report
++ *        rate (Hz x 65536: one sample per report), 0x04 {n, n x {u8 sensor id, u8 data type, u16 3,
++ *        u16 sample rate Hz, u16 1}}; an optional 0x10 {u16 proc type, u16 send during suspend} that
++ *        Linux leaves out, as we do. Response: 0x02 result, 0x10 u8 report id, 0x11 u8 ack/nak.
++ *   0x22 BUFFERING_REPORT (indication): 0x01 u8 report id, 0x02 {u32, u8 sample count, u32
++ *        timestamp (32768 Hz ticks), u32}, 0x03 {n, n x {s32 x, y, z (Q16.16), u8, u8, u16}}, 0x10 u8.
++ * The result TLV is read as a u16 result, plus a u16 error when it is 4 bytes long.
++ */
++#define SMGR_MSG_ALL_INFO       0x05
++#define SMGR_MSG_ONE_INFO       0x06
++#define SMGR_MSG_BUFFERING      0x21
++#define SMGR_MSG_REPORT         0x22
++#define SMGR_MAX_SENSORS        24
++#define SMGR_MAX_DT             4
++#define SMGR_MAX_RATES          12
++#define SMGR_WAIT_MS            5000
++#define Q16_G                   642690          /* 9.80665 m/s^2 in Q16.16 (642689.6) */
++
++struct smgr_dt {
++	uint8_t  dt, nrates;
++	char     name[48], vendor[48];
++	uint32_t val1, range, res;
++	uint16_t max_hz, val2, cur_ua;
++	uint16_t rates[SMGR_MAX_RATES];
++};
++struct smgr_sensor {
++	uint8_t  id, ndt;
++	bool     info;
++	char     type[20];
++	struct smgr_dt dt[SMGR_MAX_DT];
++};
++
++enum { SM_IDLE, SM_WAIT_ALL, SM_RETRY_ALL, SM_INFO, SM_WAIT_ONE, SM_PICK, SM_WAIT_BUF, SM_STREAM, SM_DONE, SM_WAIT_XBUF };
++
++static struct smgr_sensor *smgr_s;              /* SMGR_MAX_SENSORS */
++static uint32_t smgr_ns, smgr_cur, smgr_tries, smgr_state = SM_IDLE, smgr_stray;
++static uint16_t smgr_txn = 1, smgr_wait_txn;
++static uint64_t smgr_sent_ms, smgr_next_ms;
++
++/*
++ * The axis maps: iOS x, y, z from the SMGR sample's axes. M5's (0341) default was the plan's "+y+x-z";
++ * boot 184 read iOS z = +1 g lying face up with it, boot 185 -1 g with -y-x+z, as iOS has it. So since
++ * 0344 the accelerometer's default is -y-x+z: SMGR's frame is north-east-down (z into the back) and
++ * iOS = -(SMGR y, SMGR x, -SMGR z) / 9.80665; x and y follow from that frame, unchecked by a tilt. M6's
++ * gyro and magnetometer maps are the accelerometer's negated (header). sagit_accelmap=, sagit_gyromap=
++ * and sagit_magmap=SASASA override them (S sign, A axis).
++ */
++struct amap_e { uint8_t src; int8_t sign; };
++static struct amap_e amap[3] = { { 1, -1 }, { 0, -1 }, { 2, 1 } };
++static char amap_str[8] = "-y-x+z";
++static struct amap_e gyromap[3], magmap[3];
++static char gyromap_str[8], magmap_str[8];
++
++static int accel_sid = -1, accel_hz;
++static bool acc_on;                             /* 0344: the SMGR took the accelerometer's report */
++static uint64_t acc_t0, acc_win_ms, acc_next_ms;
++static uint32_t acc_samples, acc_reports, acc_win, acc_win_reports, acc_logged, acc_other_ids, acc_odd_tlvs;
++static uint32_t acc_hid_missing, acc_last_ts;
++static int32_t acc_raw[3];
++static int acc_mg[3];
++
++/* a Q16.16 value as text, with 3 or 6 decimals */
++static void
++q16_fmt(char *b, size_t n, int32_t v, unsigned decimals)
++{
++	uint64_t a = v < 0 ? (uint64_t)(-(int64_t)v) : (uint64_t)v;
++	if (decimals >= 6) {
++		snprintf(b, n, "%s%llu.%06llu", v < 0 ? "-" : "", a >> 16, ((a & 0xFFFF) * 1000000) >> 16);
++	} else {
++		snprintf(b, n, "%s%llu.%03llu", v < 0 ? "-" : "", a >> 16, ((a & 0xFFFF) * 1000) >> 16);
++	}
++}
++
++static uint64_t
++isqrt64(uint64_t v)
++{
++	uint64_t r = 0, b = 1ull << 62;
++	while (b > v) {
++		b >>= 2;
++	}
++	while (b != 0) {
++		if (v >= r + b) {
++			v -= r + b;
++			r = (r >> 1) + b;
++		} else {
++			r >>= 1;
++		}
++		b >>= 2;
++	}
++	return r;
++}
++
++static char
++lower(char c)
++{
++	return c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
++}
++
++/* s contains w, ignoring case */
++static bool
++ci_has(const char *s, const char *w)
++{
++	size_t n = strlen(w);
++	for (; *s != 0; s++) {
++		size_t i = 0;
++		while (i < n && s[i] != 0 && lower(s[i]) == lower(w[i])) {
++			i++;
++		}
++		if (i == n) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* a counted string from a message, printable characters only */
++static void
++cpy_str(char *dst, size_t cap, const uint8_t *src, uint32_t n)
++{
++	size_t k = 0;
++	for (uint32_t i = 0; i < n && k + 1 < cap; i++) {
++		if (src[i] == 0) {
++			break;
++		}
++		dst[k++] = (src[i] >= 0x20 && src[i] < 0x7f) ? (char)src[i] : '.';
++	}
++	dst[k] = 0;
++}
++
++/* the next TLV of a QMI message at *o; false at the end or on a TLV that overruns the message */
++static bool
++qm_next(const uint8_t *d, uint32_t len, uint32_t *o, uint8_t *type, const uint8_t **v, uint16_t *l)
++{
++	if (*o + 3 > len) {
++		return false;
++	}
++	*type = d[*o];
++	*l = ld16(d + *o + 1);
++	if (*o + 3 + *l > len) {
++		return false;
++	}
++	*v = d + *o + 3;
++	*o += 3u + *l;
++	return true;
++}
++
++static void
++qm_result(const uint8_t *v, uint16_t l, uint32_t *res, uint32_t *err)
++{
++	*res = l >= 2 ? ld16(v) : 0xFFFFu;
++	*err = l >= 4 ? ld16(v + 2) : 0;
++}
++
++/* m: a QMI request with its TLVs from byte 7 on, n bytes in all */
++static void
++smgr_send(uint8_t *m, uint32_t n, uint16_t msg)
++{
++	smgr_wait_txn = smgr_txn++;
++	if (smgr_txn == 0) {
++		smgr_txn = 1;
++	}
++	m[0] = QMI_REQ;
++	st16(m + 1, smgr_wait_txn);
++	st16(m + 3, msg);
++	st16(m + 5, (uint16_t)(n - 7));
++	qrtr_send(QRTR_TYPE_DATA, PORT_SMGR_CLIENT, smgr_node, smgr_port, m, n);
++	smgr_sent_ms = now_ms();
++}
++
++static void
++smgr_ask_all(void)
++{
++	uint8_t m[8];
++	smgr_send(m, 7, SMGR_MSG_ALL_INFO);
++	smgr_state = SM_WAIT_ALL;
++	LOG("10: t=%u.%03u smgr: ALL_SENSOR_INFO (txn %u, try %u) to %u:%#x from port %#x", T, smgr_wait_txn,
++	    smgr_tries + 1, smgr_node, smgr_port, PORT_SMGR_CLIENT);
++}
++
++static void
++smgr_ask_one(uint8_t id)
++{
++	uint8_t m[16];
++	uint32_t n = qm_tlv(m, 7, 0x01, &id, 1);
++	smgr_send(m, n, SMGR_MSG_ONE_INFO);
++	smgr_state = SM_WAIT_ONE;
++}
++
++static void
++smgr_all_rx(const uint8_t *d, uint32_t len)
++{
++	uint32_t o = 7, res = 0xFFFFu, err = 0, listed = 0;
++	uint8_t t = 0;
++	const uint8_t *v = NULL;
++	uint16_t l = 0;
++
++	smgr_ns = 0;
++	while (qm_next(d, len, &o, &t, &v, &l)) {
++		if (t == 0x02) {
++			qm_result(v, l, &res, &err);
++		} else if (t == 0x03 && l >= 1) {
++			uint32_t k = 1;
++			listed = v[0];
++			for (uint32_t i = 0; i < v[0] && smgr_ns < SMGR_MAX_SENSORS; i++) {
++				if (k + 2 > l || k + 2 + v[k + 1] > l) {
++					LOG("10: smgr: ALL_SENSOR_INFO item %u overruns its TLV (%u bytes)", i, l);
++					break;
++				}
++				struct smgr_sensor *s = &smgr_s[smgr_ns++];
++				bzero(s, sizeof(*s));
++				s->id = v[k];
++				cpy_str(s->type, sizeof(s->type), v + k + 2, v[k + 1]);
++				k += 2u + v[k + 1];
++			}
++		} else {
++			LOG("10: smgr: ALL_SENSOR_INFO TLV %#x, %u bytes (not decoded)", t, l);
++		}
++	}
++	LOG("10: t=%u.%03u smgr: ALL_SENSOR_INFO result %u error %u: %u sensors listed, %u kept", T, res, err, listed,
++	    smgr_ns);
++	for (uint32_t i = 0; i < smgr_ns; i++) {
++		LOG("10: smgr sensor id 0x%02x type '%s'", smgr_s[i].id, smgr_s[i].type);
++	}
++	if (res != 0 || smgr_ns == 0) {
++		if (++smgr_tries < 5) {
++			smgr_state = SM_RETRY_ALL;
++			smgr_next_ms = now_ms() + 2000;
++			LOG("10: smgr: no sensors yet; asking again in 2 s");
++		} else {
++			smgr_state = SM_DONE;
++			LOG("10: smgr: no sensor list after %u tries; M4 stops", smgr_tries);
++		}
++		return;
++	}
++	smgr_cur = 0;
++	smgr_state = SM_INFO;
++}
++
++static void
++smgr_one_rx(const uint8_t *d, uint32_t len)
++{
++	struct smgr_sensor *s = &smgr_s[smgr_cur];
++	uint32_t o = 7, res = 0xFFFFu, err = 0;
++	uint8_t t = 0;
++	const uint8_t *v = NULL;
++	uint16_t l = 0;
++	char extra[200];
++	size_t el = 0;
++
++	extra[0] = 0;
++	s->ndt = 0;
++	while (qm_next(d, len, &o, &t, &v, &l)) {
++		if (t == 0x02) {
++			qm_result(v, l, &res, &err);
++		} else if (t == 0x03 && l >= 1) {
++			uint32_t k = 1, i;
++			for (i = 0; i < v[0]; i++) {
++				if (k + 3 > l) {
++					break;
++				}
++				uint8_t sid = v[k], dt = v[k + 1], nl = v[k + 2];
++				uint32_t kn = k + 3;
++				if (kn + nl + 1 > l) {
++					break;
++				}
++				uint8_t vl = v[kn + nl];
++				uint32_t kv = kn + nl + 1;
++				if (kv + vl + 18 > l) {
++					break;
++				}
++				const uint8_t *f = v + kv + vl;
++				if (s->ndt < SMGR_MAX_DT) {
++					struct smgr_dt *x = &s->dt[s->ndt++];
++					bzero(x, sizeof(*x));
++					x->dt = dt;
++					cpy_str(x->name, sizeof(x->name), v + kn, nl);
++					cpy_str(x->vendor, sizeof(x->vendor), v + kv, vl);
++					x->val1 = ld32(f);
++					x->max_hz = ld16(f + 4);
++					x->val2 = ld16(f + 6);
++					x->cur_ua = ld16(f + 8);
++					x->range = ld32(f + 10);
++					x->res = ld32(f + 14);
++				}
++				if (sid != s->id) {
++					LOG("10: smgr id 0x%02x: data type %u says sensor id 0x%02x", s->id, dt, sid);
++				}
++				k = kv + vl + 18;
++			}
++			if (i < v[0]) {
++				LOG("10: smgr id 0x%02x: data type %u of %u overruns TLV 0x03 (%u bytes)", s->id, i, v[0], l);
++			}
++		} else if (t == 0x13 && l >= 1) {
++			uint32_t k = 1;
++			for (uint32_t i = 0; i < v[0] && k + 1 <= l; i++) {
++				uint8_t rc = v[k];
++				if (k + 1 + 2u * rc > l) {
++					break;
++				}
++				if (i < s->ndt) {
++					struct smgr_dt *x = &s->dt[i];
++					x->nrates = (uint8_t)(rc < SMGR_MAX_RATES ? rc : SMGR_MAX_RATES);
++					for (uint32_t j = 0; j < x->nrates; j++) {
++						x->rates[j] = ld16(v + k + 1 + 2 * j);
++					}
++				}
++				k += 1u + 2u * rc;
++			}
++		} else if ((t == 0x10 || t == 0x14) && l >= 1) {
++			if (el + 16 < sizeof(extra)) {
++				el += (size_t)snprintf(extra + el, sizeof(extra) - el, " %#x[%u]:", t, v[0]);
++			}
++			for (uint32_t i = 0; i < v[0] && i < 4 && 1 + 4 * (i + 1) <= l && el + 16 < sizeof(extra); i++) {
++				el += (size_t)snprintf(extra + el, sizeof(extra) - el, " %#x", ld32(v + 1 + 4 * i));
++			}
++		} else if (t == 0x11 && l >= 4) {
++			if (el + 24 < sizeof(extra)) {
++				el += (size_t)snprintf(extra + el, sizeof(extra) - el, " 0x11: %#x", ld32(v));
++			}
++		} else if (t == 0x12 && l >= 1) {
++			if (el + 16 < sizeof(extra)) {
++				el += (size_t)snprintf(extra + el, sizeof(extra) - el, " 0x12[%u]:", v[0]);
++			}
++			for (uint32_t i = 0; i < v[0] && i < 4 && 1 + 8 * (i + 1) <= l && el + 24 < sizeof(extra); i++) {
++				el += (size_t)snprintf(extra + el, sizeof(extra) - el, " %#llx",
++				    (unsigned long long)ld32(v + 1 + 8 * i) | ((unsigned long long)ld32(v + 5 + 8 * i) << 32));
++			}
++		} else if (el + 24 < sizeof(extra)) {
++			el += (size_t)snprintf(extra + el, sizeof(extra) - el, " %#x(%u bytes, not decoded)", t, l);
++		}
++	}
++	s->info = true;
++	LOG("10: t=%u.%03u smgr id 0x%02x '%s': SINGLE_SENSOR_INFO result %u error %u, %u data types", T, s->id, s->type,
++	    res, err, s->ndt);
++	for (uint32_t i = 0; i < s->ndt; i++) {
++		struct smgr_dt *x = &s->dt[i];
++		char rng[24], rs[24], rates[80];
++		size_t rl = 0;
++		q16_fmt(rng, sizeof(rng), (int32_t)x->range, 3);
++		q16_fmt(rs, sizeof(rs), (int32_t)x->res, 6);
++		rates[0] = 0;
++		for (uint32_t j = 0; j < x->nrates && rl + 8 < sizeof(rates); j++) {
++			rl += (size_t)snprintf(rates + rl, sizeof(rates) - rl, " %u", x->rates[j]);
++		}
++		LOG("10: smgr id 0x%02x %s dt %u: name '%s' vendor '%s', max %u Hz, %u uA, range %#x (%s as Q16), "
++		    "resolution %#x (%s as Q16), val1 %#x val2 %#x, native rates:%s", s->id, s->type, x->dt, x->name,
++		    x->vendor, x->max_hz, x->cur_ua, x->range, rng, x->res, rs, x->val1, x->val2, x->nrates != 0 ? rates : " none");
++	}
++	if (el != 0) {
++		LOG("10: smgr id 0x%02x other TLVs:%s", s->id, extra);
++	}
++	smgr_cur++;
++	smgr_state = SM_INFO;
++}
++
++static void
++m4_summary(void)
++{
++	char line[200];
++	size_t n = 0;
++	uint32_t answered = 0;
++	line[0] = 0;
++	for (uint32_t i = 0; i < smgr_ns; i++) {
++		answered += smgr_s[i].info ? 1 : 0;
++		if (n + 40 < sizeof(line)) {
++			n += (size_t)snprintf(line + n, sizeof(line) - n, " 0x%02x %s%s%s", smgr_s[i].id, smgr_s[i].type,
++			    smgr_s[i].ndt != 0 ? "/" : "", smgr_s[i].ndt != 0 ? smgr_s[i].dt[0].name : "");
++		}
++	}
++	LOG("10: t=%u.%03u M4: SMGR census: %u sensors, %u answered SINGLE_SENSOR_INFO:%s", T, smgr_ns, answered, line);
++}
++
++static void
++map_str(const struct amap_e *m, char *s)
++{
++	for (unsigned k = 0; k < 3; k++) {
++		s[2 * k] = m[k].sign < 0 ? '-' : '+';
++		s[2 * k + 1] = (char)('x' + m[k].src);
++	}
++	s[6] = 0;
++}
++
++/*
++ * boot-arg arg=SASASA: for iOS x, y, z an optional sign (+/-) and the SMGR axis (x/y/z). True when
++ * present and understood (then in out); a bad one is logged and leaves out as it was.
++ */
++static bool
++map_arg(const char *arg, struct amap_e *out, unsigned stage, const char *keep)
++{
++	char s[16];
++	struct amap_e m[3];
++	uint32_t i = 0, used = 0;
++
++	bzero(s, sizeof(s));
++	if (!PE_parse_boot_arg_str(arg, s, (int)sizeof(s))) {
++		return false;
++	}
++	bool ok = true;
++	for (unsigned k = 0; k < 3 && ok; k++) {
++		int8_t sign = 1;
++		if (s[i] == '+' || s[i] == '-') {
++			sign = s[i] == '-' ? -1 : 1;
++			i++;
++		}
++		char c = lower(s[i]);
++		ok = c >= 'x' && c <= 'z' && (used & (1u << (c - 'x'))) == 0;
++		if (ok) {
++			used |= 1u << (c - 'x');
++			m[k].src = (uint8_t)(c - 'x');
++			m[k].sign = sign;
++			i++;
++		}
++	}
++	if (!ok || s[i] != 0) {
++		LOG("%u: %s=%s not understood (want e.g. -y-x+z: sign and SMGR axis for iOS x, y, z); keeping %s", stage, arg,
++		    s, keep);
++		return false;
++	}
++	memcpy(out, m, sizeof(m));
++	return true;
++}
++
++/* sagit_accelmap= */
++static void
++amap_load(void)
++{
++	if (!map_arg("sagit_accelmap", amap, 11, amap_str)) {
++		LOG("11: axis map %s (iOS x y z from SMGR's; the default since 0344: z as boot 185 read it, x and y unchecked)",
++		    amap_str);
++		return;
++	}
++	map_str(amap, amap_str);
++	LOG("11: axis map %s from sagit_accelmap (iOS x y z from SMGR's)", amap_str);
++}
++
++/* 0344: the gyro's and the magnetometer's maps, the accelerometer's negated unless sagit_gyromap=/sagit_magmap= */
++static void
++m6_maps(void)
++{
++	for (unsigned k = 0; k < 3; k++) {
++		gyromap[k].src = amap[k].src;
++		gyromap[k].sign = (int8_t)-amap[k].sign;
++	}
++	memcpy(magmap, gyromap, sizeof(magmap));
++	map_str(gyromap, gyromap_str);
++	map_str(magmap, magmap_str);
++	bool g = map_arg("sagit_gyromap", gyromap, 12, gyromap_str);
++	bool m = map_arg("sagit_magmap", magmap, 12, magmap_str);
++	map_str(gyromap, gyromap_str);
++	map_str(magmap, magmap_str);
++	LOG("12: M6 (sagit_sensors>=7): gyro and magnetometer streams after the accelerometer's; gyro map %s%s, "
++	    "magnetometer map %s%s (iOS x y z from SMGR's)", gyromap_str, g ? " from sagit_gyromap" : " (the accelerometer's negated)",
++	    magmap_str, m ? " from sagit_magmap" : " (the accelerometer's negated)");
++}
++
++/*
++ * 0344: the streams after the accelerometer's (M6 stage 12), each a BUFFERING report of its own: report
++ * id = sensor id (a second data type takes the next id no sensor or report has), one sample per report.
++ * They are asked for one after the other, each once the last one's answer came.
++ */
++enum { XS_IDLE, XS_WAIT, XS_ON, XS_OFF };
++enum { XK_GYRO, XK_MAG, XK_PROX, XK_ALS, XK_PRESS };
++struct xs_cfg {
++	const char *name, *type;        /* our name; the ALL_SENSOR_INFO type to stream */
++	uint8_t kind, dt, stage, level; /* XK_*, its data type, the log stage, the sagit_sensors level that asks */
++	int hz;                         /* the rate, unless boot-arg hz_arg says otherwise */
++	const char *hz_arg, *hid;       /* that boot-arg; the SweetHID service that takes the samples */
++};
++static const struct xs_cfg xs_tab[] = {
++	{ "gyro", "GYRO", XK_GYRO, 0, 12, 7, 50, "sagit_gyrohz", "SweetHIDGyro" },
++	{ "mag", "MAG", XK_MAG, 0, 12, 7, 50, "sagit_maghz", "SweetHIDCompass" },
++	/* 0345, M7 */
++	{ "prox", "PROX_LIGHT", XK_PROX, 0, 13, 8, 10, "sagit_proxhz", "SweetHIDProx" },
++	{ "als", "PROX_LIGHT", XK_ALS, 1, 13, 8, 5, "sagit_alshz", "SweetHIDALS" },
++	{ "pressure", "PRESSURE", XK_PRESS, 0, 13, 8, 10, "sagit_presshz", "SweetHIDPressure" },
++};
++#define XS_N                    (sizeof(xs_tab) / sizeof(xs_tab[0]))
++struct xstream {
++	int sid, rid, hz;
++	uint32_t st, tries;
++	uint64_t t0, win_ms, next_ms;
++	uint32_t samples, reports, win, win_reports, logged, last_ts, hid_missing;
++	int32_t raw[3], out[3];
++	uint32_t changes;               /* 0345: proximity changes logged */
++};
++static struct xstream xs[XS_N];
++static uint32_t xs_cur;
++
++static void
++xs_init(void)
++{
++	for (uint32_t i = 0; i < XS_N; i++) {
++		bzero(&xs[i], sizeof(xs[i]));
++		xs[i].sid = -1;
++		xs[i].rid = -1;
++	}
++}
++
++static bool
++smgr_streaming(void)
++{
++	bool on = acc_on;
++	for (uint32_t i = 0; i < XS_N; i++) {
++		on = on || xs[i].st == XS_ON;
++	}
++	return on;
++}
++
++static bool
++rid_used(int r)
++{
++	if (r == accel_sid) {
++		return true;
++	}
++	for (uint32_t k = 0; k < smgr_ns; k++) {
++		if (smgr_s[k].id == r) {
++			return true;
++		}
++	}
++	for (uint32_t i = 0; i < XS_N; i++) {
++		if (xs[i].rid == r) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* the report id: the sensor id for data type 0 (as the Linux driver), else the next one nobody has */
++static int
++rid_for(int sid, uint8_t dt)
++{
++	int r = sid;
++	for (unsigned n = 0; dt != 0 && n < 256; n++) {
++		r = (r + 1) & 0xFF;
++		if (!rid_used(r)) {
++			break;
++		}
++	}
++	return r;
++}
++
++static int32_t
++clamp32(int64_t v)
++{
++	return v > 0x7FFFFFFFLL ? 0x7FFFFFFF : v < -0x80000000LL ? (int32_t)(-0x7FFFFFFF - 1) : (int32_t)v;
++}
++
++/* a stream's last iOS value as text */
++static void
++xs_out_fmt(uint32_t i, char *b, size_t n)
++{
++	const struct xstream *x = &xs[i];
++	char v[3][24], m[24];
++	uint64_t sq = 0;
++	for (unsigned j = 0; j < 3; j++) {
++		q16_fmt(v[j], sizeof(v[j]), x->out[j], 3);
++		sq += (uint64_t)((int64_t)x->out[j] * x->out[j]);
++	}
++	uint64_t mag = isqrt64(sq);
++	q16_fmt(m, sizeof(m), mag > 0x7FFFFFFFull ? 0x7FFFFFFF : (int32_t)mag, 3);
++	switch (xs_tab[i].kind) {
++	case XK_GYRO:
++		snprintf(b, n, "%s %s %s rad/s (|w| %s)", v[0], v[1], v[2], m);
++		break;
++	case XK_MAG:
++		snprintf(b, n, "%s %s %s uT (|B| %s)", v[0], v[1], v[2], m);
++		break;
++	case XK_PROX:
++		snprintf(b, n, "%s", x->out[0] != 0 ? "near" : "far");
++		break;
++	case XK_ALS:
++		snprintf(b, n, "%d lux", x->out[0]);
++		break;
++	case XK_PRESS:
++		snprintf(b, n, "%s kPa", v[0]);
++		break;
++	default:
++		snprintf(b, n, "?");
++		break;
++	}
++}
++
++static void
++xs_buffering(uint32_t i)
++{
++	const struct xs_cfg *c = &xs_tab[i];
++	struct xstream *x = &xs[i];
++	uint8_t m[48], it[9];
++	uint8_t rid = (uint8_t)x->rid, act = 1;
++	uint32_t rate = (uint32_t)x->hz << 16, n = 7;
++
++	n = qm_tlv(m, n, 0x01, &rid, 1);
++	n = qm_tlv(m, n, 0x02, &act, 1);
++	n = qm_tlv(m, n, 0x03, &rate, 4);
++	it[0] = 1;
++	it[1] = (uint8_t)x->sid;
++	it[2] = c->dt;
++	st16(it + 3, 3);
++	st16(it + 5, (uint16_t)x->hz);
++	st16(it + 7, 1);
++	n = qm_tlv(m, n, 0x04, it, 9);
++	smgr_send(m, n, SMGR_MSG_BUFFERING);
++	smgr_state = SM_WAIT_XBUF;
++	xs_cur = i;
++	x->st = XS_WAIT;
++	LOG("%u: t=%u.%03u smgr: %s BUFFERING add (txn %u, try %u): report id 0x%02x, report rate %#x (%d Hz x 65536), "
++	    "item {0x%02x, %u, 3, %d, 1}", c->stage, T, c->name, smgr_wait_txn, x->tries + 1, rid, rate, x->hz, x->sid, c->dt,
++	    x->hz);
++}
++
++/* find stream i's sensor and ask for it; false (stream off) without one */
++static bool
++xs_start(uint32_t i)
++{
++	const struct xs_cfg *c = &xs_tab[i];
++	struct xstream *x = &xs[i];
++	struct smgr_sensor *s = NULL;
++	const struct smgr_dt *t = NULL;
++
++	for (uint32_t k = 0; k < smgr_ns && s == NULL; k++) {
++		if (strlen(smgr_s[k].type) == strlen(c->type) && ci_has(smgr_s[k].type, c->type)) {
++			s = &smgr_s[k];
++		}
++	}
++	for (uint32_t k = 0; s != NULL && k < s->ndt && t == NULL; k++) {
++		if (s->dt[k].dt == c->dt) {
++			t = &s->dt[k];
++		}
++	}
++	if (t == NULL) {
++		x->st = XS_OFF;
++		LOG("%u: t=%u.%03u %s: no sensor of type %s%s among %u sensors; no %s stream", c->stage, T, c->name, c->type,
++		    s != NULL ? " with that data type" : "", smgr_ns, c->name);
++		return false;
++	}
++	int hz = c->hz;
++	if (c->hz_arg != NULL) {
++		(void)PE_parse_boot_argn(c->hz_arg, &hz, sizeof(hz));
++	}
++	if (hz < 1 || hz > 1000) {
++		hz = c->hz;
++	}
++	if (t->max_hz != 0 && (uint32_t)hz > t->max_hz) {
++		hz = (int)t->max_hz;
++	}
++	x->sid = s->id;
++	x->hz = hz;
++	x->rid = rid_for(s->id, c->dt);
++	x->tries = 0;
++	LOG("%u: t=%u.%03u %s: sensor id 0x%02x (type %s) data type %u '%s' vendor '%s', max %u Hz; %d Hz, one sample "
++	    "per report, report id 0x%02x, into %s", c->stage, T, c->name, s->id, s->type, c->dt, t->name, t->vendor, t->max_hz,
++	    hz, x->rid, c->hid);
++	xs_buffering(i);
++	return true;
++}
++
++/* the next stream to ask for; when none is left, streaming (or done, with nothing to stream) */
++static void
++xs_next(void)
++{
++	for (uint32_t i = 0; i < XS_N; i++) {
++		if (xs[i].st == XS_IDLE && sens_level >= xs_tab[i].level && xs_start(i)) {
++			return;
++		}
++	}
++	smgr_state = smgr_streaming() ? SM_STREAM : SM_DONE;
++	if (sens_level >= 7) {
++		static const char *const sn[] = { "-", "asked", "on", "off" };
++		char line[160];
++		size_t n = (size_t)snprintf(line, sizeof(line), "accel %s", acc_on ? "on" : "off");
++		for (uint32_t i = 0; i < XS_N && n + 24 < sizeof(line); i++) {
++			n += (size_t)snprintf(line + n, sizeof(line) - n, ", %s %s", xs_tab[i].name, sn[xs[i].st & 3]);
++		}
++		LOG("%u: t=%u.%03u smgr streams: %s", sens_level >= 8 ? 13u : 12u, T, line);
++	}
++}
++
++static void
++xs_buf_done(uint32_t res, uint32_t err, int rid, int ack)
++{
++	const struct xs_cfg *c = &xs_tab[xs_cur];
++	struct xstream *x = &xs[xs_cur];
++	LOG("%u: t=%u.%03u smgr: %s BUFFERING add -> result %u error %u, report id %d, ack/nak %d", c->stage, T, c->name, res,
++	    err, rid, ack);
++	if (res != 0) {
++		x->st = XS_OFF;
++		LOG("%u: the SMGR refused the %s stream", c->stage, c->name);
++	} else {
++		x->st = XS_ON;
++		x->t0 = x->win_ms = now_ms();
++		x->next_ms = x->t0 + 1000;
++	}
++	xs_next();
++}
++
++/* the stream of report id rid (asked for or on), else -1 */
++static int
++xs_by_rid(int rid)
++{
++	for (uint32_t i = 0; i < XS_N; i++) {
++		if (xs[i].rid == rid && (xs[i].st == XS_WAIT || xs[i].st == XS_ON)) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++static void
++xs_sample(uint32_t i, const int32_t r[3], uint32_t ts, const uint8_t *s)
++{
++	const struct xs_cfg *c = &xs_tab[i];
++	struct xstream *x = &xs[i];
++	int32_t o[3] = { 0, 0, 0 };
++	int took = 0;
++
++	switch (c->kind) {
++	case XK_GYRO:
++	case XK_MAG: {
++		const struct amap_e *m = c->kind == XK_GYRO ? gyromap : magmap;
++		int64_t k = c->kind == XK_MAG ? 100 : 1;        /* Gauss -> microtesla */
++		for (unsigned j = 0; j < 3; j++) {
++			o[j] = clamp32((int64_t)r[m[j].src] * m[j].sign * k);
++		}
++		break;
++	}
++	case XK_PROX:
++		o[0] = (r[0] >> 16) & 1;                        /* 1: an object near (the Linux driver) */
++		break;
++	case XK_ALS:
++		o[0] = r[0] < 0 ? 0 : (int32_t)(((int64_t)r[0] + 0x8000) >> 16);
++		break;
++	case XK_PRESS:
++		o[0] = r[0] / 10;                               /* hPa -> kPa, both Q16.16 */
++		break;
++	default:
++		break;
++	}
++	if (c->kind == XK_PROX && x->samples != 0 && o[0] != x->out[0] && x->changes++ < 32) {
++		LOG("%u: t=%u.%03u %s now %s (raw %d %d %d)", c->stage, T, c->name, o[0] != 0 ? "near" : "far", r[0], r[1], r[2]);
++	}
++	x->samples++;
++	x->win++;
++	memcpy(x->raw, r, sizeof(x->raw));
++	memcpy(x->out, o, sizeof(x->out));
++	if (x->logged < 8) {
++		x->logged++;
++		char a[3][24], ob[96];
++		for (unsigned j = 0; j < 3; j++) {
++			q16_fmt(a[j], sizeof(a[j]), r[j], 3);
++		}
++		xs_out_fmt(i, ob, sizeof(ob));
++		LOG("%u: t=%u.%03u %s sample %u: raw %d %d %d = %s %s %s (Q16.16), ts %u (+%u ticks), extra %u %u %#x -> iOS %s",
++		    c->stage, T, c->name, x->samples, r[0], r[1], r[2], a[0], a[1], a[2], ts, x->samples > 1 ? ts - x->last_ts : 0,
++		    s[12], s[13], ld16(s + 14), ob);
++	}
++	x->last_ts = ts;
++	switch (c->kind) {
++	case XK_GYRO:
++		took = sweet_hid_gyro_sample(o[0], o[1], o[2]);
++		break;
++	case XK_MAG:
++		took = sweet_hid_compass_sample(o[0], o[1], o[2]);
++		break;
++	case XK_PROX:
++		took = sweet_hid_prox_sample(o[0]);
++		break;
++	case XK_ALS:
++		took = sweet_hid_als_sample(o[0]);
++		break;
++	case XK_PRESS:
++		took = sweet_hid_pressure_sample(o[0]);
++		break;
++	default:
++		break;
++	}
++	if (took == 0) {
++		x->hid_missing++;
++	}
++}
++
++static void
++xs_report(uint32_t i, const uint8_t *meta, const uint8_t *smp, uint16_t sl)
++{
++	struct xstream *x = &xs[i];
++	x->reports++;
++	x->win_reports++;
++	if (smp == NULL) {
++		return;
++	}
++	uint32_t ts = meta != NULL ? ld32(meta + 5) : 0;
++	for (uint32_t k = 0; k < smp[0] && 1 + 16 * (k + 1) <= sl; k++) {
++		const uint8_t *s = smp + 1 + 16 * k;
++		int32_t r[3] = { (int32_t)ld32(s), (int32_t)ld32(s + 4), (int32_t)ld32(s + 8) };
++		xs_sample(i, r, ts, s);
++	}
++}
++
++/* a rate line per stream each second for 10 s, then each minute */
++static void
++xs_stats(uint64_t now)
++{
++	for (uint32_t i = 0; i < XS_N; i++) {
++		const struct xs_cfg *c = &xs_tab[i];
++		struct xstream *x = &xs[i];
++		if (x->st != XS_ON || now < x->next_ms) {
++			continue;
++		}
++		char ob[96];
++		xs_out_fmt(i, ob, sizeof(ob));
++		LOG("%u: t=%u.%03u %s %d Hz: %u samples in %llu ms (%u reports), last iOS %s, raw %d %d %d; %u samples in %u "
++		    "reports in all%s%s%s", c->stage, T, c->name, x->hz, x->win, now - x->win_ms, x->win_reports, ob, x->raw[0],
++		    x->raw[1], x->raw[2], x->samples, x->reports, x->hid_missing != 0 ? " (no " : "", x->hid_missing != 0 ? c->hid : "",
++		    x->hid_missing != 0 ? " to take them)" : "");
++		x->win = 0;
++		x->win_reports = 0;
++		x->win_ms = now;
++		x->next_ms = now + (now - x->t0 < 10000 ? 1000 : 60000);
++	}
++}
++
++static void
++accel_buffering(void)
++{
++	uint8_t m[48], it[9];
++	uint8_t rid = (uint8_t)accel_sid, act = 1;
++	uint32_t rate = (uint32_t)accel_hz << 16, n = 7;
++
++	n = qm_tlv(m, n, 0x01, &rid, 1);
++	n = qm_tlv(m, n, 0x02, &act, 1);
++	n = qm_tlv(m, n, 0x03, &rate, 4);
++	it[0] = 1;
++	it[1] = rid;
++	it[2] = 0;                                  /* data type 0, the primary */
++	st16(it + 3, 3);
++	st16(it + 5, (uint16_t)accel_hz);
++	st16(it + 7, 1);
++	n = qm_tlv(m, n, 0x04, it, 9);
++	smgr_send(m, n, SMGR_MSG_BUFFERING);
++	smgr_state = SM_WAIT_BUF;
++	LOG("11: t=%u.%03u smgr: BUFFERING add (txn %u): report id 0x%02x, report rate %#x (%d Hz x 65536), "
++	    "item {0x%02x, 0, 3, %d, 1}", T, smgr_wait_txn, rid, rate, accel_hz, rid, accel_hz);
++}
++
++/* M5: the accelerometer is the sensor of type ACCEL, else the one whose data type 0 is named so */
++static void
++accel_start(void)
++{
++	struct smgr_sensor *a = NULL;
++	const char *why = "";
++
++	for (uint32_t i = 0; i < smgr_ns && a == NULL; i++) {
++		if (strlen(smgr_s[i].type) == 5 && ci_has(smgr_s[i].type, "accel")) {
++			a = &smgr_s[i];
++			why = "its ALL_SENSOR_INFO type is ACCEL";
++		}
++	}
++	for (uint32_t i = 0; i < smgr_ns && a == NULL; i++) {
++		if (smgr_s[i].ndt != 0 && ci_has(smgr_s[i].dt[0].name, "accel")) {
++			a = &smgr_s[i];
++			why = "its data type 0 is named accel...";
++		}
++	}
++	if (a == NULL) {
++		LOG("11: t=%u.%03u no accelerometer among %u sensors (no type ACCEL, no data type 0 named accel); M5 stops", T,
++		    smgr_ns);
++		xs_next();
++		return;
++	}
++	int hz = 50;
++	(void)PE_parse_boot_argn("sagit_accelhz", &hz, sizeof(hz));
++	if (hz < 1 || hz > 1000) {
++		hz = 50;
++	}
++	uint32_t max = a->ndt != 0 ? a->dt[0].max_hz : 0;
++	if (max != 0 && (uint32_t)hz > max) {
++		hz = (int)max;
++	}
++	accel_hz = hz;
++	accel_sid = a->id;
++	smgr_tries = 0;
++	LOG("11: t=%u.%03u accel: sensor id 0x%02x, because %s: data type 0 '%s' vendor '%s', max %u Hz; %d Hz, one sample "
++	    "per report, report id = sensor id; axis map %s", T, a->id, why, a->ndt != 0 ? a->dt[0].name : "?",
++	    a->ndt != 0 ? a->dt[0].vendor : "?", max, hz, amap_str);
++	accel_buffering();
++}
++
++static void
++smgr_buf_rx(const uint8_t *d, uint32_t len)
++{
++	uint32_t o = 7, res = 0xFFFFu, err = 0;
++	int rid = -1, ack = -1;
++	uint8_t t = 0;
++	const uint8_t *v = NULL;
++	uint16_t l = 0;
++
++	while (qm_next(d, len, &o, &t, &v, &l)) {
++		if (t == 0x02) {
++			qm_result(v, l, &res, &err);
++		} else if (t == 0x10 && l >= 1) {
++			rid = v[0];
++		} else if (t == 0x11 && l >= 1) {
++			ack = v[0];
++		} else {
++			LOG("11: smgr: BUFFERING response TLV %#x, %u bytes (not decoded)", t, l);
++		}
++	}
++	if (smgr_state == SM_WAIT_XBUF) {
++		xs_buf_done(res, err, rid, ack);
++		return;
++	}
++	LOG("11: t=%u.%03u smgr: BUFFERING add -> result %u error %u, report id %d, ack/nak %d", T, res, err, rid, ack);
++	if (res != 0) {
++		LOG("11: the SMGR refused the accelerometer stream; M5 stops");
++		xs_next();
++		return;
++	}
++	acc_on = true;
++	acc_t0 = acc_win_ms = now_ms();
++	acc_next_ms = acc_t0 + 1000;
++	xs_next();
++}
++
++static void
++accel_sample(const int32_t r[3], uint32_t ts, const uint8_t *meta, const uint8_t *s)
++{
++	int mg[3];
++	for (unsigned i = 0; i < 3; i++) {
++		int64_t q = (int64_t)r[amap[i].src] * amap[i].sign;
++		mg[i] = (int)(q * 1000 / Q16_G);
++	}
++	acc_samples++;
++	acc_win++;
++	memcpy(acc_raw, r, sizeof(acc_raw));
++	memcpy(acc_mg, mg, sizeof(acc_mg));
++	if (acc_logged < 8) {
++		acc_logged++;
++		char a[3][24], m[24];
++		uint64_t sq = (uint64_t)((int64_t)r[0] * r[0]) + (uint64_t)((int64_t)r[1] * r[1]) +
++		    (uint64_t)((int64_t)r[2] * r[2]);
++		uint64_t mag = isqrt64(sq);
++		for (unsigned i = 0; i < 3; i++) {
++			q16_fmt(a[i], sizeof(a[i]), r[i], 3);
++		}
++		q16_fmt(m, sizeof(m), mag > 0x7FFFFFFFull ? 0x7FFFFFFF : (int32_t)mag, 3);
++		LOG("11: t=%u.%03u accel sample %u: raw %d %d %d = %s %s %s, |a| %s (Q16.16; m/s2 if about 9.8 at rest), "
++		    "ts %u (+%u ticks), meta %#x %u %#x, extra %u %u %#x -> iOS %d %d %d mg", T, acc_samples, r[0], r[1], r[2],
++		    a[0], a[1], a[2], m, ts, acc_samples > 1 ? ts - acc_last_ts : 0, meta != NULL ? ld32(meta) : 0,
++		    meta != NULL ? meta[4] : 0, meta != NULL ? ld32(meta + 9) : 0, s[12], s[13], ld16(s + 14), mg[0], mg[1], mg[2]);
++	}
++	acc_last_ts = ts;
++	if (sweet_hid_accel_sample(mg[0], mg[1], mg[2]) == 0) {
++		acc_hid_missing++;
++	}
++}
++
++static void
++smgr_report_rx(const uint8_t *d, uint32_t len)
++{
++	uint32_t o = 7;
++	int rid = -1;
++	uint8_t t = 0;
++	const uint8_t *v = NULL, *meta = NULL, *smp = NULL;
++	uint16_t l = 0, sl = 0;
++
++	while (qm_next(d, len, &o, &t, &v, &l)) {
++		if (t == 0x01 && l >= 1) {
++			rid = v[0];
++		} else if (t == 0x02 && l >= 13) {
++			meta = v;
++		} else if (t == 0x03 && l >= 1) {
++			smp = v;
++			sl = l;
++		} else if (t != 0x10 && acc_odd_tlvs++ < 8) {
++			LOG("11: smgr report: TLV %#x, %u bytes (not decoded)", t, l);
++		}
++	}
++	int xi = rid >= 0 ? xs_by_rid(rid) : -1;
++	if (xi >= 0) {
++		xs_report((uint32_t)xi, meta, smp, sl);
++		return;
++	}
++	if (accel_sid < 0 || rid != accel_sid) {
++		if (acc_other_ids++ < 8) {
++			LOG("11: t=%u.%03u smgr report for id %d (ours %d), %u bytes: ignored", T, rid, accel_sid, len);
++		}
++		return;
++	}
++	acc_reports++;
++	acc_win_reports++;
++	if (smp == NULL) {
++		return;
++	}
++	uint32_t ts = meta != NULL ? ld32(meta + 5) : 0;
++	for (uint32_t i = 0; i < smp[0] && 1 + 16 * (i + 1) <= sl; i++) {
++		const uint8_t *s = smp + 1 + 16 * i;
++		int32_t r[3] = { (int32_t)ld32(s), (int32_t)ld32(s + 4), (int32_t)ld32(s + 8) };
++		accel_sample(r, ts, meta, s);
++	}
++}
++
++/* responses to our requests and the SMGR's indications, on port 0x4003 */
++static void
++smgr_rx(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
++{
++	uint8_t type = d[0];
++	uint16_t txn = ld16(d + 1), msg = ld16(d + 3), ql = ld16(d + 5);
++
++	if (7u + ql < len) {
++		len = 7u + ql;
++	}
++	if (type == QMI_IND && msg == SMGR_MSG_REPORT) {
++		smgr_report_rx(d, len);
++		return;
++	}
++	bool want = type == QMI_RESP && txn == smgr_wait_txn &&
++	    ((msg == SMGR_MSG_ALL_INFO && smgr_state == SM_WAIT_ALL) ||
++	    (msg == SMGR_MSG_ONE_INFO && smgr_state == SM_WAIT_ONE) ||
++	    (msg == SMGR_MSG_BUFFERING && (smgr_state == SM_WAIT_BUF || smgr_state == SM_WAIT_XBUF)));
++	if (!want) {
++		if (smgr_stray++ < 16) {
++			LOG("10: t=%u.%03u smgr: QMI type %u msg %#x txn %u from %u:%#x, %u bytes: not expected (state %u, txn %u)",
++			    T, type, msg, txn, node, port, len, smgr_state, smgr_wait_txn);
++		}
++		return;
++	}
++	if (msg == SMGR_MSG_ALL_INFO) {
++		smgr_all_rx(d, len);
++	} else if (msg == SMGR_MSG_ONE_INFO) {
++		smgr_one_rx(d, len);
++	} else {
++		smgr_buf_rx(d, len);
++	}
++}
++
++static void
++accel_stats(uint64_t now)
++{
++	if (now < acc_next_ms) {
++		return;
++	}
++	char m[24];
++	uint64_t sq = (uint64_t)((int64_t)acc_raw[0] * acc_raw[0]) + (uint64_t)((int64_t)acc_raw[1] * acc_raw[1]) +
++	    (uint64_t)((int64_t)acc_raw[2] * acc_raw[2]);
++	uint64_t mag = isqrt64(sq);
++	q16_fmt(m, sizeof(m), mag > 0x7FFFFFFFull ? 0x7FFFFFFF : (int32_t)mag, 3);
++	LOG("11: t=%u.%03u accel %d Hz: %u samples in %llu ms (%u reports), last iOS %d %d %d mg, |a| %s, raw %d %d %d; "
++	    "%u samples in %u reports in all%s", T, accel_hz, acc_win, now - acc_win_ms, acc_win_reports, acc_mg[0], acc_mg[1],
++	    acc_mg[2], m, acc_raw[0], acc_raw[1], acc_raw[2], acc_samples, acc_reports,
++	    acc_hid_missing != 0 ? " (no SweetHIDAccel to take them)" : "");
++	acc_win = 0;
++	acc_win_reports = 0;
++	acc_win_ms = now;
++	acc_next_ms = now + (now - acc_t0 < 10000 ? 1000 : 60000);
++}
++
++/* M4 and M5, a step per loop pass */
++static void
++smgr_poll(void)
++{
++	if (sens_level < 5 || smgr_s == NULL || smgr_node == 0xFFFFFFFFu || !glink_chan_up(QCHAN)) {
++		return;
++	}
++	uint64_t now = now_ms();
++	switch (smgr_state) {
++	case SM_IDLE:
++		/* the SMGR reads its registry first: 1 s after it appeared and 1 s without a group read */
++		if (now - smgr_up_ms >= 1000 && now - reg_last_ms >= 1000) {
++			smgr_ask_all();
++		}
++		break;
++	case SM_RETRY_ALL:
++		if (now >= smgr_next_ms) {
++			smgr_ask_all();
++		}
++		break;
++	case SM_WAIT_ALL:
++		if (now - smgr_sent_ms >= SMGR_WAIT_MS) {
++			LOG("10: t=%u.%03u smgr: no answer to ALL_SENSOR_INFO (txn %u) in %u ms", T, smgr_wait_txn, SMGR_WAIT_MS);
++			if (++smgr_tries < 5) {
++				smgr_state = SM_RETRY_ALL;
++				smgr_next_ms = now;
++			} else {
++				smgr_state = SM_DONE;
++				LOG("10: smgr: never answered; M4 stops");
++			}
++		}
++		break;
++	case SM_INFO:
++		if (smgr_cur < smgr_ns) {
++			smgr_ask_one(smgr_s[smgr_cur].id);
++		} else {
++			m4_summary();
++			smgr_state = sens_level >= 6 ? SM_PICK : SM_DONE;
++		}
++		break;
++	case SM_WAIT_ONE:
++		if (now - smgr_sent_ms >= SMGR_WAIT_MS) {
++			LOG("10: t=%u.%03u smgr id 0x%02x: no answer to SINGLE_SENSOR_INFO (txn %u) in %u ms", T,
++			    smgr_s[smgr_cur].id, smgr_wait_txn, SMGR_WAIT_MS);
++			smgr_cur++;
++			smgr_state = SM_INFO;
++		}
++		break;
++	case SM_PICK:
++		accel_start();
++		break;
++	case SM_WAIT_BUF:
++		if (now - smgr_sent_ms >= SMGR_WAIT_MS) {
++			LOG("11: t=%u.%03u smgr: no answer to BUFFERING (txn %u) in %u ms", T, smgr_wait_txn, SMGR_WAIT_MS);
++			if (++smgr_tries < 3) {
++				accel_buffering();
++			} else {
++				LOG("11: no accelerometer stream; M5 stops");
++				xs_next();
++			}
++		}
++		break;
++	case SM_WAIT_XBUF:
++		if (now - smgr_sent_ms >= SMGR_WAIT_MS) {
++			const struct xs_cfg *c = &xs_tab[xs_cur];
++			LOG("%u: t=%u.%03u smgr: no answer to the %s BUFFERING (txn %u) in %u ms", c->stage, T, c->name, smgr_wait_txn,
++			    SMGR_WAIT_MS);
++			if (++xs[xs_cur].tries < 3) {
++				xs_buffering(xs_cur);
++			} else {
++				xs[xs_cur].st = XS_OFF;
++				LOG("%u: no %s stream", c->stage, c->name);
++				xs_next();
++			}
++		}
++		break;
++	default:
++		break;
++	}
++	/* 0344: the rate lines of whatever streams, while the next stream is being asked for too */
++	if (acc_on) {
++		accel_stats(now);
++	}
++	xs_stats(now);
++}
++
++/* ---------------------------------------------------------------- M3: the loop (0340) */
++
++#define M3_WINDOW_MS            20000
++
++static void
++m3_summary(const char *when)
++{
++	char chans[160], smgr[64];
++	size_t cl = 0;
++	chans[0] = 0;
++	for (uint32_t i = 0; i < g_chans && cl + 40 < sizeof(chans); i++) {
++		struct chan *c = &g_ch[i];
++		cl += (size_t)snprintf(chans + cl, sizeof(chans) - cl, "%s%s(%s)", i != 0 ? " " : "", c->name,
++		    chan_up(c) ? "up" : c->remote_open ? "acked" : "down");
++	}
++	if (smgr_node != 0xFFFFFFFFu) {
++		snprintf(smgr, sizeof(smgr), "SMGR v%u inst %u at %u:%#x", smgr_word & 0xFF, smgr_word >> 8, smgr_node, smgr_port);
++	} else {
++		snprintf(smgr, sizeof(smgr), "no SMGR");
++	}
++	LOG("9: M3%s: dsps glink v%u features %#x (SLPI %#x)%s, chans %s, qrtr node %d v%u, servers %u (%s), "
++	    "sns_reg %u groups served, %u unknown (%u requests: %u ok, %u failed)", when, g_rver, g_features, g_rfeat,
++	    g_rver_seen ? "" : " (no VERSION seen)", g_chans != 0 ? chans : "none", q_hello_rx ? (int)q_node : -1, q_ver,
++	    q_nsrv, smgr, reg_served, reg_unknown, reg_reqs, reg_req_ok, reg_req_fail);
++	glink_summary();
++	for (uint32_t i = 0; i < q_nsrv; i++) {
++		LOG("8:  server svc %#x v%u inst %u node %u port %#x", q_srv[i].svc, q_srv[i].word & 0xFF, q_srv[i].word >> 8,
++		    q_srv[i].node, q_srv[i].port);
++	}
++	LOG("8:  qrtr: %u HELLO, %u BYE, %u lookups, %u pd-mapper requests, %u RESUME_TX, %u other", q_hellos, q_byes,
++	    q_lookups, q_pdreqs, q_resumes, q_other);
++}
++
++static void
++m3_run(int level)
++{
++	LOG("7: M3 (sagit_sensors=%d): GLINK on the dsps edge (APCS bit %u), QRTR, SNS_REG; t= is from AUTH_AND_RESET",
++	    level, SLPI_GLINK_BIT);
++	sens_level = level;
++	sn_step = "settings";
++	reg_load();
++	sn_step = "messages";
++	if (level >= 5) {
++		smgr_s = (struct smgr_sensor *)IOMallocZero(SMGR_MAX_SENSORS * sizeof(struct smgr_sensor));
++		LOG("10: M4 (sagit_sensors>=5): the SMGR census once SMGR is up and its registry reads are done%s%s",
++		    level >= 6 ? "; M5: the accelerometer stream" : "", smgr_s == NULL ? " (NO MEMORY: off)" : "");
++		xs_init();
++		if (level >= 6) {
++			amap_load();
++		}
++		if (level >= 7) {
++			m6_maps();
++		}
++		if (level >= 8) {
++			LOG("13: M7 (sagit_sensors>=8): proximity, ambient light and pressure streams after M6's");
++		}
++	}
++	if (!glink_init()) {
++		return;
++	}
++	glink_register(QCHAN, qrtr_rx);
++	uint32_t n = 0;
++	struct smp2p_hdr *in = (struct smp2p_hdr *)smem_part_get(slpi_part, slpi_cacheline, ITEM_SMP2P_IN, &n);
++	volatile uint32_t *slave = in != NULL ? smp2p_find(in, "slave-kernel") : NULL;
++	uint64_t start = now_ms(), last_status = start;
++	uint32_t last_sig = 0;
++	bool summary = false;
++	for (;;) {
++		bool busy = glink_poll();
++		qrtr_poll();
++		smgr_poll();
++		if (!summary && now_ms() - start >= M3_WINDOW_MS) {
++			summary = true;
++			m3_summary("");
++			LOG("9: t=%u.%03u the registry stays served, polled every 20 ms", T);
++		}
++		if (slave != NULL && (*slave & SLAVE_ERR_FATAL) != 0) {
++			sn_step = "STOPPED: SLPI fatal";
++			LOG("9: t=%u.%03u *** SLPI FATAL (slave-kernel %#x) ***", T, *slave);
++			crash_reason();
++			m3_summary(" (at the SLPI's fatal error)");
++			break;
++		}
++		if (g_dead && summary) {
++			LOG("9: t=%u.%03u GLINK is dead; the sensors thread ends", T);
++			break;
++		}
++		/* after the window: a status line each minute in which something happened */
++		if (summary && now_ms() - last_status >= 60000) {
++			last_status = now_ms();
++			uint32_t sig = g_rx_msgs + q_nsrv + reg_reqs + q_lookups + q_pdreqs;
++			if (sig != last_sig) {
++				last_sig = sig;
++				LOG("9: t=%u.%03u status: slave-kernel %#x, glink rx %u tx %u, servers %u%s, sns_reg %u served %u "
++				    "unknown (%u requests)", T, slave != NULL ? *slave : 0, g_rx_msgs, g_tx_msgs, q_nsrv,
++				    smgr_node != 0xFFFFFFFFu ? " (SMGR up)" : "", reg_served, reg_unknown, reg_reqs);
++			}
++		}
++		if (busy) {
++			IODelay(200);
++		} else {
++			/* 0341: 5 ms while the accelerometer streams (plan risk 11); 0344: or any other sensor */
++			IOSleep(!summary ? 2 : smgr_streaming() ? 5 : 20);
++		}
++	}
++}
++
++/* sagit_sensors=9, VM only: portrait 30 s, then every 20 s left, portrait, right, upright again; a darker room, a hand over the top */
++static void
++sim_run(void)
++{
++	static const struct { int x, y, z, lux; bool near; } pose[] = {
++		{ 0, -980, -200, 300, false }, { -980, 0, -200, 300, false }, { 0, -980, -200, 20, false }, { 980, 0, -200, 900, false },
++		{ 0, -980, -200, 300, true }, { 20, 10, -1000, 300, false },
++	};
++	sn_step = "simulated";
++	for (uint32_t n = 0;; n++) {
++		uint32_t t = n / 50, i = t < 30 ? 0 : 1 + (t - 30) / 20 % 5;
++		int noise = (int)(n * 7919 % 17) - 8;
++		acc_mg[0] = pose[i].x + noise;
++		acc_mg[1] = pose[i].y - noise;
++		acc_mg[2] = pose[i].z + noise / 2;
++		acc_samples++;
++		(void)sweet_hid_accel_sample(acc_mg[0], acc_mg[1], acc_mg[2]);
++		(void)sweet_hid_gyro_sample(noise * 20, -noise * 20, 0);
++		if (n % 10 == 0) {
++			(void)sweet_hid_als_sample(pose[i].lux);
++			(void)sweet_hid_prox_sample(pose[i].near);
++			(void)sweet_hid_pressure_sample(101 << 16);
++		}
++		IOSleep(20);
++	}
++}
++
++static int sn_level;
++
++static void
++sensors_thread(void *arg, wait_result_t)
++{
++	int level = (int)(intptr_t)arg;
++	/* after iOS's first pictures: whatever goes wrong here, the home screen is there first */
++	while (*(volatile uint64_t *)&sweet_fb_stat_swaps < 60) {
++		IOSleep(500);
++	}
++	if (level == 9) {
++		sim_run();
++	}
++	IOSleep(8000);
++	sn_step = "memory";
++	static const struct { uint64_t pa, size; } mine[] = { { SMEM_PA, SMEM_SIZE }, { SLPI_PA, SLPI_SIZE }, { POOL_PA, POOL_SIZE } };
++	for (unsigned i = 0; i < sizeof(mine) / sizeof(mine[0]); i++) {
++		for (uint64_t pa = mine[i].pa; pa < mine[i].pa + mine[i].size; pa += PAGE_SIZE) {
++			if (pmap_valid_page((ppnum_t)(pa >> PAGE_SHIFT))) {
++				LOG("refused: %#llx belongs to XNU", pa);
++				sn_step = "STOPPED: memory in use";
++				return;
++			}
++		}
++	}
++	sn_step = "firmware";
++	LOG("1: census (sagit_sensors=%d): nothing is written", level);
++	smem_census();
++	fw_census();
++	uint64_t r1 = 0;
++	uint64_t r = scm(SCM_FN(2, 7), 1, SLPI_PAS_ID, 0, 0, &r1);  /* PAS_IS_SUPPORTED */
++	LOG("3: TZ pas supported(%u) -> %lld/%llu", SLPI_PAS_ID, (long long)r, r1);
++	LOG("5: census done");
++	if (level < 3) {
++		sn_step = "looked only";
++		return;
++	}
++	sn_step = "SLPI start";
++	if (!slpi_boot()) {
++		LOG("7: M3 skipped: M2 did not bring the SLPI to READY");
++		sn_step = "STOPPED: SLPI did not start";
++		return;
++	}
++	if (level >= 4) {
++		m3_run(level);
++	}
++}
++
++/* For the strip (sweet_perf.c). False without sagit_sensors. */
++bool
++sagit_sensors_state(char *out, size_t size)
++{
++	if (sn_level < 2) {
++		return false;
++	}
++	if (acc_samples != 0) {
++		snprintf(out, size, "SENSORS %s, %u found | tilt %d %d %d, %u samples", sn_step, smgr_ns, acc_mg[0], acc_mg[1], acc_mg[2], acc_samples);
++	} else {
++		snprintf(out, size, "SENSORS %s | settings %s%s, %u asked | %u found", sn_step, reg_data != NULL ? "ok" : "-", sn_why, reg_reqs, smgr_ns);
++	}
++	return true;
++}
++
++void
++sagit_sensors_init(void)
++{
++	thread_t t;
++	(void)PE_parse_boot_argn("sagit_sensors", &sn_level, sizeof(sn_level));
++	if (sn_level < 2) {
++		return;
++	}
++	if (kernel_thread_start(sensors_thread, (void *)(intptr_t)sn_level, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/hid/SagitSensorHID.cpp b/iokit/Kernel/arm/hid/SagitSensorHID.cpp
+new file mode 100644
+index 0000000..18f2d88
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/SagitSensorHID.cpp
+@@ -0,0 +1,1613 @@
++/*
++ * SagitSensorHID.cpp: made by sensors-20261223/port.py from the ios-taimen project's SweetHID.cpp (MIT): how iOS sees the
++ * phone's motion, light, proximity and pressure sensors. SagitSensors.cpp feeds it. No service without sagit_sensors=N.
++ * Its own notes name iPhone X addresses; the usage pairs and event types are the same in the iPhone 8's iOS 16.7.
++ */
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSCollectionIterator.h>
++#include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
++
++#include "IOHIDEventService.h"
++#include "IOHIDEventServiceUserClient.h"
++#include "IOHIDEvent.h"
++#include "IOHIDKeys.h"
++#include "IOHIDPrivateKeys.h"
++#include "IOHIDUsageTables.h"
++
++extern "C" uint64_t mach_absolute_time(void);
++
++/*
++ * 0335 (docs/taimen-sensors-plan.md M0): the accelerometer locationd reads (CLAccelerometer, its
++ * orientation detector, then CoreMotion and backboardd's BKOrientationManager rotate the screen).
++ * Samples are in g (IOFixed): about (0, -1, 0) upright in portrait, z -1 lying face up. They stream
++ * while the event system asks for them (ReportInterval/BatchInterval in us, 0 = stop), at most
++ * 100 Hz, and copyEvent returns the last one.
++ */
++/*
++ * 0337: boot 172 streamed SweetHIDAccel's samples to the event system, but nothing rotated: locationd's
++ * own orientation detector also wants a gyro ("No gyro; not detecting orientation!"), and on a phone
++ * with a motion coprocessor the orientation arrives ready-made, as backboardd's HID system takes it
++ * (hidSystem:receivedUpdatedDeviceOrientation:). That is this service: a Device Orientation collection
++ * (Sensor page 0x20, usage 0x8A) whose events are kIOHIDEventTypeOrientation of type CMUsage carrying
++ * one of the AppleVendorMotion (0xff0c) usages 0x64 ambiguous, 0x65 portrait, 0x66 upside down,
++ * 0x67 landscape left, 0x68 landscape right, 0x69 face up, 0x6a face down (IOHIDFamily's
++ * HIDOrientationCoreMotion descriptor and its event-driver test).
++ */
++enum {
++	kOrientAmbiguous = 0x64, kOrientPortrait, kOrientUpsideDown, kOrientLandscapeLeft, kOrientLandscapeRight,
++	kOrientFaceUp, kOrientFaceDown,
++};
++
++class SweetHIDOrientation : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDOrientation);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void update(UInt32 usage);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Sensor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 0x8A; }    /* Orientation: Device Orientation */
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 5; }
++private:
++	IOHIDEvent *event();
++	volatile UInt32 fUsage;
++	UInt32 fSaid;
++};
++OSDefineMetaClassAndStructors(SweetHIDOrientation, IOHIDEventService);
++static SweetHIDOrientation *gSweetOrientation;
++
++/*
++ * sagit_sensors=N, 0 (off) by default; a lower N than 8 stops at that milestone, 9 is the VM's simulated phone.
++ */
++static int
++sensors_level(void)
++{
++	int level = 0;
++	(void)PE_parse_boot_argn("sagit_sensors", &level, sizeof(level));
++	return level;
++}
++
++bool
++SweetHIDOrientation::start(IOService *provider)
++{
++	if (sensors_level() < 1) {
++		return false;
++	}
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	fUsage = kOrientPortrait;
++	gSweetOrientation = this;
++	registerService();
++	IOLog("SAGIT SENSORS: SweetHIDOrientation up (0x20/0x8a, CMUsage orientation events), portrait\n");
++	return true;
++}
++
++/*
++ * 0342: a motion coprocessor's events carry the sample's sensor time in a child event: CoreLocation's
++ * sensorTimeFromHidChildEvent() (CLIoHidUtils.mm, in locationd and backboardd) reads it from the first
++ * child's payload ("length == sensorTimeSize"; "Event has no children" otherwise), and an orientation
++ * without it is "stale @ 0" and dropped (boot 182, seen through oslogd). The child is vendor-defined,
++ * page 0xff15 usage 2 ("Event has no timestamp" for any other pair, boot 183), with the 8-byte
++ * mach_absolute_time of the event itself; an orientation whose time isn't past the last one is stale.
++ */
++static void
++add_sensor_time(IOHIDEvent *e, uint64_t ts)
++{
++	IOHIDEvent *child = IOHIDEvent::vendorDefinedEvent(ts, 0xff15, 2, 0, (UInt8 *)&ts, sizeof(ts));
++	if (child) {
++		e->appendChild(child);
++		child->release();
++	}
++}
++
++IOHIDEvent *
++SweetHIDOrientation::event()
++{
++	uint64_t ts = mach_absolute_time();
++	IOHIDEvent *e = IOHIDEvent::orientationEvent(ts, kIOHIDOrientationTypeCMUsage);
++	if (e) {
++		e->setIntegerValue(kIOHIDEventFieldOrientationDeviceOrientationUsage, (SInt32)fUsage);
++		add_sensor_time(e, ts);
++	}
++	return e;
++}
++
++IOReturn
++SweetHIDOrientation::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	if (!d) {
++		return kIOReturnBadArgument;
++	}
++	if (fSaid < 16) {
++		fSaid++;
++		char keys[160] = "";
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
++		if (it) {
++			size_t n = 0;
++			for (OSString *k; (k = OSDynamicCast(OSString, it->getNextObject())) != NULL && n + 2 < sizeof(keys);) {
++				n += (size_t)snprintf(keys + n, sizeof(keys) - n, "%s%s", n ? " " : "", k->getCStringNoCopy());
++			}
++			it->release();
++		}
++		IOLog("SWEET HID: SweetHIDOrientation properties [%s]\n", keys);
++	}
++	return kIOReturnSuccess;
++}
++
++IOHIDEvent *
++SweetHIDOrientation::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	return type == kIOHIDEventTypeOrientation ? event() : NULL;
++}
++
++void
++SweetHIDOrientation::update(UInt32 usage)
++{
++	if (usage == fUsage) {
++		return;
++	}
++	fUsage = usage;
++	IOHIDEvent *e = event();
++	if (e) {
++		IOLog("SAGIT SENSORS: orientation now 0x%x (%u clients)\n", (unsigned)usage, _clients ? _clients->getCount() : 0);
++		dispatchEvent(e);
++		e->release();
++	}
++}
++
++/* the orientation of a still phone from gravity (milli-g): the largest axis, if it clearly leads */
++static UInt32
++orientation_of(int x, int y, int z)
++{
++	int ax = x < 0 ? -x : x, ay = y < 0 ? -y : y, az = z < 0 ? -z : z;
++	if (ax > ay + 200 && ax > az + 200) {
++		return x < 0 ? kOrientLandscapeLeft : kOrientLandscapeRight;
++	}
++	if (ay > ax + 200 && ay > az + 200) {
++		return y < 0 ? kOrientPortrait : kOrientUpsideDown;
++	}
++	if (az > ax + 200 && az > ay + 200) {
++		return z < 0 ? kOrientFaceUp : kOrientFaceDown;
++	}
++	return kOrientAmbiguous;
++}
++
++class SweetHIDAccel : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDAccel);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void sample(int mx, int my, int mz);
++	void realSample(int mx, int my, int mz);
++	void realFixed(IOFixed x, IOFixed y, IOFixed z);
++	/* 0350: the heading service reads the other sensors' latest samples */
++	void latestMg(int out[3]) { out[0] = fMg[0]; out[1] = fMg[1]; out[2] = fMg[2]; }
++	void latestFixed(IOFixed out[3]) { out[0] = fV[0]; out[1] = fV[1]; out[2] = fV[2]; }
++	bool flowing();
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0xff00; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 3; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 4; }
++	/* 0339: the gyro below shares the streaming; these say what it sends */
++	virtual IOHIDEvent *event();
++	virtual IOHIDEventType eventType() { return kIOHIDEventTypeAccelerometer; }
++	/* 0344: the services below that send the SLPI's samples only (no synthetic stand-in) say so here */
++	virtual int minLevel() { return 1; }                /* sagit_sensors */
++	virtual bool synthesizes() { return true; }         /* no real sample flowing: the timer sends event() */
++	virtual void stale() {}                             /* the real samples stopped */
++	virtual const char *describe() { return "synthetic: the control port's accel/orient"; }
++	static void tick(OSObject *owner, IOTimerEventSource *sender);
++	IOTimerEventSource *fTimer;
++	volatile int fMg[3];            /* the current sample, milli-g */
++	volatile IOFixed fV[3];         /* 0344: the subclasses' last real sample (gyro rad/s, compass uT) */
++	volatile UInt32 fIntervalUS;    /* 0: not streaming */
++	UInt32 fSent, fSaid;
++	volatile uint64_t fRealAt;      /* 0341: mach time of the last real sensor sample (0: synthetic only) */
++	UInt32 fCandidate, fSteady;     /* 0341: the orientation the real samples settle on */
++};
++OSDefineMetaClassAndStructors(SweetHIDAccel, IOHIDEventService);
++static SweetHIDAccel *gSweetAccel;
++static SweetHIDAccel *gSweetGyro, *gSweetCompass;       /* 0344 */
++static SweetHIDAccel *gSweetPressure;                   /* 0345 */
++static SweetHIDAccel *gSweetHeading;                    /* 0350 */
++
++bool
++SweetHIDAccel::start(IOService *provider)
++{
++	if (sensors_level() < minLevel()) {
++		return false;   /* no service: locationd sees no accelerometer, as before */
++	}
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	fMg[0] = 0;
++	fMg[1] = -1000;
++	fMg[2] = 0;
++	fTimer = IOTimerEventSource::timerEventSource(this, &SweetHIDAccel::tick);
++	if (!fTimer || _hidWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
++		return false;
++	}
++	if (eventType() == kIOHIDEventTypeAccelerometer) {
++		gSweetAccel = this;
++	} else if (eventType() == kIOHIDEventTypeGyro) {
++		gSweetGyro = this;
++	} else if (eventType() == kIOHIDEventTypeCompass) {
++		gSweetCompass = this;
++	} else if (eventType() == kIOHIDEventTypeAtmosphericPressure) {
++		gSweetPressure = this;
++	} else if (eventType() == kIOHIDEventTypeVendorDefined && getPrimaryUsage() == 8) {
++		gSweetHeading = this;           /* 0355: the device-motion services (usages 4 and 5) keep their own */
++	}
++	registerService();
++	IOLog("SAGIT SENSORS: %s up (%#x/%u, %s)\n", getName(), (unsigned)getPrimaryUsagePage(), (unsigned)getPrimaryUsage(),
++	    describe());
++	return true;
++}
++
++IOHIDEvent *
++SweetHIDAccel::event()
++{
++	uint64_t ts = mach_absolute_time();
++	IOHIDEvent *e = IOHIDEvent::accelerometerEvent(ts, (IOFixed)(((int64_t)fMg[0] << 16) / 1000),
++	    (IOFixed)(((int64_t)fMg[1] << 16) / 1000), (IOFixed)(((int64_t)fMg[2] << 16) / 1000));
++	if (e) {
++		add_sensor_time(e, ts);
++	}
++	return e;
++}
++
++void
++SweetHIDAccel::tick(OSObject *owner, IOTimerEventSource *sender)
++{
++	SweetHIDAccel *me = (SweetHIDAccel *)owner;
++	UInt32 us = me->fIntervalUS;
++	if (us == 0) {
++		return;
++	}
++	/* 0341: while a real sensor delivers (realSample), its samples are the stream */
++	uint64_t stale;
++	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &stale);
++	if (me->fRealAt != 0 && mach_absolute_time() - me->fRealAt < stale) {
++		sender->setTimeoutUS(us);
++		return;
++	}
++	/* 0344: a compass sends real samples only; a gyro whose real rates stopped goes still again */
++	if (!me->synthesizes()) {
++		sender->setTimeoutUS(us);
++		return;
++	}
++	if (me->fRealAt != 0) {
++		me->stale();
++	}
++	IOHIDEvent *e = me->event();
++	if (e) {
++		me->dispatchEvent(e);
++		e->release();
++		me->fSent++;
++	}
++	sender->setTimeoutUS(us);
++}
++
++IOReturn
++SweetHIDAccel::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	if (!d) {
++		return kIOReturnBadArgument;
++	}
++	OSNumber *ri = OSDynamicCast(OSNumber, d->getObject(kIOHIDReportIntervalKey));
++	OSNumber *bi = OSDynamicCast(OSNumber, d->getObject("BatchInterval"));
++	if (fSaid < 24) {
++		fSaid++;
++		char keys[160] = "";
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
++		if (it) {
++			size_t n = 0;
++			for (OSString *k; (k = OSDynamicCast(OSString, it->getNextObject())) != NULL && n + 2 < sizeof(keys);) {
++				n += (size_t)snprintf(keys + n, sizeof(keys) - n, "%s%s", n ? " " : "", k->getCStringNoCopy());
++			}
++			it->release();
++		}
++		IOLog("SWEET HID: %s properties [%s]: ReportInterval %lld, BatchInterval %lld (%u samples sent)\n",
++		    getName(), keys, ri ? (long long)ri->unsigned64BitValue() : -1LL, bi ? (long long)bi->unsigned64BitValue() : -1LL, fSent);
++	}
++	if (ri || bi) {
++		UInt64 us = ri ? ri->unsigned64BitValue() : bi->unsigned64BitValue();
++		if (ri && bi && bi->unsigned64BitValue() > us) {
++			us = bi->unsigned64BitValue();
++		}
++		UInt32 was = fIntervalUS;
++		fIntervalUS = us == 0 ? 0 : (UInt32)(us < 10000 ? 10000 : us > 1000000 ? 1000000 : us);
++		if (ri) {
++			setProperty(kIOHIDReportIntervalKey, ri->unsigned64BitValue(), 32);
++		}
++		if (fIntervalUS && !was) {
++			fTimer->setTimeoutUS(fIntervalUS);
++		} else if (!fIntervalUS) {
++			fTimer->cancelTimeout();
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++IOHIDEvent *
++SweetHIDAccel::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	return type == eventType() && (synthesizes() || fRealAt != 0) ? event() : NULL;
++}
++
++/*
++ * 0339: a gyro that never turns: zero rad/s, streamed as the accelerometer streams (its ReportInterval).
++ * 0344: the SLPI's rates (TaimenSensors.cpp M6, IOFixed rad/s: locationd's CLGyro copies the event's
++ * x, y, z into CoreMotion's rotation rate, rad/s) while they flow, still again 100 ms after they stop.
++ */
++class SweetHIDGyro : public SweetHIDAccel {
++	OSDeclareDefaultStructors(SweetHIDGyro);
++protected:
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 9; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 6; }
++	virtual IOHIDEvent *event() APPLE_KEXT_OVERRIDE
++	{
++		uint64_t ts = mach_absolute_time();
++		IOHIDEvent *e = IOHIDEvent::gyroEvent(ts, fV[0], fV[1], fV[2]);
++		if (e) {
++			add_sensor_time(e, ts);
++		}
++		return e;
++	}
++	virtual IOHIDEventType eventType() APPLE_KEXT_OVERRIDE { return kIOHIDEventTypeGyro; }
++	virtual void stale() APPLE_KEXT_OVERRIDE
++	{
++		fV[0] = 0;
++		fV[1] = 0;
++		fV[2] = 0;
++	}
++};
++OSDefineMetaClassAndStructors(SweetHIDGyro, SweetHIDAccel);
++
++/*
++ * 0344: the magnetometer, as locationd's CLMagnetometer opens it: usage pair {0xff00, 0xa} (the pair it
++ * builds its CLIoHidInterface device from, locationd 0x10073b4bc), kIOHIDEventTypeCompass events whose
++ * x, y, z it copies into CoreMotion's magnetic field (microtesla, IOFixed here). Real samples only
++ * (TaimenSensors.cpp M6), so sagit_sensors>=7; none while none flow.
++ */
++class SweetHIDCompass : public SweetHIDAccel {
++	OSDeclareDefaultStructors(SweetHIDCompass);
++protected:
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 0xa; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 7; }
++	virtual IOHIDEvent *event() APPLE_KEXT_OVERRIDE
++	{
++		uint64_t ts = mach_absolute_time();
++		IOHIDEvent *e = IOHIDEvent::compassEvent(ts, fV[0], fV[1], fV[2]);
++		if (e) {
++			add_sensor_time(e, ts);
++		}
++		return e;
++	}
++	virtual IOHIDEventType eventType() APPLE_KEXT_OVERRIDE { return kIOHIDEventTypeCompass; }
++	virtual int minLevel() APPLE_KEXT_OVERRIDE { return 7; }
++	virtual bool synthesizes() APPLE_KEXT_OVERRIDE { return false; }
++	virtual const char *describe() APPLE_KEXT_OVERRIDE { return "the SLPI's magnetometer, microtesla"; }
++};
++OSDefineMetaClassAndStructors(SweetHIDCompass, SweetHIDAccel);
++
++/* 0350: a real sample within the last 200 ms */
++bool
++SweetHIDAccel::flowing()
++{
++	uint64_t window;
++	nanoseconds_to_absolutetime(200 * NSEC_PER_MSEC, &window);
++	return fRealAt != 0 && mach_absolute_time() - fRealAt < window;
++}
++
++/* 0350: IEEE 754 single of the fixed-point value v / 2^frac (truncated): the kernel has no floating point */
++static uint32_t
++f32_bits(int64_t v, int frac)
++{
++	if (v == 0) {
++		return 0;
++	}
++	uint32_t sign = v < 0 ? 0x80000000u : 0;
++	uint64_t a = v < 0 ? (uint64_t)-v : (uint64_t)v;
++	int p = 63 - __builtin_clzll(a);
++	int exp = p - frac + 127;
++	if (exp <= 0) {
++		return sign;
++	}
++	uint64_t m = p > 23 ? a >> (p - 23) : a << (23 - p);
++	return sign | ((uint32_t)exp << 23) | ((uint32_t)m & 0x7fffffu);
++}
++
++static uint64_t
++hid_isqrt(uint64_t v)
++{
++	uint64_t r = 0, b = 1ULL << 62;
++	while (b > v) {
++		b >>= 2;
++	}
++	while (b != 0) {
++		if (v >= r + b) {
++			v -= r + b;
++			r = (r >> 1) + b;
++		} else {
++			r >>= 1;
++		}
++		b >>= 2;
++	}
++	return r;
++}
++
++static int64_t
++abs64(int64_t v)
++{
++	return v < 0 ? -v : v;
++}
++
++/* 0350: v as a unit vector in Q14; false for a zero vector */
++static bool
++unit14(const int64_t v[3], int32_t out[3])
++{
++	int64_t w[3] = {v[0], v[1], v[2]};
++	while (abs64(w[0]) >= (1LL << 24) || abs64(w[1]) >= (1LL << 24) || abs64(w[2]) >= (1LL << 24)) {
++		w[0] /= 2;
++		w[1] /= 2;
++		w[2] /= 2;
++	}
++	uint64_t len = hid_isqrt((uint64_t)(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]));
++	if (len == 0) {
++		return false;
++	}
++	for (int i = 0; i < 3; i++) {
++		out[i] = (int32_t)(w[i] * 16384 / (int64_t)len);
++	}
++	return true;
++}
++
++/* 0350: atan2(y, x) in hundredths of a degree, -18000..18000 (atan r ~ 45 r + 15.64 r (1 - r) degrees, 0.2 degree off at most) */
++static int32_t
++atan2_cdeg(int64_t y, int64_t x)
++{
++	uint64_t ax = (uint64_t)abs64(x), ay = (uint64_t)abs64(y);
++	if (ax == 0 && ay == 0) {
++		return 0;
++	}
++	bool steep = ay > ax;
++	uint64_t r = steep ? (ax << 16) / ay : (ay << 16) / ax;
++	int32_t a = (int32_t)((4500 * r + 1564 * ((r * (65536 - r)) >> 16)) >> 16);
++	if (steep) {
++		a = 9000 - a;
++	}
++	if (x < 0) {
++		a = 18000 - a;
++	}
++	return y < 0 ? -a : a;
++}
++
++/* 0350: the unit quaternion (Q14 x, y, z, w) of the rotation matrix whose rows are r[0..2] (Q14) */
++static void
++quat14(const int32_t r[3][3], int32_t q[4])
++{
++	int64_t t = (int64_t)r[0][0] + r[1][1] + r[2][2], s;
++	if (t > 0) {
++		s = 2 * (int64_t)hid_isqrt((uint64_t)(16384 + t) * 16384);
++		if (s == 0) {
++			goto identity;
++		}
++		q[3] = (int32_t)(s / 4);
++		q[0] = (int32_t)(((int64_t)r[2][1] - r[1][2]) * 16384 / s);
++		q[1] = (int32_t)(((int64_t)r[0][2] - r[2][0]) * 16384 / s);
++		q[2] = (int32_t)(((int64_t)r[1][0] - r[0][1]) * 16384 / s);
++	} else if (r[0][0] > r[1][1] && r[0][0] > r[2][2]) {
++		s = 2 * (int64_t)hid_isqrt((uint64_t)(16384 + (int64_t)r[0][0] - r[1][1] - r[2][2]) * 16384);
++		if (s == 0) {
++			goto identity;
++		}
++		q[3] = (int32_t)(((int64_t)r[2][1] - r[1][2]) * 16384 / s);
++		q[0] = (int32_t)(s / 4);
++		q[1] = (int32_t)(((int64_t)r[0][1] + r[1][0]) * 16384 / s);
++		q[2] = (int32_t)(((int64_t)r[0][2] + r[2][0]) * 16384 / s);
++	} else if (r[1][1] > r[2][2]) {
++		s = 2 * (int64_t)hid_isqrt((uint64_t)(16384 + (int64_t)r[1][1] - r[0][0] - r[2][2]) * 16384);
++		if (s == 0) {
++			goto identity;
++		}
++		q[3] = (int32_t)(((int64_t)r[0][2] - r[2][0]) * 16384 / s);
++		q[0] = (int32_t)(((int64_t)r[0][1] + r[1][0]) * 16384 / s);
++		q[1] = (int32_t)(s / 4);
++		q[2] = (int32_t)(((int64_t)r[1][2] + r[2][1]) * 16384 / s);
++	} else {
++		s = 2 * (int64_t)hid_isqrt((uint64_t)(16384 + (int64_t)r[2][2] - r[0][0] - r[1][1]) * 16384);
++		if (s == 0) {
++			goto identity;
++		}
++		q[3] = (int32_t)(((int64_t)r[1][0] - r[0][1]) * 16384 / s);
++		q[0] = (int32_t)(((int64_t)r[0][2] + r[2][0]) * 16384 / s);
++		q[1] = (int32_t)(((int64_t)r[1][2] + r[2][1]) * 16384 / s);
++		q[2] = (int32_t)(s / 4);
++	}
++	return;
++identity:
++	q[0] = q[1] = q[2] = 0;
++	q[3] = 16384;
++}
++
++static void
++put32(uint8_t *p, uint32_t v)
++{
++	memcpy(p, &v, sizeof(v));
++}
++
++/*
++ * 0355: the magnetometer's hard-iron bias, shared by the heading and device motion: the middle of each
++ * axis's range once every axis has spanned 40 uT (the phone turned around). 0350 tracked it inside the
++ * heading's report, so only while locationd streamed; now every sample counts (sweet_hid_compass_sample).
++ */
++static IOFixed gMagMin[3], gMagMax[3];
++static bool gMagSeen;
++
++static void
++mag_track(const IOFixed m[3])
++{
++	for (int i = 0; i < 3; i++) {
++		if (!gMagSeen || m[i] < gMagMin[i]) {
++			gMagMin[i] = m[i];
++		}
++		if (!gMagSeen || m[i] > gMagMax[i]) {
++			gMagMax[i] = m[i];
++		}
++	}
++	gMagSeen = true;
++}
++
++/* 0355: the bias (zero until calibrated); true once calibrated */
++static bool
++mag_bias(IOFixed b[3])
++{
++	bool calibrated = gMagSeen;
++	for (int i = 0; i < 3; i++) {
++		calibrated = calibrated && gMagMax[i] - gMagMin[i] >= (40 << 16);
++	}
++	for (int i = 0; i < 3; i++) {
++		b[i] = calibrated ? gMagMin[i] + (gMagMax[i] - gMagMin[i]) / 2 : 0;
++	}
++	return calibrated;
++}
++
++/*
++ * 0355 (0350's, factored out): the reference axes in device coordinates, Q14, from up (-accel) and a field
++ * (or any vector off the vertical): E = f x up (east), N = up x E (north, the field's horizontal part),
++ * W = U x N (west). The rows N, W, U make the rotation device -> North/West/Up. False when degenerate.
++ */
++static bool
++measured_frame(const int64_t up[3], const int64_t f[3], int32_t N[3], int32_t W[3], int32_t U[3], int32_t E[3])
++{
++	int64_t e[3], n[3];
++	e[0] = f[1] * up[2] - f[2] * up[1];
++	e[1] = f[2] * up[0] - f[0] * up[2];
++	e[2] = f[0] * up[1] - f[1] * up[0];
++	n[0] = up[1] * e[2] - up[2] * e[1];
++	n[1] = up[2] * e[0] - up[0] * e[2];
++	n[2] = up[0] * e[1] - up[1] * e[0];
++	if (!unit14(e, E) || !unit14(n, N) || !unit14(up, U)) {
++		return false;
++	}
++	W[0] = (int32_t)(((int64_t)U[1] * N[2] - (int64_t)U[2] * N[1]) / 16384);
++	W[1] = (int32_t)(((int64_t)U[2] * N[0] - (int64_t)U[0] * N[2]) / 16384);
++	W[2] = (int32_t)(((int64_t)U[0] * N[1] - (int64_t)U[1] * N[0]) / 16384);
++	return true;
++}
++
++/* 0355 (0350's): the heading in hundredths of a degree, 0..35999: the bearing of the top (+y) held within
++ * 60 degrees of flat, of the back (-z) when upright */
++static int32_t
++heading_cdeg(const int32_t N[3], const int32_t E[3], const int32_t U[3], bool *flatp)
++{
++	bool flat = 2 * abs64(U[2]) > 16384;
++	int32_t h = flat ? atan2_cdeg(E[1], N[1]) : atan2_cdeg(-(int64_t)E[2], -(int64_t)N[2]);
++	if (h < 0) {
++		h += 36000;
++	}
++	if (flatp) {
++		*flatp = flat;
++	}
++	return h;
++}
++
++/*
++ * 0350: the compass heading. The iPhone X's locationd takes its heading ready-made, as the AOP computes it:
++ * CLCompass7 (picked by CLPlatformInfo::motionCaps bits 4/5 alone, factory at locationd 0x1006e42c8, so
++ * CLCompass6 with its AKM calibrator on the raw magnetometer is out of reach) opens usage pair {0xff0c, 8},
++ * sets its ReportInterval (20000 us) and reads vendor-defined events whose payload is an 88-byte
++ * CMDeviceMotionReport of type 2, Compass (parsed at 0x1002152fc; dropped unless flags bit 8, initialized,
++ * is set; the heading passed straight through, onDeviceMotionServiceIohidEvent 0x1006bd9cc):
++ *   0 u8 type 2, 1 s8 calibration level, 2 u16 flags, 4 u64 0, 12 f32 -1, 16 f32[3] uncalibrated field uT,
++ *   28 f32[4] attitude x y z w (device to North/West/Up), 44 f32[3] rotation rate rad/s, 56 f32[3] user
++ *   acceleration, 68 f32 magnetic heading degrees, 72 f32 accuracy degrees, 76 f32[3] bias uT.
++ * Built here at each of the SLPI's magnetometer samples (sweet_hid_compass_sample) while locationd streams:
++ * up = -accel, east = field x up, north = up x east; the heading is the bearing of the phone's top (+y)
++ * held within 60 degrees of flat, of its back (-z) when upright. The hard-iron bias is the middle of each
++ * axis's range once every axis has spanned 40 uT (the phone turned around). Integer math, the floats
++ * assembled bit by bit. Boot 188: "Compass for AOP started", then {65292, 8} "not ready" and no heading.
++ */
++class SweetHIDHeading : public SweetHIDAccel {
++	OSDeclareDefaultStructors(SweetHIDHeading);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0xff0c; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 8; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 11; }
++	virtual IOHIDEvent *event() APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEventType eventType() APPLE_KEXT_OVERRIDE { return kIOHIDEventTypeVendorDefined; }
++	virtual int minLevel() APPLE_KEXT_OVERRIDE { return 7; }
++	virtual bool synthesizes() APPLE_KEXT_OVERRIDE { return false; }
++	virtual const char *describe() APPLE_KEXT_OVERRIDE
++	{
++		return "the heading from the SLPI's magnetometer and accelerometer, CMDeviceMotionReport type 2";
++	}
++	UInt32 fReports, fLogged;
++	uint64_t fLoggedAt;
++};
++OSDefineMetaClassAndStructors(SweetHIDHeading, SweetHIDAccel);
++
++IOHIDEvent *
++SweetHIDHeading::event()
++{
++	if (!gSweetAccel || !gSweetAccel->flowing()) {
++		return NULL;
++	}
++	int a[3];
++	IOFixed m[3], g[3] = {0, 0, 0}, b[3] = {0, 0, 0};
++	gSweetAccel->latestMg(a);
++	latestFixed(m);
++	if (gSweetGyro && gSweetGyro->flowing()) {
++		gSweetGyro->latestFixed(g);
++	}
++	bool calibrated = mag_bias(b);  /* 0355: tracked at every sample (sweet_hid_compass_sample) */
++	int64_t f[3], up[3];
++	for (int i = 0; i < 3; i++) {
++		f[i] = ((int64_t)m[i] - b[i]) / 64;     /* uT in Q10 */
++		up[i] = -a[i];                          /* mg */
++	}
++	int32_t E[3], N[3], U[3], W[3];
++	if (!measured_frame(up, f, N, W, U, E)) {
++		return NULL;
++	}
++	bool flat;
++	int32_t h = heading_cdeg(N, E, U, &flat);
++	const int32_t r[3][3] = {{N[0], N[1], N[2]}, {W[0], W[1], W[2]}, {U[0], U[1], U[2]}};
++	int32_t q[4];
++	quat14(r, q);
++
++	uint8_t rep[88];
++	bzero(rep, sizeof(rep));
++	rep[0] = 2;                     /* Compass */
++	rep[1] = 3;                     /* calibration level (2 and up: calibrated) */
++	rep[2] = 0x00;                  /* flags 0x0100: initialized */
++	rep[3] = 0x01;
++	put32(rep + 12, f32_bits(-1, 0));
++	for (int i = 0; i < 3; i++) {
++		put32(rep + 16 + 4 * i, f32_bits(m[i], 16));
++		put32(rep + 44 + 4 * i, f32_bits(g[i], 16));
++		put32(rep + 76 + 4 * i, f32_bits(b[i], 16));
++	}
++	for (int i = 0; i < 4; i++) {
++		put32(rep + 28 + 4 * i, f32_bits(q[i], 14));
++	}
++	put32(rep + 68, f32_bits((int64_t)h * 256 / 100, 8));
++	put32(rep + 72, f32_bits(calibrated ? 15 : 30, 0));
++	uint64_t ts = mach_absolute_time();
++	IOHIDEvent *ev = IOHIDEvent::vendorDefinedEvent(ts, 0xff0c, 8, 0, rep, sizeof(rep));
++	fReports++;
++	uint64_t minute;
++	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
++	if (fLogged < 3 || ts - fLoggedAt > minute) {
++		fLogged++;
++		fLoggedAt = ts;
++		IOLog("SAGIT SENSORS: heading %d.%02d deg (%s), field %d %d %d uT, bias %d %d %d uT (%s), up %d %d %d mg, "
++		    "q %d %d %d %d /16384, report %u\n", h / 100, h % 100, flat ? "flat: the top" : "upright: the back",
++		    (int)(m[0] / 65536), (int)(m[1] / 65536), (int)(m[2] / 65536), (int)(b[0] / 65536), (int)(b[1] / 65536),
++		    (int)(b[2] / 65536), calibrated ? "calibrated" : "not yet: turn the phone around", (int)up[0], (int)up[1],
++		    (int)up[2], q[0], q[1], q[2], q[3], fReports);
++	}
++	return ev;
++}
++
++/*
++ * 0355: device motion, as the iPhone X's motion coprocessor serves it. CoreMotion runs the fusion client
++ * inside each app (boot 196: Compass[282] "Starting device motion, mode=0xf ... Starting device motion
++ * service 2", then "Service for device with usage pair {65292, 4} is not ready" for good). The same code
++ * (CoreLocation/Shared/Motion/DeviceMotion) is in locationd, where these addresses are:
++ * - CLDeviceMotion::start (0x100d05400) picks per mode, by CLPlatformInfo::motionCaps (D22's mask has bits
++ *   3, 4, 5 and 7): 9-axis modes 7/0xf/0x8f (xArbitraryCorrected, xMagneticNorth, xTrueNorth) ->
++ *   CLSensorFusionService9AxisSPU (bit 4), usage pair {0xff0c, 4}; 6-axis modes 3/0x43 (xArbitraryZVertical)
++ *   -> CLSensorFusionService6AxisSPU (bit 3), {0xff0c, 5}; gyro-only mode 2 -> 3AxisSPU (bit 7), {0xff0c, 7}
++ *   (also CLSPU's command channel, so not served here); 0x22 (the parallax) runs on the raw gyro.
++ * - CLSensorFusionServiceSPU::start (0x10017adac) sets ReportInterval (us; 16667 from the Compass app) and
++ *   takes every event in 0x10017b20c -> populateDeviceMotion (0x10017b370): IOHIDEventGetVendorDefinedData,
++ *   timestamp = the event's; the payload, memcpy'd only when its length matches its type (0x1002152fc), is
++ *   type 2 (88 bytes: the Compass layout of 0350, read as attitude + rate + user acceleration + field - bias +
++ *   heading + accuracy, mode 0xf), type 3 (52 bytes, mode 3) or type 4 (52 bytes, mode 2):
++ *     0 u8 type, 1 u16 flags, 3 u8 -, 4 u64 0, 12 f32[4] attitude x y z w, 28 f32[3] rotation rate rad/s,
++ *     40 f32[3] user acceleration g.
++ *   Flags as 0350's: bit 8 initialized, 2 gravity correction, 3 yaw correction, 4 bias estimation; the level
++ *   byte (type 2) becomes CMMagneticFieldCalibrationAccuracy (-1..2). The service's "fast path" (an extra
++ *   user client for polling) may fail: it then serves the last event's sample (0x10017b290).
++ * - CLDeviceMotion (0x100d05c74) hands service 2's samples to the 9-axis, north and (with a declination)
++ *   true-north clients, service 1's to the 6-axis ones. The attitude is device -> reference: R(q)'s rows are
++ *   the reference axes (North/X, West/Y, Up/Z) in device coordinates, gravity = -row 2.
++ * locationd's CLDeviceMotionControl "Configure failed" (a 4-byte command {2, alwaysOn, gyroController,
++ * visualLocalization} through CLSPUHIDDriverInterface: IOCreatePlugInInterfaceForService type
++ * 3BC5CC87-845E-48AB-A9C2-9436001BA68A, the AppleSPU user-client plugin) is not needed for any of this.
++ *
++ * Here: a complementary (Mahony) filter in integer math at each of the SLPI's gyro samples (50 Hz):
++ * q' = q + q (x) (0, (w + k e) dt / 2), renormalized, with e = measured up x estimated up (accelerometer
++ * within 0.8..1.2 g; k = 1/s, 4/s past 15 degrees off) plus, for 9 axes, the vertical part of measured north
++ * x estimated north (the field's horizontal part, hard-iron bias removed, 15..100 uT). The gyro bias is
++ * learned while the phone is still. Two attitudes: 9-axis (always running, yaw on magnetic north) and
++ * 6-axis (gyro and accelerometer only, its yaw restarted at 0 when a client starts it). Each service sends
++ * one report per gyro sample while streamed, at most one per 3/4 of its ReportInterval. A gyro check logs,
++ * per axis, how the gyro's rotation agrees with the accelerometer's and field's frames (100: it agrees,
++ * -100: that axis is flipped; taimengyromap= fixes the map). sagit_sensors>=7.
++ */
++static struct {
++	volatile int32_t q9[4], q6[4];  /* attitude x y z w, Q30, device -> reference */
++	volatile bool init9, init6, reset6;
++	volatile bool yaw9;             /* the last 9-axis step had a usable field */
++	volatile IOFixed w[3];          /* the last rotation rate, bias removed, rad/s */
++	IOFixed bias[3];                /* the gyro's bias, rad/s */
++	UInt32 still;                   /* samples the bias learned from */
++	int lastA[3];                   /* the accelerometer at the last step, mg */
++	uint64_t at;                    /* mach time of the last gyro sample */
++	int64_t turn[3];                /* the gyro check: the gyro's rotation since the last field sample, Q16 rad */
++	int64_t chkS[3], chkG[3];
++	UInt32 chkN;
++	int32_t prev[3][3];             /* the last measured frame, rows N W U, Q14 */
++	bool prevOK;
++} gMotion;
++
++/* 0355: the rows of R(q) (q Q30 x y z w), Q30: the reference axes North/X, West/Y, Up/Z in device coordinates */
++static void
++quat_rows(const int32_t q[4], int64_t r[3][3])
++{
++	int64_t x = q[0], y = q[1], z = q[2], w = q[3];
++#define M30(a, b) (((a) * (b)) >> 30)
++	r[0][0] = (1LL << 30) - 2 * (M30(y, y) + M30(z, z));
++	r[0][1] = 2 * (M30(x, y) - M30(z, w));
++	r[0][2] = 2 * (M30(x, z) + M30(y, w));
++	r[1][0] = 2 * (M30(x, y) + M30(z, w));
++	r[1][1] = (1LL << 30) - 2 * (M30(x, x) + M30(z, z));
++	r[1][2] = 2 * (M30(y, z) - M30(x, w));
++	r[2][0] = 2 * (M30(x, z) - M30(y, w));
++	r[2][1] = 2 * (M30(y, z) + M30(x, w));
++	r[2][2] = (1LL << 30) - 2 * (M30(x, x) + M30(y, y));
++#undef M30
++}
++
++/* 0355: q = v / |v| (Q30); false for a zero vector */
++static bool
++quat_norm30(const int64_t v[4], volatile int32_t q[4])
++{
++	uint64_t n2 = 0;
++	for (int i = 0; i < 4; i++) {
++		n2 += (uint64_t)(v[i] * v[i]);
++	}
++	int64_t n = (int64_t)hid_isqrt(n2);
++	if (n == 0) {
++		return false;
++	}
++	for (int i = 0; i < 4; i++) {
++		q[i] = (int32_t)(v[i] * (1LL << 30) / n);
++	}
++	return true;
++}
++
++/* 0355: an attitude straight from up (mg) and a field (Q10 uT), or with none, yaw 0 on the device's x (y if x is vertical) */
++static bool
++motion_init(volatile int32_t q[4], const int64_t up[3], const int64_t *f)
++{
++	int64_t axis[3] = {1024, 0, 0};
++	if (f == NULL) {
++		uint64_t len = hid_isqrt((uint64_t)(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]));
++		if (10 * (uint64_t)abs64(up[0]) > 9 * len) {
++			axis[0] = 0;
++			axis[1] = 1024;
++		}
++		f = axis;
++	}
++	int32_t N[3], W[3], U[3], E[3], q14[4];
++	if (!measured_frame(up, f, N, W, U, E)) {
++		return false;
++	}
++	const int32_t r[3][3] = {{N[0], N[1], N[2]}, {W[0], W[1], W[2]}, {U[0], U[1], U[2]}};
++	quat14(r, q14);
++	const int64_t v[4] = {(int64_t)q14[0] * 65536, (int64_t)q14[1] * 65536, (int64_t)q14[2] * 65536, (int64_t)q14[3] * 65536};
++	return quat_norm30(v, q);
++}
++
++/*
++ * 0355: one filter step: w the rotation rate (rad/s, Q16), Um the measured up (Q14) or NULL, f the field
++ * (Q10 uT, bias removed) or NULL; true when the field corrected the yaw.
++ */
++static bool
++motion_step(volatile int32_t q[4], const IOFixed w[3], uint32_t dt_us, const int32_t *Um, const int64_t *f)
++{
++	const int32_t qq[4] = {q[0], q[1], q[2], q[3]};
++	int64_t r[3][3];
++	quat_rows(qq, r);
++	int64_t N[3], U[3], c[3] = {0, 0, 0};   /* Q14; the correction, rad/s Q16 */
++	for (int i = 0; i < 3; i++) {
++		N[i] = r[0][i] >> 16;
++		U[i] = r[2][i] >> 16;
++	}
++	if (Um != NULL) {
++		int64_t e[3] = {(Um[1] * U[2] - Um[2] * U[1]) >> 14, (Um[2] * U[0] - Um[0] * U[2]) >> 14,
++			        (Um[0] * U[1] - Um[1] * U[0]) >> 14};
++		if (Um[0] * U[0] + Um[1] * U[1] + Um[2] * U[2] < 0) {
++			/* 0356: more than 90 degrees off, the cross product shrinks (to 0 at 180): turn at the full rate */
++			int32_t eu[3] = {0, 0, 0};
++			const int64_t px[3] = {0, Um[2], -Um[1]}, py[3] = {-Um[2], 0, Um[0]};   /* Um x x, Um x y */
++			if (unit14(e, eu) || unit14(px, eu) || unit14(py, eu)) {
++				for (int i = 0; i < 3; i++) {
++					e[i] = eu[i];
++				}
++			}
++		}
++		int64_t k = abs64(e[0]) + abs64(e[1]) + abs64(e[2]) > 4240 ? 16 : 4;   /* x4 for Q14 -> Q16 */
++		for (int i = 0; i < 3; i++) {
++			c[i] += e[i] * k;
++		}
++	}
++	bool yaw = false;
++	if (f != NULL) {
++		int64_t em[3] = {f[1] * U[2] - f[2] * U[1], f[2] * U[0] - f[0] * U[2], f[0] * U[1] - f[1] * U[0]};
++		int64_t nm[3] = {U[1] * em[2] - U[2] * em[1], U[2] * em[0] - U[0] * em[2], U[0] * em[1] - U[1] * em[0]};
++		int32_t Nm[3];
++		if (unit14(nm, Nm)) {
++			int64_t e[3] = {(Nm[1] * N[2] - Nm[2] * N[1]) >> 14, (Nm[2] * N[0] - Nm[0] * N[2]) >> 14,
++				        (Nm[0] * N[1] - Nm[1] * N[0]) >> 14};
++			int64_t ev = (e[0] * U[0] + e[1] * U[1] + e[2] * U[2]) >> 14;    /* the yaw error, sin, Q14 */
++			if (Nm[0] * N[0] + Nm[1] * N[1] + Nm[2] * N[2] < 0) {
++				ev = ev < 0 ? -16384 : 16384;   /* 0356: more than 90 degrees off: the full rate */
++			}
++			int64_t k = abs64(ev) > 4240 ? 16 : 4;
++			for (int i = 0; i < 3; i++) {
++				c[i] += ((ev * U[i]) >> 14) * k;
++			}
++			yaw = true;
++		}
++	}
++	int64_t h[3];                           /* half the turn, Q30 */
++	for (int i = 0; i < 3; i++) {
++		h[i] = ((int64_t)w[i] + c[i]) * dt_us * 8192 / 1000000;
++	}
++	const int64_t x = qq[0], y = qq[1], z = qq[2], s = qq[3];
++	const int64_t v[4] = {
++		x + ((s * h[0] + y * h[2] - z * h[1]) >> 30),
++		y + ((s * h[1] + z * h[0] - x * h[2]) >> 30),
++		z + ((s * h[2] + x * h[1] - y * h[0]) >> 30),
++		s - ((x * h[0] + y * h[1] + z * h[2]) >> 30),
++	};
++	quat_norm30(v, q);
++	return yaw;
++}
++
++/*
++ * 0355: the device-motion services: {0xff0c, 4} sends 88-byte type 2 reports from the 9-axis attitude,
++ * {0xff0c, 5} (SweetHIDMotion6) 52-byte type 3 reports from the 6-axis one.
++ */
++class SweetHIDMotion9 : public SweetHIDAccel {
++	OSDeclareDefaultStructors(SweetHIDMotion9);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	void motionTick();
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0xff0c; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 4; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 12; }
++	virtual IOHIDEvent *event() APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEventType eventType() APPLE_KEXT_OVERRIDE { return kIOHIDEventTypeVendorDefined; }
++	virtual int minLevel() APPLE_KEXT_OVERRIDE { return 7; }
++	virtual bool synthesizes() APPLE_KEXT_OVERRIDE { return false; }
++	virtual const char *describe() APPLE_KEXT_OVERRIDE
++	{
++		return "9-axis device motion (gyro, accelerometer, field; magnetic north), CMDeviceMotionReport type 2";
++	}
++	virtual bool nine() { return true; }
++	uint64_t fLastAt, fLoggedAt;
++	UInt32 fReports, fLogged, fRefused;
++};
++OSDefineMetaClassAndStructors(SweetHIDMotion9, SweetHIDAccel);
++
++class SweetHIDMotion6 : public SweetHIDMotion9 {
++	OSDeclareDefaultStructors(SweetHIDMotion6);
++protected:
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 5; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 13; }
++	virtual const char *describe() APPLE_KEXT_OVERRIDE
++	{
++		return "6-axis device motion (gyro, accelerometer; arbitrary yaw), CMDeviceMotionReport type 3";
++	}
++	virtual bool nine() APPLE_KEXT_OVERRIDE { return false; }
++};
++OSDefineMetaClassAndStructors(SweetHIDMotion6, SweetHIDMotion9);
++
++static SweetHIDMotion9 *gSweetMotion9, *gSweetMotion6;
++
++bool
++SweetHIDMotion9::start(IOService *provider)
++{
++	if (!SweetHIDAccel::start(provider)) {
++		return false;
++	}
++	if (nine()) {
++		gSweetMotion9 = this;
++	} else {
++		gSweetMotion6 = this;
++	}
++	return true;
++}
++
++IOReturn
++SweetHIDMotion9::setProperties(OSObject *properties)
++{
++	UInt32 was = fIntervalUS;
++	IOReturn ret = SweetHIDAccel::setProperties(properties);
++	if ((was == 0) != (fIntervalUS == 0)) {
++		if (fIntervalUS != 0 && !nine()) {
++			gMotion.reset6 = true;  /* a new 6-axis session: yaw 0 where the phone points now */
++		}
++		fLogged = 0;
++		IOLog("SAGIT SENSORS: %s %s (every %u us; %s)\n", getName(), fIntervalUS ? "streams" : "stops", fIntervalUS,
++		    gMotion.init9 ? "attitude ready" : "no attitude yet: no accelerometer or gyro samples");
++	}
++	return ret;
++}
++
++/* 0355: only the event user client: CoreMotion's fast path (another type) then fails and it uses the events */
++IOReturn
++SweetHIDMotion9::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
++    IOUserClient **handler)
++{
++	if (type != 0x65737563u) {              /* 'esuc', kIOHIDEventServiceUserClientType (0356: no four-char constant) */
++		if (fRefused++ < 4) {
++			IOLog("SAGIT SENSORS: %s refuses user client type %#x (CoreMotion's fast path; it reads the events)\n",
++			    getName(), (unsigned)type);
++		}
++		return kIOReturnUnsupported;
++	}
++	return SweetHIDAccel::newUserClient(owningTask, securityID, type, properties, handler);
++}
++
++/* 0355: after each filter step: a report while streamed, at most one per 3/4 of the ReportInterval */
++void
++SweetHIDMotion9::motionTick()
++{
++	uint64_t now = mach_absolute_time(), gap;
++	fRealAt = now;
++	UInt32 us = fIntervalUS;
++	if (us == 0) {
++		return;
++	}
++	nanoseconds_to_absolutetime((uint64_t)us * 750, &gap);
++	if (fLastAt != 0 && now - fLastAt < gap) {
++		return;
++	}
++	fLastAt = now;
++	IOHIDEvent *e = event();
++	if (e) {
++		dispatchEvent(e);
++		e->release();
++		fSent++;
++	}
++}
++
++IOHIDEvent *
++SweetHIDMotion9::event()
++{
++	bool nine9 = nine();
++	if (!(nine9 ? gMotion.init9 : gMotion.init6)) {
++		return NULL;
++	}
++	int32_t q[4];
++	for (int i = 0; i < 4; i++) {
++		q[i] = nine9 ? gMotion.q9[i] : gMotion.q6[i];
++	}
++	int64_t r[3][3];
++	quat_rows(q, r);
++	int32_t N[3], U[3], E[3];
++	for (int i = 0; i < 3; i++) {
++		N[i] = (int32_t)(r[0][i] >> 16);
++		E[i] = (int32_t)(-r[1][i] >> 16);
++		U[i] = (int32_t)(r[2][i] >> 16);
++	}
++	int a[3] = {0, 0, -1000};
++	if (gSweetAccel) {
++		gSweetAccel->latestMg(a);
++	}
++	IOFixed w[3] = {gMotion.w[0], gMotion.w[1], gMotion.w[2]};
++	unsigned flags = 0x0104 | (gMotion.still >= 50 ? 0x10 : 0);     /* initialized, gravity (+ bias estimation) */
++	uint8_t rep[88];
++	bzero(rep, sizeof(rep));
++	UInt32 len, qo, ro, uo;
++	IOFixed m[3] = {0, 0, 0}, b[3];
++	bool cal = mag_bias(b), flat = true;
++	int32_t h = 0;
++	if (nine9) {
++		if (gSweetCompass) {
++			gSweetCompass->latestFixed(m);
++		}
++		if (gMotion.yaw9) {
++			flags |= 0x08;                  /* yaw correction */
++		}
++		h = heading_cdeg(N, E, U, &flat);
++		rep[0] = 2;
++		rep[1] = (uint8_t)(cal ? 2 : 1);    /* CMMagneticFieldCalibrationAccuracy high / medium */
++		rep[2] = (uint8_t)flags;
++		rep[3] = (uint8_t)(flags >> 8);
++		put32(rep + 12, f32_bits(-1, 0));
++		for (int i = 0; i < 3; i++) {
++			put32(rep + 16 + 4 * i, f32_bits(m[i], 16));
++			put32(rep + 76 + 4 * i, f32_bits(b[i], 16));
++		}
++		put32(rep + 68, f32_bits((int64_t)h * 256 / 100, 8));
++		put32(rep + 72, f32_bits(cal ? 15 : 30, 0));
++		len = 88;
++		qo = 28;
++		ro = 44;
++		uo = 56;
++	} else {
++		rep[0] = 3;
++		rep[1] = (uint8_t)flags;
++		rep[2] = (uint8_t)(flags >> 8);
++		len = 52;
++		qo = 12;
++		ro = 28;
++		uo = 40;
++	}
++	for (int i = 0; i < 4; i++) {
++		put32(rep + qo + 4 * i, f32_bits(q[i], 30));
++	}
++	int32_t ua[3];
++	for (int i = 0; i < 3; i++) {
++		ua[i] = (int32_t)((int64_t)a[i] * 16384 / 1000 + U[i]);   /* user acceleration = accel - gravity, gravity = -up; g Q14 */
++		put32(rep + ro + 4 * i, f32_bits(w[i], 16));
++		put32(rep + uo + 4 * i, f32_bits(ua[i], 14));
++	}
++	uint64_t ts = mach_absolute_time(), minute;
++	IOHIDEvent *ev = IOHIDEvent::vendorDefinedEvent(ts, 0xff0c, getPrimaryUsage(), 0, rep, len);
++	fReports++;
++	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
++	if (fLogged < 3 || ts - fLoggedAt > minute) {
++		fLogged++;
++		fLoggedAt = ts;
++		char chk[96] = "no turns yet";
++		if (gMotion.chkN != 0) {
++			int pc[3];
++			for (int i = 0; i < 3; i++) {
++				pc[i] = gMotion.chkG[i] > 0 ? (int)(gMotion.chkS[i] * 100 / gMotion.chkG[i]) : 0;
++			}
++			snprintf(chk, sizeof(chk), "x %d y %d z %d over %u turns", pc[0], pc[1], pc[2], gMotion.chkN);
++		}
++		IOLog("SAGIT SENSORS: %s report %u (type %u): q %d %d %d %d /16384, heading %d.%02d (%s, field %s), "
++		    "up %d %d %d /16384, rate %d %d %d mrad/s, user accel %d %d %d mg, gyro bias %d %d %d mrad/s "
++		    "(still %u), gyro check %s\n", getName(), fReports, (unsigned)rep[0], q[0] >> 16, q[1] >> 16, q[2] >> 16, q[3] >> 16,
++		    h / 100, h % 100, nine9 ? (flat ? "flat: the top" : "upright: the back") : "6-axis: none",
++		    nine9 ? (cal ? "calibrated" : "not calibrated yet") : "unused", U[0], U[1], U[2],
++		    (int)((int64_t)w[0] * 1000 / 65536), (int)((int64_t)w[1] * 1000 / 65536), (int)((int64_t)w[2] * 1000 / 65536),
++		    ua[0] * 1000 / 16384, ua[1] * 1000 / 16384, ua[2] * 1000 / 16384,
++		    (int)((int64_t)gMotion.bias[0] * 1000 / 65536), (int)((int64_t)gMotion.bias[1] * 1000 / 65536),
++		    (int)((int64_t)gMotion.bias[2] * 1000 / 65536), gMotion.still, chk);
++	}
++	return ev;
++}
++
++/* 0355: a gyro sample (IOFixed rad/s): one step of both attitudes, then the reports */
++static void
++motion_gyro(IOFixed gx, IOFixed gy, IOFixed gz)
++{
++	uint64_t now = mach_absolute_time(), ns = 20 * NSEC_PER_MSEC;
++	if (gMotion.at != 0) {
++		absolutetime_to_nanoseconds(now - gMotion.at, &ns);
++	}
++	gMotion.at = now;
++	uint32_t dt_us = (uint32_t)(ns / 1000 > 40000 ? 40000 : ns / 1000);
++	if (!gSweetAccel || !gSweetAccel->flowing()) {
++		return;                         /* no tilt reference: no device motion */
++	}
++	int a[3];
++	gSweetAccel->latestMg(a);
++	const IOFixed raw[3] = {gx, gy, gz};
++	bool still = true;
++	for (int i = 0; i < 3; i++) {
++		still = still && abs64((int64_t)raw[i] - gMotion.bias[i]) < 3932 && abs64(a[i] - gMotion.lastA[i]) < 25;
++	}
++	IOFixed w[3];
++	for (int i = 0; i < 3; i++) {
++		if (still) {
++			gMotion.bias[i] += (raw[i] - gMotion.bias[i]) / 32;      /* 0.06 rad/s and 25 mg: still */
++		}
++		w[i] = raw[i] - gMotion.bias[i];
++		gMotion.w[i] = w[i];
++		gMotion.lastA[i] = a[i];
++		gMotion.turn[i] += (int64_t)w[i] * dt_us / 1000000;
++	}
++	if (still) {
++		gMotion.still++;
++	}
++	int64_t up[3] = {-a[0], -a[1], -a[2]};
++	uint64_t g = hid_isqrt((uint64_t)(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]));
++	int32_t Um[3];
++	bool tilt = g > 800 && g < 1200 && unit14(up, Um);
++	IOFixed m[3] = {0, 0, 0}, b[3] = {0, 0, 0};
++	int64_t f[3] = {0, 0, 0};
++	bool field = gSweetCompass && gSweetCompass->flowing();
++	if (field) {
++		gSweetCompass->latestFixed(m);
++		mag_bias(b);
++		for (int i = 0; i < 3; i++) {
++			f[i] = ((int64_t)m[i] - b[i]) / 64;     /* uT in Q10 */
++		}
++		uint64_t ut = hid_isqrt((uint64_t)(f[0] * f[0] + f[1] * f[1] + f[2] * f[2])) / 1024;
++		field = ut >= 15 && ut <= 100;
++	}
++	if (tilt && !gMotion.init9) {
++		gMotion.init9 = motion_init(gMotion.q9, up, field ? f : NULL);
++	} else if (gMotion.init9) {
++		gMotion.yaw9 = motion_step(gMotion.q9, w, dt_us, tilt ? Um : NULL, field ? f : NULL);
++	}
++	if (tilt && (!gMotion.init6 || gMotion.reset6)) {
++		gMotion.reset6 = false;
++		gMotion.init6 = motion_init(gMotion.q6, up, NULL);
++	} else if (gMotion.init6) {
++		motion_step(gMotion.q6, w, dt_us, tilt ? Um : NULL, NULL);
++	}
++	if (gSweetMotion9) {
++		gSweetMotion9->motionTick();
++	}
++	if (gSweetMotion6) {
++		gSweetMotion6->motionTick();
++	}
++}
++
++/*
++ * 0355: a field sample: the gyro check. The frame measured from the accelerometer and field turns by
++ * dR = D' D^T (D's columns the reference axes in device coordinates; dD/dt = -[w]x D), so its turn is
++ * x = (dR12 - dR21) / 2, y = (dR20 - dR02) / 2, z = (dR01 - dR10) / 2; against the gyro's turn over the
++ * same time, while turning faster than about 0.5 rad/s and near 1 g.
++ */
++static void
++motion_field(const IOFixed m[3])
++{
++	int a[3];
++	if (!gSweetAccel || !gSweetAccel->flowing()) {
++		gMotion.prevOK = false;
++		return;
++	}
++	gSweetAccel->latestMg(a);
++	int64_t up[3] = {-a[0], -a[1], -a[2]}, f[3];
++	IOFixed b[3];
++	mag_bias(b);
++	for (int i = 0; i < 3; i++) {
++		f[i] = ((int64_t)m[i] - b[i]) / 64;
++	}
++	uint64_t g = hid_isqrt((uint64_t)(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]));
++	int32_t N[3], W[3], U[3], E[3];
++	int64_t turn[3] = {gMotion.turn[0], gMotion.turn[1], gMotion.turn[2]};
++	gMotion.turn[0] = gMotion.turn[1] = gMotion.turn[2] = 0;
++	if (g < 900 || g > 1100 || !measured_frame(up, f, N, W, U, E)) {
++		gMotion.prevOK = false;
++		return;
++	}
++	if (gMotion.prevOK && abs64(turn[0]) + abs64(turn[1]) + abs64(turn[2]) > 655) {   /* 0.01 rad */
++		int64_t d[3][3];
++		for (int i = 0; i < 3; i++) {
++			for (int j = 0; j < 3; j++) {
++				d[i][j] = (int64_t)N[i] * gMotion.prev[0][j] + (int64_t)W[i] * gMotion.prev[1][j] +
++				    (int64_t)U[i] * gMotion.prev[2][j];     /* Q28 */
++			}
++		}
++		const int64_t obs[3] = {(d[1][2] - d[2][1]) >> 13, (d[2][0] - d[0][2]) >> 13, (d[0][1] - d[1][0]) >> 13};
++		for (int i = 0; i < 3; i++) {
++			gMotion.chkS[i] += turn[i] * obs[i];
++			gMotion.chkG[i] += turn[i] * turn[i];
++		}
++		gMotion.chkN++;
++	}
++	for (int i = 0; i < 3; i++) {
++		gMotion.prev[0][i] = N[i];
++		gMotion.prev[1][i] = W[i];
++		gMotion.prev[2][i] = U[i];
++	}
++	gMotion.prevOK = true;
++}
++
++/*
++ * 0345: the barometer, as locationd's CLPressure opens it: usage pair {0x20, 0x31} (Sensor page,
++ * Environmental: Atmospheric Pressure; locationd 0x101431558), kIOHIDEventTypeAtmosphericPressure events
++ * whose level it takes unscaled (callback 0x1004aaa0c) in kPa, the unit it corrects with a Pa-scale bias
++ * divided by -1000 (0x1004aac7c) and CoreMotion's altimeter reports. It sets ReportInterval and
++ * BatchInterval as the others do. Real samples only (TaimenSensors.cpp M7), sagit_sensors>=8.
++ */
++class SweetHIDPressure : public SweetHIDAccel {
++	OSDeclareDefaultStructors(SweetHIDPressure);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Sensor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 0x31; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 8; }
++	virtual IOHIDEvent *event() APPLE_KEXT_OVERRIDE
++	{
++		uint64_t ts = mach_absolute_time();
++		IOHIDEvent *e = IOHIDEvent::atmosphericPressureEvent(ts, fV[0]);
++		if (e) {
++			add_sensor_time(e, ts);
++		}
++		return e;
++	}
++	virtual IOHIDEventType eventType() APPLE_KEXT_OVERRIDE { return kIOHIDEventTypeAtmosphericPressure; }
++	virtual int minLevel() APPLE_KEXT_OVERRIDE { return 8; }
++	virtual bool synthesizes() APPLE_KEXT_OVERRIDE { return false; }
++	virtual const char *describe() APPLE_KEXT_OVERRIDE { return "the SLPI's barometer, kPa"; }
++};
++OSDefineMetaClassAndStructors(SweetHIDPressure, SweetHIDAccel);
++
++/* 0345: a setProperties dictionary's keys, for the log */
++static void
++prop_keys(OSDictionary *d, char *keys, size_t size)
++{
++	size_t n = 0;
++	keys[0] = 0;
++	OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
++	if (it) {
++		for (OSString *k; (k = OSDynamicCast(OSString, it->getNextObject())) != NULL && n + 2 < size;) {
++			n += (size_t)snprintf(keys + n, size - n, "%s%s", n ? " " : "", k->getCStringNoCopy());
++		}
++		it->release();
++	}
++}
++
++/*
++ * 0345: proximity, as backboardd and locationd look for it. backboardd's BKHIDUISensorController matches
++ * {DeviceUsagePage 0xff00, DeviceUsage 8} (the dictionary built at backboardd 0x100046f2c) and then
++ * "ignoring discrete prox service %llX not top placement" unless the service's Placement is 1; without
++ * NeedsHostState it takes it as a discrete prox and sets ProxDetectionMode on it. Its proximity handler
++ * (0x10002cce4) and locationd's CLProximityNotifier ({0xff00, 8}, 0x101471268; callback 0x100766388) read
++ * the detection mask (kIOHIDEventFieldProximityDetectionMask): an object is near when it is not 0. So
++ * near sends kIOHIDProximityDetectionReceiver (0x40, the earpiece), far 0, on each change.
++ */
++class SweetHIDProx : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDProx);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = NULL, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void update(bool isNear);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0xff00; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 8; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 10; }
++private:
++	IOHIDEvent *event();
++	volatile bool fNear, fKnown;
++	UInt32 fSaid, fChanges;
++};
++OSDefineMetaClassAndStructors(SweetHIDProx, IOHIDEventService);
++static SweetHIDProx *gSweetProx;
++
++bool
++SweetHIDProx::start(IOService *provider)
++{
++	if (sensors_level() < 8) {
++		return false;
++	}
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	setProperty("Placement", 1ULL, 32);     /* top: backboardd ignores a discrete prox anywhere else */
++	gSweetProx = this;
++	registerService();
++	IOLog("SAGIT SENSORS: SweetHIDProx up (0xff00/8, Placement 1, the SLPI's proximity)\n");
++	return true;
++}
++
++IOHIDEvent *
++SweetHIDProx::event()
++{
++	IOHIDProximityDetectionMask mask = fNear ? (IOHIDProximityDetectionMask)kIOHIDProximityDetectionReceiver : 0;
++	return IOHIDEvent::proximityEvent(mach_absolute_time(), mask, fNear ? 1 : 0);
++}
++
++IOReturn
++SweetHIDProx::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	if (!d) {
++		return kIOReturnBadArgument;
++	}
++	if (fSaid < 16) {
++		fSaid++;
++		char keys[160];
++		prop_keys(d, keys, sizeof(keys));
++		OSNumber *mode = OSDynamicCast(OSNumber, d->getObject("ProxDetectionMode"));
++		IOLog("SWEET HID: SweetHIDProx properties [%s]: ProxDetectionMode %lld\n", keys,
++		    mode ? (long long)mode->unsigned64BitValue() : -1LL);
++	}
++	return kIOReturnSuccess;
++}
++
++IOHIDEvent *
++SweetHIDProx::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	return type == kIOHIDEventTypeProximity && fKnown ? event() : NULL;
++}
++
++void
++SweetHIDProx::update(bool isNear)
++{
++	if (fKnown && isNear == fNear) {
++		return;
++	}
++	fNear = isNear;
++	fKnown = true;
++	if (fChanges++ < 64) {
++		IOLog("SAGIT SENSORS: proximity now %s (%u clients)\n", isNear ? "near" : "far", _clients ? _clients->getCount() : 0);
++	}
++	IOHIDEvent *e = event();
++	if (e) {
++		dispatchEvent(e);
++		e->release();
++	}
++}
++
++/*
++ * 0345: ambient light, kIOHIDEventTypeAmbientLightSensor with the level in lux, each sample (about 5 Hz).
++ * Neither locationd nor backboardd's own code builds an ALS matcher (auto-brightness is CoreBrightness,
++ * in the shared cache, not read here), so the pair is IOHIDFamily's AppleVendor AmbientLightSensor,
++ * 0xff00/4 (AppleHIDUsageTables.h): unverified. The kernel's event has no illuminance field (its size is
++ * IOHIDAmbientLightSensorEventData), so lux goes in the level and channel 0.
++ */
++class SweetHIDALS : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDALS);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = NULL, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void update(UInt32 lux);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0xff00; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 4; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 9; }
++private:
++	IOHIDEvent *event();
++	volatile UInt32 fLux;
++	volatile bool fKnown;
++	UInt32 fSaid, fSent;
++};
++OSDefineMetaClassAndStructors(SweetHIDALS, IOHIDEventService);
++static SweetHIDALS *gSweetALS;
++
++bool
++SweetHIDALS::start(IOService *provider)
++{
++	if (sensors_level() < 8) {
++		return false;
++	}
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	gSweetALS = this;
++	registerService();
++	IOLog("SAGIT SENSORS: SweetHIDALS up (0xff00/4, the SLPI's ambient light, lux)\n");
++	return true;
++}
++
++IOHIDEvent *
++SweetHIDALS::event()
++{
++	return IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), fLux, fLux);
++}
++
++IOReturn
++SweetHIDALS::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	if (!d) {
++		return kIOReturnBadArgument;
++	}
++	if (fSaid < 16) {
++		fSaid++;
++		char keys[160];
++		prop_keys(d, keys, sizeof(keys));
++		IOLog("SWEET HID: SweetHIDALS properties [%s] (%u samples sent)\n", keys, fSent);
++	}
++	return kIOReturnSuccess;
++}
++
++IOHIDEvent *
++SweetHIDALS::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	return type == kIOHIDEventTypeAmbientLightSensor && fKnown ? event() : NULL;
++}
++
++void
++SweetHIDALS::update(UInt32 lux)
++{
++	fLux = lux;
++	fKnown = true;
++	if (fSent < 4) {
++		IOLog("SAGIT SENSORS: ambient light %u lux (%u clients)\n", (unsigned)lux, _clients ? _clients->getCount() : 0);
++	}
++	IOHIDEvent *e = event();
++	if (e) {
++		dispatchEvent(e);
++		e->release();
++		fSent++;
++	}
++}
++
++void
++SweetHIDAccel::sample(int mx, int my, int mz)
++{
++	fMg[0] = mx;
++	fMg[1] = my;
++	fMg[2] = mz;
++	IOLog("SAGIT SENSORS: accel now %d %d %d mg (streaming every %u us, %u samples sent)\n", mx, my, mz,
++	    fIntervalUS, fSent);
++	IOHIDEvent *e = event();
++	if (e) {
++		dispatchEvent(e);
++		e->release();
++	}
++	if (gSweetOrientation) {
++		gSweetOrientation->update(orientation_of(mx, my, mz));
++	}
++}
++
++/*
++ * 0341: a real sensor's sample (TaimenSensors.cpp M5, about 50 Hz): no log line; dispatched only while
++ * a client streams (ReportInterval > 0), and then the timer stops resending the last sample; the
++ * orientation follows once it held for 10 samples.
++ */
++void
++SweetHIDAccel::realSample(int mx, int my, int mz)
++{
++	fMg[0] = mx;
++	fMg[1] = my;
++	fMg[2] = mz;
++	fRealAt = mach_absolute_time();
++	if (fIntervalUS != 0) {
++		IOHIDEvent *e = event();
++		if (e) {
++			dispatchEvent(e);
++			e->release();
++			fSent++;
++		}
++	}
++	UInt32 o = orientation_of(mx, my, mz);
++	if (o != fCandidate) {
++		fCandidate = o;
++		fSteady = 0;
++	} else if (fSteady < 10 && ++fSteady == 10 && gSweetOrientation) {
++		gSweetOrientation->update(o);
++	}
++}
++
++/* 0344: the same for the gyro and the compass: the sample as IOFixed, dispatched while a client streams */
++void
++SweetHIDAccel::realFixed(IOFixed x, IOFixed y, IOFixed z)
++{
++	fV[0] = x;
++	fV[1] = y;
++	fV[2] = z;
++	fRealAt = mach_absolute_time();
++	if (fIntervalUS != 0) {
++		IOHIDEvent *e = event();
++		if (e) {
++			dispatchEvent(e);
++			e->release();
++			fSent++;
++		}
++	}
++}
++
++/* 0335: the accelerometer's sample, milli-g; returns 0 without the service (sagit_sensors=0) */
++extern "C" int sweet_hid_accel(int mx, int my, int mz);
++extern "C" int
++sweet_hid_accel(int mx, int my, int mz)
++{
++	if (!gSweetAccel) {
++		return 0;
++	}
++	gSweetAccel->sample(mx, my, mz);
++	return 1;
++}
++
++/* 0341: the same from a real sensor (TaimenSensors.cpp M5), quiet for 50 Hz */
++extern "C" int sweet_hid_accel_sample(int mx, int my, int mz);
++extern "C" int
++sweet_hid_accel_sample(int mx, int my, int mz)
++{
++	if (!gSweetAccel) {
++		return 0;
++	}
++	gSweetAccel->realSample(mx, my, mz);
++	return 1;
++}
++
++/* 0344: the SLPI's gyro (IOFixed rad/s) and magnetometer (IOFixed microtesla); 0 without the service */
++extern "C" int sweet_hid_gyro_sample(int x, int y, int z);
++extern "C" int
++sweet_hid_gyro_sample(int x, int y, int z)
++{
++	if (!gSweetGyro) {
++		return 0;
++	}
++	gSweetGyro->realFixed(x, y, z);
++	if (gSweetMotion9 || gSweetMotion6) {
++		motion_gyro(x, y, z);           /* 0355: device motion at each gyro sample */
++	}
++	return 1;
++}
++
++extern "C" int sweet_hid_compass_sample(int x, int y, int z);
++extern "C" int
++sweet_hid_compass_sample(int x, int y, int z)
++{
++	if (!gSweetCompass) {
++		return 0;
++	}
++	const IOFixed m[3] = {x, y, z};
++	mag_track(m);                           /* 0355: the hard-iron bias from every sample */
++	gSweetCompass->realFixed(x, y, z);
++	if (gSweetMotion9) {
++		motion_field(m);                /* 0355: the gyro check */
++	}
++	if (gSweetHeading) {
++		gSweetHeading->realFixed(x, y, z);      /* 0350: a heading at each field sample */
++	}
++	return 1;
++}
++
++/* 0345: the SLPI's barometer (IOFixed kPa), proximity (1 near) and ambient light (lux); 0 without the service */
++extern "C" int sweet_hid_pressure_sample(int kpa);
++extern "C" int
++sweet_hid_pressure_sample(int kpa)
++{
++	if (!gSweetPressure) {
++		return 0;
++	}
++	gSweetPressure->realFixed(kpa, 0, 0);
++	return 1;
++}
++
++extern "C" int sweet_hid_prox_sample(int is_near);
++extern "C" int
++sweet_hid_prox_sample(int is_near)
++{
++	if (!gSweetProx) {
++		return 0;
++	}
++	gSweetProx->update(is_near != 0);
++	return 1;
++}
++
++extern "C" int sweet_hid_als_sample(int lux);
++extern "C" int
++sweet_hid_als_sample(int lux)
++{
++	if (!gSweetALS) {
++		return 0;
++	}
++	gSweetALS->update(lux < 0 ? 0 : (UInt32)lux);
++	return 1;
++}
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 2e4425a..b2383ba 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -83,6 +83,56 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = SweetHIDTouch;"
+     "   },"
+     "   {"
++    "     'IOClass'         = SweetHIDAccel;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDAccel;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDOrientation;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDOrientation;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDGyro;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDGyro;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDCompass;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDCompass;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDPressure;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDPressure;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDProx;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDProx;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDALS;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDALS;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDHeading;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDHeading;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDMotion9;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDMotion9;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDMotion6;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDMotion6;"
++    "   },"
++    "   {"
+     "     'IOClass'         = SweetBattery;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 718a2ab..6551955 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -20,6 +20,8 @@ iokit/Kernel/arm/SweetGPU.cpp                                    optional iokitc
+ iokit/Kernel/arm/SagitModem.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/SagitAudio.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/SagitBluetooth.cpp                              optional iokitcpp
++iokit/Kernel/arm/SagitSensors.cpp                                optional iokitcpp
++iokit/Kernel/arm/hid/SagitSensorHID.cpp                          optional iokitcpp
+ iokit/Kernel/arm/SagitButton.cpp                                 optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 0c72970..136b57c 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -218,7 +218,7 @@ int sagit_cpu_only;
+ static const char *const sagit_safe_off[] = {
+ 	"sagit_vsync", "sagit_cpubw", "sagit_warm", "sagit_hapui",
+ 	"sagit_fpc", "sagit_fp_id", "sagit_fpc_at", "sagit_fwscan", "sagit_mba", "sagit_qmitest", "sagit_wifi", "sagit_wifidiag", "sagit_wlan", "sagit_wifimode", "sagit_data",
+-	"sagit_haptic", "sagit_haptic_ms", "sagit_audio", "sagit_soundcap", "sagit_wledtest", "sagit_burn",
++	"sagit_sensors", "sagit_bt", "sagit_haptic", "sagit_haptic_ms", "sagit_audio", "sagit_soundcap", "sagit_wledtest", "sagit_burn",
+ 	"sagit_gpuui", "sagit_mtltest", "sagit_gpu", "sagit_gpu_step", "sagit_gpuladder", "sagit_gpuscale", "sagit_gpuff", "sagit_rladder", "sagit_ddrvote", "sagit_gpuinfo",
+ 	"sagit_cpuclk", "sagit_cputab", "sagit_cputest", "sagit_scan", "sagit_usb", "sagit_hwdiag", "sagit_dispdiag",
+ 	"sweetboost", "sweetboostpwr", "sweetturbo", "sweetclk", "sweetclk_mhz", "sweetcbf_mhz", "sweetgpu", "sweetgpuclk",
+-- 
+2.53.0
+
