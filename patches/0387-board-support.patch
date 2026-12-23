@@ -1,0 +1,228 @@
+From 3f60439e04d33eaf71d008b2091c79444aba81dd Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:42:35 +0100
+Subject: [PATCH] Three pictures: iOS's beat follows the panel's own refresh;
+ build tag fl0387
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h                |  2 +-
+ iokit/Kernel/arm/SagitBeat.h          | 74 +++++++++++++++++++++++++++
+ iokit/Kernel/arm/SagitFlipPanel.h     | 32 +++++++++++-
+ iokit/Kernel/arm/SagitPace.h          |  5 +-
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 11 +++-
+ 5 files changed, 117 insertions(+), 7 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitBeat.h
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 8cabcb5..c951dc8 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "fl0386"
++#define SAGIT_BUILD_TAG "fl0387"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/SagitBeat.h b/iokit/Kernel/arm/SagitBeat.h
+new file mode 100644
+index 0000000..25c5765
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitBeat.h
+@@ -0,0 +1,74 @@
++/* iOS's beat from the panel's own refresh. Pure logic, tested on the PC (flip-20261223/beat.cpp).
++ *
++ * The panel (command mode) makes its refresh itself, near 60 Hz but never exactly. A beat of exactly 60 Hz drifts against it: each time the two
++ * pass each other a picture is shown twice or comes one refresh late, and near that point it happens again and again.
++ * The display controller counts the panel's pulses and, in lines of a known length, the time since the last one (INT_COUNT_VAL: frames << 16 |
++ * lines; SYNC_CONFIG_VSYNC: ticks of the 19.2 MHz clock per line). One read gives the time of the last pulse. next() moves the beat to a fixed
++ * place shortly after the pulse, in small steps. Anything that does not fit: the plain 60 Hz beat goes on. The caller reads twice per beat until
++ * it holds, and now and then afterwards: two reads within one refresh show that the lines really count.
++ * All times in ticks of the 19.2 MHz clock, which is also the kernel's. */
++#pragma once
++#include <stdint.h>
++namespace SagitBeat {
++enum : uint32_t { Turn = 320000, After = 19200, Near = 7680, Step = 4800, Learn = 32, Trust = 60, Pairs = 8 };     /* 1/60 s, 1 ms, 0.4 ms, 0.25 ms */
++
++struct Lock {
++	uint64_t base, last;                    /* pulses: the first of this measurement, the newest */
++	uint32_t frames;                        /* pulses between them */
++	uint32_t period, good, bad, line, pairs;        /* line: ticks per line; pairs: reads within one refresh that agreed */
++	uint32_t locks, losses;
++	uint16_t count;
++	bool on;
++
++	void lose(void) { if (on) { losses++; } base = 0; period = good = bad = pairs = 0; on = false; }
++
++	/* A read of the counter at `now`, per: SYNC_CONFIG_VSYNC. */
++	void see(uint64_t now, uint32_t value, uint32_t per) {
++		uint32_t ticks = per & 0x7ffffu;
++		if (value == ~0u || per == ~0u || !(per >> 19 & 1u) || ticks < 20 || ticks > 2000) { lose(); return; }
++		if (ticks != line) { lose(); line = ticks; }
++		uint64_t since = (uint64_t)(value & 0xffffu) * ticks;
++		if (since > Turn + Turn / 8 || since > now) { if (++bad > 3) { lose(); } return; }   /* no pulse for longer than a refresh */
++		uint64_t pulse = now - since;
++		uint16_t n = (uint16_t)(value >> 16);
++		if (!base) { base = last = pulse; count = n; frames = 0; good = bad = 0; return; }
++		uint32_t passed = (uint16_t)(n - count);
++		if (!passed) {                          /* the same pulse again: must be at the same place */
++			if (away(pulse, last) > Near) { lose(); } else if (pairs < Pairs) { pairs++; }
++			return;
++		}
++		uint32_t each = period ? period : Turn;
++		uint32_t room = period ? Near : Turn / 14 * passed;             /* not known yet: 56 to 64 Hz */
++		if (passed > 30 || away(pulse, last + (uint64_t)each * passed) > room + (uint64_t)Near * (passed > 4)) {
++			if (++bad > 3) { lose(); }
++			return;
++		}
++		bad = 0; frames += passed; last = pulse; count = n;
++		if (frames >= Learn) {
++			uint32_t p = (uint32_t)((pulse - base) / frames);
++			if (p < Turn - Turn / 14 || p > Turn + Turn / 14) { lose(); return; }
++			period = p;
++			if (good < Trust) { good++; }
++			if (!on && good == Trust && pairs == Pairs) { on = true; locks++; }
++			if (frames >= 512) {            /* go on from the middle, so that slow changes are followed */
++				base = pulse - (uint64_t)p * 256; frames = 256;
++			}
++		}
++	}
++	static uint64_t away(uint64_t a, uint64_t b) { return a > b ? a - b : b - a; }
++
++	/* The beat that was due at `due` has been sent: when is the next one? */
++	uint64_t next(uint64_t now, uint64_t due) const {
++		uint64_t each = on ? period : Turn, to = due + each;
++		if (to < now + each / 2) { to += ((now + each / 2 - to) / each + 1) * each; }
++		if (!on || to <= last) { return to; }
++		uint64_t into = (to - last) % each;                             /* where it would fall, seen from the pulse */
++		int64_t off = (int64_t)After - (int64_t)into;
++		if (off < -(int64_t)(each / 2)) { off += each; }
++		int64_t move = off / 4;
++		if (move > (int64_t)Step) { move = Step; } else if (move < -(int64_t)Step) { move = -(int64_t)Step; }
++		return to + (uint64_t)move;
++	}
++	uint32_t hz100(void) const { return period ? (uint32_t)(1920000000ull / period) : 0; }
++};
++}
+diff --git a/iokit/Kernel/arm/SagitFlipPanel.h b/iokit/Kernel/arm/SagitFlipPanel.h
+index f563fcb..8acae59 100644
+--- a/iokit/Kernel/arm/SagitFlipPanel.h
++++ b/iokit/Kernel/arm/SagitFlipPanel.h
+@@ -3,6 +3,7 @@
+  * flip_lock covers the table; fPresentLock is held by every caller that changes the picture on the screen.
+  */
+ #include "SagitFlip.h"
++#include "SagitBeat.h"
+ #ifndef SAGIT_FLIP_HOST
+ /* Is the display controller awake? Linux's list (mmcc-msm8998.c): a branch with hardware clock gating (bit 1) reads "off" between two accesses
+  * and the access itself wakes it, so there only the enable bit counts. A strict look would stop the flips at a random moment. */
+@@ -239,6 +240,32 @@ flip_home_end(uintptr_t zero)
+ 	}
+ }
+ 
++/* Beat thread only (SagitBeat.h). PINGPONG 0: how the counter runs, and the counter. */
++static SagitBeat::Lock flip_beat;
++static bool
++flip_beat_see(void)
++{
++	if (!flip_live()) {
++		flip_beat.lose();
++		return false;
++	}
++	uint32_t per = flip_io.read(0x70004);
++	uint64_t at = mach_absolute_time();
++	uint32_t value = flip_io.read(SagitFlip::Count);
++	if (mach_absolute_time() - at < 1920) { flip_beat.see(at, value, per); }        /* interrupted for more than 0.1 ms: says nothing */
++	return true;
++}
++/* true: the beat follows the panel. Then due is the next beat. */
++static bool
++flip_beat_next(uint64_t now, uint64_t &due, uint64_t &skipped)
++{
++	if (!flip_beat_see() || !flip_beat.on) { return false; }
++	uint64_t to = flip_beat.next(now, due), each = flip_beat.period;
++	skipped = to - due > each + each / 2 ? (to - due + each / 2) / each - 1 : 0;
++	due = to;
++	return true;
++}
++
+ /* Volume Up held for 5 s: back to one picture for this start. */
+ static void
+ flip_rescue(void)
+@@ -253,8 +280,9 @@ flip_note(char *out, size_t size, bool full)
+ 	if (full && !flip_lock) {
+ 		snprintf(out, size, "FLIP why%u %x %x %x %x %x", flip.why, flip_see[0], flip_see[1], flip_see[2], flip_see[3], flip_see[4]);
+ 	} else if (full) {
+-		snprintf(out, size, "FLIP %s n%u home%u wait%u why%u at%u%s%s", flip_live() ? "on" : "off", flip.flips, flip.homes, flip.waits,
+-		    flip.why, flip.want, flip.live ? " live" : "", flip.again ? " again" : "");
++		uint32_t hz = flip_beat.on ? flip_beat.hz100() : 0;
++		snprintf(out, size, "FLIP %s n%u home%u wait%u why%u at%u%s%s %u.%02uHz%u", flip_live() ? "on" : "off", flip.flips, flip.homes, flip.waits,
++		    flip.why, flip.want, flip.live ? " live" : "", flip.again ? " again" : "", hz / 100, hz % 100, flip_beat.losses);
+ 	} else {
+ 		snprintf(out, size, flip_live() ? "flip%u" : "one!%u", flip_live() ? flip.flips : (uint32_t)flip.why);
+ 	}
+diff --git a/iokit/Kernel/arm/SagitPace.h b/iokit/Kernel/arm/SagitPace.h
+index 30961c6..9d9e40f 100644
+--- a/iokit/Kernel/arm/SagitPace.h
++++ b/iokit/Kernel/arm/SagitPace.h
+@@ -18,7 +18,7 @@ extern "C" void sagit_frame_cpu(uint64_t out[4]);	/* bsd/dev/sweet_perf.c */
+  * thread with release/acquire. Anything unexpected returns "no early call". */
+ namespace SagitFollow {
+ static bool enabled;
+-static uint64_t period, minGap, maxDefer;
++static uint64_t period, minGap, maxDefer, slack;     /* slack: the beat follows the panel, whose period may be a little shorter */
+ static uint64_t cb0, cb1, lastSwap;
+ static uint64_t phase, seq;
+ static uint64_t sent, refused, rephased, planned;
+@@ -34,7 +34,7 @@ static void init(uint64_t second, bool on)
+ static bool gate(uint64_t now, bool early)
+ {
+ 	if (!enabled) { return true; }
+-	bool ok = !cb0 || (now >= cb0 + minGap && (!cb1 || now >= cb1 + period));
++	bool ok = !cb0 || (now >= cb0 + minGap && (!cb1 || now + slack >= cb1 + period));
+ 	if (!ok) { refused++; return false; }
+ 	cb1 = cb0;
+ 	cb0 = now;
+@@ -75,6 +75,7 @@ static void rephase(uint64_t &seen, uint64_t &due)
+ 	uint64_t s = __atomic_load_n(&seq, __ATOMIC_ACQUIRE);
+ 	if (s == seen) { return; }
+ 	seen = s;
++	if (slack) { return; }                  /* the panel leads: an early callback does not move the beat */
+ 	uint64_t next = __atomic_load_n(&phase, __ATOMIC_ACQUIRE) + period;
+ 	if (next > due) { due = next; rephased++; }
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 038aa83..2f5facc 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1334,15 +1334,22 @@ AppleCLCD::beat(void *arg, __unused wait_result_t wr)
+ 	AppleCLCD *fb = (AppleCLCD *)arg;
+ 	uint64_t period = SagitPace::second / 60;
+ 	uint64_t due = mach_absolute_time() + period, seen = 0;
++	uint32_t turns = 0;
+ 	for (;;) {
+ 		uint64_t now = mach_absolute_time();
+ 		SagitFollow::rephase(seen, due);	/* no-op unless sagit_vsync=1 */
+ 		if (now < due) { sagit_frame_sleep(due); continue; }
+-		uint64_t skipped;
+-		uint64_t next = SagitPace::advanceClock(now, due, period, skipped);
++		uint64_t skipped, next = due;
++		bool leads = flip_beat_next(now, next, skipped);        /* the panel's own refresh */
++		if (!leads) { next = SagitPace::advanceClock(now, due, period, skipped); }
++		SagitFollow::slack = leads ? period / 8 : 0;
+ 		SagitPace::clockNote(now, due, skipped);
+ 		due = next;
+ 		fb->vsyncDeliver(now);
++		if (flip_live() && (!leads || ++turns % 32 == 0)) {     /* a second look within the same refresh */
++			sagit_frame_sleep(now + period / 5);
++			(void)flip_beat_see();
++		}
+ 	}
+ }
+ 
+-- 
+2.53.0
+
