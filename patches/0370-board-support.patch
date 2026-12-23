@@ -1,0 +1,30 @@
+From dc7fc2d355bf90ecfbcfb76b338c771fa5873a99 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:51:50 +0100
+Subject: [PATCH] Center pad: a navigation picture with a wrong checksum is no
+ news, not a broken sensor
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_fpc.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 8274b73..175c97d 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -526,6 +526,11 @@ nav_command(bool goodix, uint32_t cmd, uint32_t size)
+ 	for (unsigned i = 0; i < 3; i++) {
+ 		if (!nav_rpc(whitelist ? 4 : 3, appid, 0)) { return -1; }
+ 		if (req[16] == NAV_UNTOUCHED) { return nav_error(cmd, 'e', req[17]); }
++		/*
++		 * 1026, GF_ERROR_SPI_RAW_DATA_CRC_FAILED: a resting finger raises the navigation interrupt, the app then reads
++		 * a picture and its checksum did not match. Nothing to do with finger down or up: no news, not a broken sensor.
++		 */
++		if (goodix && cmd == 1016 && req[16] == 1026) { return 0; }
+ 		if (req[16]) { return nav_error(cmd, 'r', req[16]); }
+ 		if (!goodix) {
+ 			int32_t status = (int32_t)p[2];
+-- 
+2.53.0
+

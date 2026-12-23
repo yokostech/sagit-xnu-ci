@@ -1,0 +1,111 @@
+From 98cb6d3bc8ae6f017c8e46b9fc83c822f6b72e6f Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:59:32 +0100
+Subject: [PATCH] A second argument line in the device tree, /chosen
+ sagit-args: the boot line was full
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_info.c   |  2 ++
+ bsd/dev/sagit_status.h |  2 +-
+ pexpert/arm/pe_init.c  |  7 +++++++
+ pexpert/gen/bootargs.c | 30 ++++++++++++++++++++++++++++++
+ 4 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sagit_info.c b/bsd/dev/sagit_info.c
+index 53e580b..77597f1 100644
+--- a/bsd/dev/sagit_info.c
++++ b/bsd/dev/sagit_info.c
+@@ -214,6 +214,8 @@ sagit_info_init(void)
+ {
+ 	uint32_t epoch = 0, offset = 0, raw = 0;
+ 	thread_t thread;
++	extern int sagit_tree_count;
++	if (sagit_tree_count) { printf("SAGIT ARGS: %d from the device tree\n", sagit_tree_count); }
+ 
+ 	(void)PE_parse_boot_argn("sagit_epoch", &epoch, sizeof(epoch));
+ 	(void)PE_parse_boot_argn("sagit_rtc", &offset, sizeof(offset));
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index e9f62f4..af0ec84 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "sh0369"
++#define SAGIT_BUILD_TAG "cl0370"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 04dda53..94eac28 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -423,6 +423,13 @@ PE_init_platform(boolean_t vm_initialized, void *args)
+ 		 * can be used..
+ 		 */
+ 		SecureDTInit(PE_state.deviceTreeHead, PE_state.deviceTreeSize);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (kSuccess == SecureDTLookupEntry(NULL, "/chosen", &entry) &&
++		    kSuccess == SecureDTGetProperty(entry, "sagit-args", (void const **)&prop, &size)) {
++			extern void sagit_args_from_tree(const char *line, unsigned size);
++			sagit_args_from_tree((const char *)prop, size);
++		}
++#endif
+ 		pe_identify_machine(boot_args_ptr);
+ 	} else {
+ 		pe_arm_init_interrupts(args);
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 136b57c..ca9018e 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -244,15 +244,45 @@ sagit_safe_drops(const char *name)
+ 	return FALSE;
+ }
+ 
++/*
++ * SAGIT (2026-12-23): the boot line is full. A second line may stand in the device tree, /chosen "sagit-args". It counts like the
++ * profile and after it: a value on the boot line wins, then the tree's, then the profile's, and safe mode drops the same names.
++ * Copied once, before any argument is read. Too long: none of it is used. kern.bootargs still shows the boot line only.
++ */
++static char sagit_tree_args[1536];
++int sagit_tree_count;                   /* arguments in the tree's line, -1: too long */
++void sagit_args_from_tree(const char *line, unsigned size);
++
+ static char *
+ sagit_profile_args(void)
+ {
+ 	int profile = 0;
++	if (sagit_tree_count > 0) { return sagit_tree_args; }
+ 	if (PE_parse_boot_argn_internal(PE_boot_args(), "sagit_profile", &profile, sizeof(profile), FALSE) && profile >= 1 && profile <= 3) {
+ 		return profile == 3 ? sagit_profile_clean : profile == 2 ? sagit_profile_sound : sagit_profile_daily;
+ 	}
+ 	return NULL;
+ }
++
++void
++sagit_args_from_tree(const char *line, unsigned size)
++{
++	const char *base = sagit_profile_args();
++	size_t used = 0, len = 0;
++	int count = 0;
++	if (sagit_tree_count) { return; }
++	while (len < size && line[len]) { len++; }
++	if (base) { used = strlen(base); }
++	if (used + 1 + len >= sizeof(sagit_tree_args)) { sagit_tree_count = -1; return; }
++	for (size_t i = 0; i < used; i++) { sagit_tree_args[i] = base[i]; }
++	sagit_tree_args[used++] = ' ';
++	for (size_t i = 0; i < len; i++) {
++		count += line[i] != ' ' && (i == 0 || line[i - 1] == ' ');
++		sagit_tree_args[used++] = line[i];
++	}
++	sagit_tree_args[used] = 0;
++	sagit_tree_count = count;
++}
+ #endif
+ 
+ boolean_t
+-- 
+2.53.0
+
