@@ -1,0 +1,190 @@
+From 58e0a849c37a427bcf4d27d80c1714b87ac99ba7 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:18:38 +0100
+Subject: [PATCH] Warm-up: normal priority while it holds a process or a file;
+ process lookups never wait with a reference; build tag fl0388
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/dev/sagit_warm.c   | 40 +++++++++++++++++++++++++++++++++++-----
+ bsd/dev/sagit_watch.h  |  2 +-
+ bsd/dev/sweet_perf.c   |  6 +++---
+ bsd/dev/sweet_sample.c |  4 ++--
+ 5 files changed, 42 insertions(+), 12 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index c951dc8..eb84bc9 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "fl0387"
++#define SAGIT_BUILD_TAG "fl0388"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sagit_warm.c b/bsd/dev/sagit_warm.c
+index 4ebcd27..ab77b3b 100644
+--- a/bsd/dev/sagit_warm.c
++++ b/bsd/dev/sagit_warm.c
+@@ -21,7 +21,9 @@
+  *     twice the VM's free target), when the other cores were busy in two sleep windows in a row (idle under 30 %, measured
+  *     only while this thread sleeps), when three chunks in a row were slow (over 200 ms), after 4 read errors, when the
+  *     MB budget is used or after 180 s;
+- *   - the thread runs at priority MAXPRI_THROTTLE (4), below every user thread.
++ *   - the thread runs at priority MAXPRI_THROTTLE (4), below every user thread, except while it holds something that others
++ *     may wait for (a process reference, a vnode, the pages of a read): then it runs at the normal kernel priority. Nobody lends
++ *     priority to the holder of a process reference, so at 4 on busy cores it kept a starting program waiting for minutes.
+  * Waiting for the UI: the root vnode, a process named SpringBoard, 30 or more pictures from iOS (sweet_fb_stat_swaps), then
+  * three one-second windows in a row with the cores half idle and no touch. A touch before that only restarts the wait.
+  * Gives up after 900 s ("noui"), reading nothing.
+@@ -434,6 +436,14 @@ sagit_warm_line(char *out, size_t size)
+  * priority a kernel thread is normally given. */
+ extern void sched_set_kernel_thread_priority(thread_t thread, int priority);
+ #define WARM_PRIORITY 4
++#define WARM_PRIORITY_HOLD 81                         /* BASEPRI_KERNEL, a kernel thread's normal priority */
++
++static void
++warm_hold(bool on)
++{
++	sched_set_kernel_thread_priority(current_thread(), on ? WARM_PRIORITY_HOLD : WARM_PRIORITY);
++}
++
+ extern uint64_t sweet_fb_stat_swaps;                  /* iOS pictures, SweetFramebuffer.cpp */
+ extern volatile uint32_t sagit_input_acts;            /* touches and keys, SweetHID.cpp */
+ extern unsigned int vm_page_free_count, vm_page_free_target;
+@@ -511,7 +521,7 @@ k_sleep_ms(__unused void *c, uint32_t ms)
+ /* One read through the vnode layer. No IO_NOCACHE (the pages must stay in the cache), IO_RAOFF (the budget stays exact),
+  * no IO_NODELOCKED (that flag claims the caller already holds the node lock, which it does not). */
+ static int
+-k_read_at(__unused void *c, const char *path, uint64_t off, uint32_t len, uint32_t *got)
++read_at_held(const char *path, uint64_t off, uint32_t len, uint32_t *got)
+ {
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	vnode_t vp = NULLVP;
+@@ -538,7 +548,7 @@ k_read_at(__unused void *c, const char *path, uint64_t off, uint32_t len, uint32
+ }
+ 
+ static int
+-k_file_size(__unused void *c, const char *path, uint64_t *size)
++file_size_held(const char *path, uint64_t *size)
+ {
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	vnode_t vp = NULLVP;
+@@ -562,6 +572,24 @@ k_file_size(__unused void *c, const char *path, uint64_t *size)
+ 	return e;
+ }
+ 
++static int
++k_read_at(__unused void *c, const char *path, uint64_t off, uint32_t len, uint32_t *got)
++{
++	warm_hold(true);
++	int e = read_at_held(path, off, len, got);
++	warm_hold(false);
++	return e;
++}
++
++static int
++k_file_size(__unused void *c, const char *path, uint64_t *size)
++{
++	warm_hold(true);
++	int e = file_size_held(path, size);
++	warm_hold(false);
++	return e;
++}
++
+ static bool
+ k_uuid_ok(void *c, const char *hex)
+ {
+@@ -594,7 +622,9 @@ static bool
+ k_springboard(void)
+ {
+ 	bool found = false;
+-	proc_iterate(PROC_ALLPROCLIST, sb_visit, &found, NULL, NULL);
++	warm_hold(true);
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, sb_visit, &found, NULL, NULL);
++	warm_hold(false);
+ 	return found;
+ }
+ 
+@@ -627,7 +657,7 @@ warm_thread(__unused void *arg, __unused wait_result_t result)
+ 	bool uuid_bad = false;
+ 	unsigned n;
+ 	enum warm_reason r;
+-	sched_set_kernel_thread_priority(current_thread(), WARM_PRIORITY);
++	warm_hold(false);
+ 	warm_pub(WR_ROOT);
+ 	do {
+ 		k_idle_mark(NULL);
+diff --git a/bsd/dev/sagit_watch.h b/bsd/dev/sagit_watch.h
+index 8cddb76..0eb9a2d 100644
+--- a/bsd/dev/sagit_watch.h
++++ b/bsd/dev/sagit_watch.h
+@@ -213,7 +213,7 @@ watch_update(void)
+ 		previousLast=last;
+ 		saved=last;
+ 		watch_count[0]=watch_count[1]=0;
+-		proc_iterate(PROC_ALLPROCLIST,watch_visit,NULL,NULL,NULL);
++		proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS,watch_visit,NULL,NULL,NULL);
+ 		if (recent || !held) {
+ 			watch_overlap[0]=0;
+ 			watch_describe(0,now,first,age);
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 5540a9c..a46a44c 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -472,7 +472,7 @@ perf_top(uint64_t interval_ns)
+ 	int n, used[8];
+ 	uint64_t total = 0;
+ 	top_gen++;
+-	proc_iterate(PROC_ALLPROCLIST, top_visit, NULL, NULL, NULL);
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, top_visit, NULL, NULL, NULL);
+ 	for (int i = 0; i < TOP_SLOTS; i++) {
+ 		if (top_tab[i].gen == top_gen) {
+ 			total += top_tab[i].delta;
+@@ -1008,7 +1008,7 @@ pace_update(void)
+ 		uint64_t span = perf_ns(now-previous);
+ 		uint64_t bb=0, sb=0, kt=0;
+ 		top_gen++;
+-		proc_iterate(PROC_ALLPROCLIST, top_visit, NULL, NULL, NULL);
++		proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, top_visit, NULL, NULL, NULL);
+ 		for (unsigned i=0; i<TOP_SLOTS; i++) {
+ 			if (top_tab[i].gen != top_gen) { continue; }
+ 			if (!strcmp(top_tab[i].name,"backboardd")) { bb += top_tab[i].delta; }
+@@ -1021,7 +1021,7 @@ pace_update(void)
+ 		    (unsigned)(bb*1000/MAX(span,1ull)),(unsigned)(sb*1000/MAX(span,1ull)));
+ 	} else {
+ 		top_gen = 2;
+-		proc_iterate(PROC_ALLPROCLIST, top_visit, NULL, NULL, NULL);
++		proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, top_visit, NULL, NULL, NULL);
+ 		strlcpy(pace_rows[11], "CPU sampling", 68);
+ 	}
+ 	previous = now;
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index 643d658..88e03ba 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -79,7 +79,7 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	(void)tsleep(&chan, PZERO, "sweetsmp", (every < 90 ? every : 90) * hz);
+ 	for (int i = 0; i < 40 * 120 / every; i++) {
+ 		printf("SMP --- sample %d\n", i);
+-		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
++		proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, sweet_sample_proc, NULL, NULL, NULL);
+ 		(void)tsleep(&chan, PZERO, "sweetsmp", every * hz);
+ 	}
+ }
+@@ -143,7 +143,7 @@ sweet_prof_thread(__unused void *arg, __unused wait_result_t wr)
+ 		strlcpy(sweet_prof_name, next, MIN(len + 1, sizeof(sweet_prof_name)));
+ 		next = end ? end + 1 : list;
+ 		sweet_prof_found = 0;
+-		proc_iterate(PROC_ALLPROCLIST, sweet_prof_find, NULL, NULL, NULL);
++		proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, sweet_prof_find, NULL, NULL, NULL);
+ 		sweet_prof_pid = sweet_prof_found;
+ 		(void)tsleep(&chan, PZERO, "sweetprf", 10 * hz);
+ 		sweet_prof_pid = 0;
+-- 
+2.53.0
+
