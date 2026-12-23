@@ -1,0 +1,177 @@
+From 6a0c2db9f84ca1e8d8bf78988dc56ee6caeb6b08 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:46:28 +0100
+Subject: [PATCH] Bluetooth in the VM: the controller may be a program on the
+ PC (sagit_bt=8)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h              |  2 +-
+ iokit/Kernel/arm/SagitBluetooth.cpp | 20 ++++++---
+ iokit/Kernel/arm/SagitBtWire.h      | 67 +++++++++++++++++++++++++++++
+ 3 files changed, 82 insertions(+), 7 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitBtWire.h
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index fbb67cf..716d542 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "tg0372"
++#define SAGIT_BUILD_TAG "bw0373"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/SagitBluetooth.cpp b/iokit/Kernel/arm/SagitBluetooth.cpp
+index 4cf40ae..a30bc32 100644
+--- a/iokit/Kernel/arm/SagitBluetooth.cpp
++++ b/iokit/Kernel/arm/SagitBluetooth.cpp
+@@ -1,7 +1,8 @@
+ /*
+  * SagitBluetooth.cpp: the Mi 6's Bluetooth (WCN3990 on BLSP1 UART3) for iOS's bluetoothd.
+  *
+- * Boot argument sagit_bt: absent or 0 = off and nothing is touched, 1 = on, 9 = a simulated controller (VM, no hardware access).
++ * Boot argument sagit_bt: absent or 0 = off and nothing is touched, 1 = on, 9 = a simulated controller (VM, no hardware access),
++ * 8 = the controller is a program on the PC (VM only, SagitBtWire.h).
+  * sagit_btlog=1 writes the first packets of every connection to the kernel log.
+  *
+  * iOS talks to its Bluetooth chip through the kernel control "com.apple.uart.bluetooth": a stream of H4 packets (01 command,
+@@ -161,6 +162,7 @@ bt_make_done(uint16_t opcode, const uint8_t *more, uint8_t n)
+ }
+ 
+ #include "SagitBtSim.h"
++#include "SagitBtWire.h"
+ 
+ /* ---- iOS's side */
+ static kern_ctl_ref bt_ctl;
+@@ -247,7 +249,9 @@ bt_from_ios(const uint8_t *p, uint32_t n)
+ 			return;
+ 		}
+ 	}
+-	if (bt_sim) {
++	if (bt_wire != NULL) {
++		bt_wire_send(p, n);
++	} else if (bt_sim) {
+ 		bt_sim_packet(p, n);
+ 	} else {
+ 		(void)bt_write(p, n);
+@@ -399,6 +403,10 @@ bt_serve(void)
+ 			bt_sim ? bt_from_chip(made, m) : bt_up(made, m);
+ 			work = true;
+ 		}
++		for (uint32_t m; bt_wire != NULL && (m = bt_wire_take(pkt, sizeof(pkt))) != 0;) {
++			bt_from_chip(pkt, m);
++			work = true;
++		}
+ 		if (!bt_sim && bt_rx_poll()) {
+ 			work = true;
+ 		}
+@@ -420,7 +428,7 @@ bt_serve(void)
+ 			continue;
+ 		}
+ 		/* Interrupts wake us. The time limit is for a lost one, and for a phone where they do not come at all. */
+-		uint32_t ms = bt_sim || (irq && bt_irqs != 0) ? 100 : quiet < 300 ? 1 : 10;
++		uint32_t ms = bt_wire != NULL ? 2 : bt_sim || (irq && bt_irqs != 0) ? 100 : quiet < 300 ? 1 : 10;
+ 		quiet += ms;
+ 		if (n != 0 && quiet >= 300) {
+ 			BT_LOG("receive: %u bytes of an unfinished packet dropped (type %u)", n, pkt[0]);
+@@ -645,17 +653,17 @@ sagit_bluetooth_init(void)
+ {
+ 	int on = 0;
+ 	thread_t t;
+-	if (!PE_parse_boot_argn("sagit_bt", &on, sizeof(on)) || (on != 1 && on != 9)) {
++	if (!PE_parse_boot_argn("sagit_bt", &on, sizeof(on)) || (on != 1 && on != 8 && on != 9)) {
+ 		return;
+ 	}
+ 	if (!sagit_try_begin(0)) {                      /* SAGIT_TRY_BT: the last two starts ended with it */
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("sagit_btlog", &bt_trace, sizeof(bt_trace));
+-	bt_sim = on == 9;
++	bt_sim = on != 1;
+ 	bt_lock = IOLockAlloc();
+ 	bt_send_lock = IOLockAlloc();
+-	if (bt_lock == NULL || bt_send_lock == NULL || !bt_register()) {
++	if (bt_lock == NULL || bt_send_lock == NULL || (on == 8 && !bt_wire_open()) || !bt_register()) {
+ 		return;
+ 	}
+ 	sagit_bt_on = true;
+diff --git a/iokit/Kernel/arm/SagitBtWire.h b/iokit/Kernel/arm/SagitBtWire.h
+new file mode 100644
+index 0000000..89ebb23
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitBtWire.h
+@@ -0,0 +1,67 @@
++/*
++ * SagitBtWire.h: sagit_bt=8, for the VM only: the radio is a program on the PC (radio-20261223/speaker.py). It reads and writes the VM's memory;
++ * packets go through two rings there, each as length (2 bytes) and bytes. Only the reader moves a ring's r, only the writer its w.
++ */
++#include <IOKit/IOBufferMemoryDescriptor.h>
++
++#define BT_WIRE_SIZE            0x10000u
++struct bt_wire {
++	uint32_t magic, size;
++	uint32_t out_w, out_r, in_w, in_r;      /* out: to the PC. They count on and are taken modulo the size */
++	uint32_t lost, pad;
++	uint8_t out[BT_WIRE_SIZE], in[BT_WIRE_SIZE];
++};
++static struct bt_wire *bt_wire;
++extern "C" { volatile uint64_t sagit_bt_wire_pa; }      /* where the PC looks */
++
++static bool
++bt_wire_open(void)
++{
++	IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, sizeof(struct bt_wire), 0xFFFFFFFFC000ull);
++	if (d == NULL) {
++		return false;
++	}
++	struct bt_wire *w = (struct bt_wire *)d->getBytesNoCopy();
++	memset(w, 0, sizeof(*w));
++	w->magic = 0x57425453u;                 /* STBW */
++	w->size = BT_WIRE_SIZE;
++	bt_wire = w;                            /* kept for good */
++	__atomic_store_n(&sagit_bt_wire_pa, d->getPhysicalAddress(), __ATOMIC_RELEASE);
++	return true;
++}
++
++/* One caller at a time (bt_send_lock) */
++static void
++bt_wire_send(const uint8_t *p, uint32_t n)
++{
++	uint32_t w = bt_wire->out_w;
++	if (BT_WIRE_SIZE - (w - __atomic_load_n(&bt_wire->out_r, __ATOMIC_ACQUIRE)) < n + 2) {
++		bt_wire->lost++;
++		return;
++	}
++	bt_wire->out[w++ % BT_WIRE_SIZE] = (uint8_t)n;
++	bt_wire->out[w++ % BT_WIRE_SIZE] = (uint8_t)(n >> 8);
++	for (uint32_t i = 0; i < n; i++) {
++		bt_wire->out[w++ % BT_WIRE_SIZE] = p[i];
++	}
++	__atomic_store_n(&bt_wire->out_w, w, __ATOMIC_RELEASE);
++}
++
++static uint32_t
++bt_wire_take(uint8_t *p, uint32_t max)
++{
++	uint32_t r = bt_wire->in_r;
++	if (__atomic_load_n(&bt_wire->in_w, __ATOMIC_ACQUIRE) - r < 2) {
++		return 0;
++	}
++	uint32_t n = bt_wire->in[r % BT_WIRE_SIZE] | (uint32_t)bt_wire->in[(r + 1) % BT_WIRE_SIZE] << 8;
++	r += 2;
++	for (uint32_t i = 0; i < n; i++, r++) {
++		if (i < max) {
++			p[i] = bt_wire->in[r % BT_WIRE_SIZE];
++		}
++	}
++	__atomic_store_n(&bt_wire->in_r, r, __ATOMIC_RELEASE);
++	return MIN(n, max);
++}
+-- 
+2.53.0
+
