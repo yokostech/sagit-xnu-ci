@@ -1,0 +1,1670 @@
+From 75b3eeb01136e72604ab730b837111ee2c02a49a Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:16:19 +0100
+Subject: [PATCH] sagit: Bluetooth (WCN3990 on BLSP1 UART3) for bluetoothd, and
+ bus errors during the modem's start are counted
+
+SagitBluetooth.cpp, off unless sagit_bt=1: supplies and clock by RPM votes as Xiaomi's device tree has them, firmware from the
+bluetooth partition (read only), 3.2 Mbit/s with an interrupt, the kernel control com.apple.uart.bluetooth for BlueTool and
+bluetoothd. Broadcom's own commands are answered in the kernel. sagit_bt=9 is a simulated controller for the VM.
+SagitBtLink.h (the wire and the chip's start) is tested on the PC against a simulated port.
+Skywalk and network privileges go to programs with the matching entitlement also with Wi-Fi or Bluetooth.
+sleh.c: up to 64 asynchronous bus errors are counted instead of fatal once the modem client starts the modem.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h              |   2 +-
+ bsd/dev/sweet_perf.c                |  14 +-
+ bsd/dev/sweet_ufs.c                 |   2 +
+ bsd/kern/sweet_amfi.c               |  19 +-
+ iokit/Kernel/arm/SagitBluetooth.cpp | 663 ++++++++++++++++++++++++++++
+ iokit/Kernel/arm/SagitBtLink.h      | 523 ++++++++++++++++++++++
+ iokit/Kernel/arm/SagitBtSim.h       | 122 +++++
+ iokit/Kernel/arm/SagitFat.h         |   4 +-
+ iokit/Kernel/arm/SagitModem.cpp     |  17 +-
+ iokit/Kernel/arm/SagitModemPage.h   |  16 +-
+ iokit/conf/files.arm64              |   1 +
+ osfmk/arm64/sleh.c                  |  29 ++
+ 12 files changed, 1392 insertions(+), 20 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitBluetooth.cpp
+ create mode 100644 iokit/Kernel/arm/SagitBtLink.h
+ create mode 100644 iokit/Kernel/arm/SagitBtSim.h
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 62d8f09..53f1ccb 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "kg0365"
++#define SAGIT_BUILD_TAG "rd0367"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index c2b4ae8..39b0782 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -701,7 +701,9 @@ bool sagit_home_center(void);
+ const char *sagit_devices(void);
+ const char *sagit_radio_state(void);
+ extern unsigned sagit_modem_rows(const char **rows, unsigned max);      /* SagitModemPage.h */
++extern unsigned sagit_bt_rows(const char **rows, unsigned max);         /* the same for SagitBluetooth.cpp */
+ extern bool sagit_modem_state(char *out, size_t size);                  /* SagitModem.cpp */
++extern bool sagit_bt_state(char *out, size_t size);                     /* SagitBluetooth.cpp */
+ bool sagit_fpc_line(char *line, size_t size);                   /* sagit_fpc.c, Job 4 */
+ void sagit_haptic_line(char *out, size_t size);
+ extern bool sagit_audio_line(char *out, size_t size);                   /* SagitAudio.cpp */
+@@ -898,7 +900,9 @@ ov_compact(const char *extra2)
+ 		if (sagit_gauge_line(gauge)) { strlcpy(rows[1],gauge,sizeof(rows[1])); }
+ 	}
+ 	char wifi[SAGIT_STATUS_COLS + 1];
+-	if (sec % 5 >= 2 && sagit_modem_state(wifi, sizeof(wifi))) {
++	/* the radios: 3 of every 5 seconds, in turns when both are on */
++	if (sec % 5 >= 2 && (sec % 10 >= 5 ? sagit_bt_state(wifi, sizeof(wifi)) || sagit_modem_state(wifi, sizeof(wifi)) :
++	    sagit_modem_state(wifi, sizeof(wifi)) || sagit_bt_state(wifi, sizeof(wifi)))) {
+ 		strlcpy(rows[1], wifi, sizeof(rows[1]));
+ 		n = 2;
+ 	}
+@@ -1031,7 +1035,13 @@ sagit_input_overlay_full(void)
+ 	char big[OV_COLS + 1], ladder[OV_COLS + 1], zap[OV_COLS + 1], open[OV_COLS + 1];
+ 	char membw[2][68], vmrow[68];
+ 	uint32_t offset = 1;
+-	unsigned mp = sagit_modem_rows(rows, 57);       /* while the modem client runs, its story is the page */
++	/* while the modem client or Bluetooth runs, its story is the page; with both, in turns of 8 s */
++	clock_sec_t page_sec;
++	clock_usec_t page_usec;
++	clock_get_system_microtime(&page_sec, &page_usec);
++	unsigned mp = page_sec % 16 >= 8 ? sagit_bt_rows(rows, 57) : 0;
++	if (mp == 0) { mp = sagit_modem_rows(rows, 57); }
++	if (mp == 0) { mp = sagit_bt_rows(rows, 57); }
+ 	if (mp != 0) {
+ 		sagit_overlay(rows, mp);
+ 		return;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 93d82fe..8a4bc0e 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -65,6 +65,7 @@ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_perf_init(void);
+ extern void sagit_modem_init(void);          /* SagitModem.cpp: off unless sagit_wifi=N */
++extern void sagit_bluetooth_init(void);      /* SagitBluetooth.cpp: off unless sagit_bt=N */
+ extern void sagit_audio_init(void);          /* SagitAudio.cpp: off unless sagit_audio=N */
+ extern void sagit_fpc_start(void);           /* sagit_fpc.c, Job 4: off unless sagit_fpc=1 */
+ extern void sweet_gpu_init(void);
+@@ -1295,6 +1296,7 @@ sweet_ufs_init(bool probe_only)
+ 	sagit_fpc_start();
+ 	sweet_gpu_init();
+ 	sailfish_wlan_init();
++	sagit_bluetooth_init();
+ 	sagit_modem_init();
+ 	sagit_audio_init();
+ 	return 0;
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 215e7c3..62c8f45 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -468,7 +468,8 @@ static int sweet_priv_logged_count;
+  * nsurlsessiond and WebKit's network process open connections on behalf of
+  * other programs, without this there is no DNS and no web page. Granted only
+  * to a program whose own signature carries Apple's entitlement for it, and
+- * only with the USB network for iOS (boot-arg sagit_usb=3).
++ * only with a network for iOS: over USB (boot-arg sagit_usb=3) or Wi-Fi (sagit_wlan), or with Bluetooth (sagit_bt), whose music
++ * path is a Skywalk pipe that bluetoothd makes for itself.
+  */
+ static const struct {
+ 	int priv;
+@@ -480,6 +481,13 @@ static const struct {
+ 	{ PRIV_NET_PRIVILEGED_NECP_POLICIES, "com.apple.private.necp.policies" },
+ 	{ PRIV_NET_PRIVILEGED_NECP_MATCH, "com.apple.private.necp.match" },
+ 	{ PRIV_NETINET_RESERVEDPORT, "com.apple.private.network.reserved-port" },
++	{ PRIV_SKYWALK_REGISTER_USER_PIPE, "com.apple.private.skywalk.register-user-pipe" },
++	{ PRIV_SKYWALK_REGISTER_KERNEL_PIPE, "com.apple.private.skywalk.register-kernel-pipe" },
++	{ PRIV_SKYWALK_REGISTER_NET_IF, "com.apple.private.skywalk.register-net-if" },
++	{ PRIV_SKYWALK_REGISTER_FLOW_SWITCH, "com.apple.private.skywalk.register-flow-switch" },
++	{ PRIV_SKYWALK_OBSERVE_ALL, "com.apple.private.skywalk.observe-all" },
++	{ PRIV_SKYWALK_OBSERVE_STATS, "com.apple.private.skywalk.observe-stats" },
++	{ PRIV_SKYWALK_LOW_LATENCY_CHANNEL, "com.apple.private.skywalk.low-latency-channel" },
+ };
+ 
+ static bool
+@@ -488,10 +496,13 @@ sagit_net_priv(int priv)
+ 	static int mode = -1;
+ 
+ 	if (mode < 0) {
+-		int v = 0;
+-		mode = PE_parse_boot_argn("sagit_usb", &v, sizeof(v)) ? v : 0;
++		int usb = 0, wlan = 0, bt = 0;
++		(void)PE_parse_boot_argn("sagit_usb", &usb, sizeof(usb));
++		(void)PE_parse_boot_argn("sagit_wlan", &wlan, sizeof(wlan));
++		(void)PE_parse_boot_argn("sagit_bt", &bt, sizeof(bt));
++		mode = usb == 3 || wlan != 0 || bt != 0;
+ 	}
+-	if (mode != 3) {
++	if (mode == 0) {
+ 		return false;
+ 	}
+ 	for (size_t i = 0; i < sizeof(sagit_net_privs) / sizeof(sagit_net_privs[0]); i++) {
+diff --git a/iokit/Kernel/arm/SagitBluetooth.cpp b/iokit/Kernel/arm/SagitBluetooth.cpp
+new file mode 100644
+index 0000000..645f493
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitBluetooth.cpp
+@@ -0,0 +1,663 @@
++/*
++ * SagitBluetooth.cpp: the Mi 6's Bluetooth (WCN3990 on BLSP1 UART3) for iOS's bluetoothd.
++ *
++ * Boot argument sagit_bt: absent or 0 = off and nothing is touched, 1 = on, 9 = a simulated controller (VM, no hardware access).
++ * sagit_btlog=1 writes the first packets of every connection to the kernel log.
++ *
++ * iOS talks to its Bluetooth chip through the kernel control "com.apple.uart.bluetooth": a stream of H4 packets (01 command,
++ * 02 data, 04 event). BlueTool first loads a Broadcom firmware over it, then bluetoothd takes over (with
++ * BT_HCI_TRANSPORT=H4BC:POSIX:com.apple.uart.bluetooth,3000000 in its environment). Our chip is a Qualcomm one and its firmware
++ * is loaded here, so Broadcom's own commands (0xFC00 and up) are answered here and never reach it, and it is reported to iOS as
++ * the Broadcom chip that iOS has settings for. Everything else is the Bluetooth standard and passes unchanged.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <sys/kern_control.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/param.h>
++#include <sys/random.h>
++
++#define MP_ROWS sagit_bt_rows                   /* the last messages, for the diagnostic page (sweet_perf.c) */
++#include "SagitModemPage.h"
++#define BT_LOG(fmt, ...)        mp_log("SAGIT BT: " fmt "\n", ##__VA_ARGS__)
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" bool sweet_spi_attach(uint32_t intid, bool edge, void (*fn)(void *arg), void *arg);
++extern "C" bool sagit_rpm_select(void);                                 /* sweet_rpm.c */
++extern "C" bool sweet_rpm_smpa(unsigned smps, uint32_t uv);
++extern "C" bool sweet_rpm_ldoa_load(unsigned ldo, uint32_t uv, uint32_t ma);
++extern "C" bool sweet_rpm_kv_both(const char *what, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
++extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
++extern "C" void thread_set_thread_name(thread_t th, const char *name);
++extern "C" {
++void sagit_bluetooth_init(void);
++bool sagit_bt_state(char *out, size_t size);
++extern volatile bool sagit_bt_on;
++}
++volatile bool sagit_bt_on;                      /* the radio's supplies are shared with Wi-Fi: SagitModem.cpp leaves them on */
++
++#include "SagitFat.h"
++
++/* ---- the hardware under SagitBtLink.h (msm8998.dtsi blsp1_uart3_hs, gcc-msm8998.c, pinctrl-msm8998.c) */
++#define BT_UART_PA              0x0C171000ull
++#define BT_UART_IRQ             (32 + 109)
++#define BT_PINS_PA              (0x03400000ull + 0x900000 + 0x1000 * 45)        /* GPIO 45 TX, 46 RX, 47 CTS, 48 RFR */
++#define BT_PIN_FUNCTION         2u                                              /* blsp_uart3_a */
++#define GCC_PA                  0x00100000ull
++#define GCC_BRANCH_VOTE         0x52004         /* bit 17: blsp1_ahb */
++#define GCC_BLSP1_AHB           0x17004
++#define GCC_UART3               0x1E004
++#define GCC_UART3_RCG           0x1E00C         /* command, then config, M, N, D */
++
++static volatile uint8_t *bt_uart, *bt_gcc;
++
++static inline uint32_t
++io_rd(volatile uint8_t *b, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(b + off);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return v;
++}
++
++static inline void
++io_wr(volatile uint8_t *b, uint32_t off, uint32_t v)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(b + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static uint32_t bt_rd(uint32_t off) { return io_rd(bt_uart, off); }
++static void bt_wr(uint32_t off, uint32_t v) { io_wr(bt_uart, off, v); }
++static void bt_delay(unsigned us) { IODelay(us); }
++static void bt_sleep(unsigned ms) { IOSleep(ms); }
++
++static bool
++io_wait_clear(volatile uint8_t *b, uint32_t off, uint32_t bit)
++{
++	for (unsigned i = 0; i < 1000; i++) {
++		if ((io_rd(b, off) & bit) == 0) {
++			return true;
++		}
++		IODelay(5);
++	}
++	return false;
++}
++
++/* the UART's clock: GPLL0 (600 MHz) * m / n */
++static void
++bt_uart_clock(uint32_t m, uint32_t n)
++{
++	io_wr(bt_gcc, GCC_UART3_RCG + 8, m);
++	io_wr(bt_gcc, GCC_UART3_RCG + 12, ~(n - m) & 0xFFFF);
++	io_wr(bt_gcc, GCC_UART3_RCG + 16, ~n & 0xFFFF);
++	io_wr(bt_gcc, GCC_UART3_RCG + 4, 2u << 12 | 1u << 8 | 1u);
++	io_wr(bt_gcc, GCC_UART3_RCG, io_rd(bt_gcc, GCC_UART3_RCG) | 1);
++	if (!io_wait_clear(bt_gcc, GCC_UART3_RCG, 1)) {
++		BT_LOG("the clock did not change (%#x)", io_rd(bt_gcc, GCC_UART3_RCG));
++	}
++}
++
++#include "SagitBtLink.h"
++
++/* ---- packets for iOS made here: queued, so that only the serving thread writes to the socket */
++static IOLock *bt_lock;                         /* the queue below */
++static uint8_t bt_made[8192];                   /* {length 16, packet} */
++static uint32_t bt_made_r, bt_made_w;
++static int bt_wake_event;
++
++static void
++bt_make(const uint8_t *p, uint32_t n)
++{
++	IOLockLock(bt_lock);
++	if (sizeof(bt_made) - (bt_made_w - bt_made_r) >= n + 2) {
++		bt_made[bt_made_w++ % sizeof(bt_made)] = (uint8_t)n;
++		bt_made[bt_made_w++ % sizeof(bt_made)] = (uint8_t)(n >> 8);
++		for (uint32_t i = 0; i < n; i++) {
++			bt_made[bt_made_w++ % sizeof(bt_made)] = p[i];
++		}
++	}
++	IOLockUnlock(bt_lock);
++	thread_wakeup((event_t)&bt_wake_event);
++}
++
++static uint32_t
++bt_made_take(uint8_t *out, uint32_t max)
++{
++	uint32_t n = 0;
++	IOLockLock(bt_lock);
++	if (bt_made_r != bt_made_w) {
++		n = bt_made[bt_made_r % sizeof(bt_made)] | (uint32_t)bt_made[(bt_made_r + 1) % sizeof(bt_made)] << 8;
++		bt_made_r += 2;
++		for (uint32_t i = 0; i < n; i++, bt_made_r++) {
++			if (i < max) {
++				out[i] = bt_made[bt_made_r % sizeof(bt_made)];
++			}
++		}
++		n = MIN(n, max);
++	}
++	IOLockUnlock(bt_lock);
++	return n;
++}
++
++/* Command Complete with status 0 and n more bytes */
++static void
++bt_make_done(uint16_t opcode, const uint8_t *more, uint8_t n)
++{
++	uint8_t p[7 + 248] = { 0x04, 0x0e, (uint8_t)(4 + n), 1, (uint8_t)opcode, (uint8_t)(opcode >> 8), 0 };
++	if (more != NULL) {
++		memcpy(p + 7, more, n);
++	}
++	bt_make(p, 7u + n);
++}
++
++#include "SagitBtSim.h"
++
++/* ---- iOS's side */
++static kern_ctl_ref bt_ctl;
++static u_int32_t bt_unit;
++static volatile bool bt_ready, bt_failed, bt_user, bt_sim;
++static const char *volatile bt_step = "waits";
++static uint32_t bt_trace, bt_traced, bt_up_count, bt_down_count, bt_full;
++static volatile uint32_t bt_irqs;
++static struct bt_chip bt_chip;
++static IOLock *bt_send_lock;
++static uint8_t bt_out[2048];
++static uint32_t bt_out_n;
++static uint8_t bt_termios[0x48];                /* struct termios of a 64-bit program; kept and given back, never used */
++
++static void
++bt_show(const char *way, const uint8_t *p, uint32_t n)
++{
++	char line[3 * 20 + 1] = "";
++	if (bt_trace == 0 || bt_traced >= 400) {
++		return;
++	}
++	bt_traced++;
++	for (uint32_t i = 0; i < n && i < 20; i++) {
++		snprintf(line + 3 * i, 4, "%02x ", p[i]);
++	}
++	BT_LOG("%s %u: %s", way, n, line);
++}
++
++/* A whole packet to iOS. A full socket holds everything up for a while, and with it the chip; nothing gets lost. */
++static void
++bt_up(const uint8_t *p, uint32_t n)
++{
++	bt_show("chip", p, n);
++	for (unsigned i = 0; bt_user && i < 1000; i++) {
++		errno_t error = ctl_enqueuedata(bt_ctl, bt_unit, __DECONST(uint8_t *, p), n, 0);
++		if (error != ENOBUFS && error != ENOMEM) {
++			bt_up_count++;
++			return;
++		}
++		bt_full++;
++		IOSleep(2);
++	}
++}
++
++/* A whole packet from the chip */
++static void
++bt_from_chip(uint8_t *p, uint32_t n)
++{
++	if (p[0] == 0x02 && ((p[1] | p[2] << 8) & ~1) == 0x2EDC) {
++		return;                                 /* the chip's own log on two reserved handles */
++	}
++	if (p[0] == 0x04 && p[1] == 0x0e && n >= 15 && p[6] == 0) {
++		uint16_t opcode = (uint16_t)(p[4] | p[5] << 8);
++		if (opcode == 0x1001) {                 /* Read Local Version: iOS knows a Broadcom BCM4357 */
++			p[11] = 0x0F;
++			p[12] = 0;
++			p[13] = 0x0E;
++			p[14] = 0x42;
++		} else if (opcode == 0x1002 && n >= 7 + 64) {
++			p[7 + 18] |= 0x0C;                  /* erroneous data reporting: iOS insists, answered in bt_from_ios() */
++		}
++	}
++	bt_up(p, n);
++}
++
++/* A whole packet from iOS */
++static void
++bt_from_ios(const uint8_t *p, uint32_t n)
++{
++	bt_show("iOS ", p, n);
++	bt_down_count++;
++	if (p[0] == 0x01) {
++		uint16_t opcode = (uint16_t)(p[1] | p[2] << 8);
++		if (opcode >= 0xFC00) {
++			/* Broadcom's own. Its answers are read with a smallest length and some compare the parameters: echo, then zeros. */
++			uint8_t more[32] = {};
++			memcpy(more, p + 4, MIN(p[3], 16));
++			bt_make_done(opcode, more, sizeof(more));
++			return;
++		}
++		if (opcode == 0x0C5A || opcode == 0x0C5B) {
++			uint8_t off = 0;
++			bt_make_done(opcode, &off, opcode == 0x0C5A ? 1 : 0);
++			return;
++		}
++	}
++	if (bt_sim) {
++		bt_sim_packet(p, n);
++	} else {
++		(void)bt_write(p, n);
++		thread_wakeup((event_t)&bt_wake_event);
++	}
++}
++
++/* The length of a packet as far as p tells: 0 more bytes needed, ~0 not a packet */
++static uint32_t
++bt_length(const uint8_t *p, uint32_t n)
++{
++	switch (p[0]) {
++	case 0x01: return n < 4 ? 0 : 4u + p[3];
++	case 0x02: return n < 5 ? 0 : 5u + (p[3] | (uint32_t)p[4] << 8);
++	case 0x03: return n < 4 ? 0 : 4u + p[3];
++	case 0x04: return n < 3 ? 0 : 3u + p[2];
++	}
++	return ~0u;
++}
++
++static errno_t
++bt_ctl_send(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *info, mbuf_t m, __unused int flags)
++{
++	IOLockLock(bt_send_lock);
++	for (mbuf_t b = m; b != NULL; b = mbuf_next(b)) {
++		const uint8_t *d = (const uint8_t *)mbuf_data(b);
++		for (size_t i = 0; i < mbuf_len(b); i++) {
++			bt_out[bt_out_n++] = d[i];
++			uint32_t need = bt_length(bt_out, bt_out_n);
++			if (need == ~0u || need > sizeof(bt_out)) {
++				bt_out_n = 0;
++			} else if (need != 0 && bt_out_n == need) {
++				bt_from_ios(bt_out, need);
++				bt_out_n = 0;
++			}
++		}
++	}
++	IOLockUnlock(bt_send_lock);
++	mbuf_freem(m);
++	return 0;
++}
++
++static errno_t
++bt_ctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, __unused void **info)
++{
++	for (unsigned i = 0; i < 300 && !bt_ready && !bt_failed; i++) {
++		IOSleep(100);                           /* the chip needs a few seconds after the start */
++	}
++	if (!bt_ready) {
++		return ENXIO;
++	}
++	IOLockLock(bt_send_lock);
++	bool busy = bt_user;
++	if (!busy) {
++		bt_unit = sac->sc_unit;
++		bt_out_n = 0;
++		bt_traced = 0;
++		bt_user = true;
++	}
++	IOLockUnlock(bt_send_lock);
++	BT_LOG("%s", busy ? "a second program wants the chip" : "iOS is connected");
++	return busy ? EBUSY : 0;
++}
++
++static errno_t
++bt_ctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *info)
++{
++	if (bt_user && unit == bt_unit) {
++		bt_user = false;
++		BT_LOG("iOS is gone; %u packets up, %u down, socket full %u times", bt_up_count, bt_down_count, bt_full);
++	}
++	return 0;
++}
++
++/* The options are the terminal calls TIOCGETA and TIOCSETA(W, F). */
++static errno_t
++bt_ctl_setopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *info, int opt, void *data, size_t len)
++{
++	uint32_t call = (uint32_t)opt;
++	if (call != 0x80487414u && call != 0x80487415u && call != 0x80487416u) {
++		return ENOPROTOOPT;
++	}
++	if (data == NULL || len != sizeof(bt_termios)) {
++		return EINVAL;
++	}
++	memcpy(bt_termios, data, len);
++	return 0;
++}
++
++static errno_t
++bt_ctl_getopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *info, int opt, void *data, size_t *len)
++{
++	if ((uint32_t)opt != 0x40487413u) {
++		return ENOPROTOOPT;
++	}
++	if (data != NULL) {
++		if (*len < sizeof(bt_termios)) {
++			return EINVAL;
++		}
++		memcpy(data, bt_termios, sizeof(bt_termios));
++	}
++	*len = sizeof(bt_termios);
++	return 0;
++}
++
++static bool
++bt_register(void)
++{
++	struct kern_ctl_reg reg = {};
++	uint64_t flags = 0x38B00, speed = 115200;       /* 8 bits, receiver on, RTS and CTS */
++	strlcpy(reg.ctl_name, "com.apple.uart.bluetooth", sizeof(reg.ctl_name));
++	reg.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;
++	reg.ctl_recvsize = 0x10000;
++	reg.ctl_connect = bt_ctl_connect;
++	reg.ctl_disconnect = bt_ctl_disconnect;
++	reg.ctl_send = bt_ctl_send;
++	reg.ctl_setopt = bt_ctl_setopt;
++	reg.ctl_getopt = bt_ctl_getopt;
++	memcpy(bt_termios + 0x10, &flags, 8);
++	memcpy(bt_termios + 0x38, &speed, 8);
++	memcpy(bt_termios + 0x40, &speed, 8);
++	errno_t error = ctl_register(&reg, &bt_ctl);
++	if (error != 0) {
++		BT_LOG("the control could not be registered (%d)", error);
++	}
++	return error == 0;
++}
++
++/* ---- serving */
++static void
++bt_irq(__unused void *arg)
++{
++	bt_wr(UD_IMR, 0);
++	(void)bt_rd(UD_SR);
++	bt_irqs++;
++	thread_wakeup((event_t)&bt_wake_event);
++}
++
++static void
++bt_serve(void)
++{
++	static uint8_t pkt[4096];
++	uint32_t n = 0, quiet = 0, noise = 0;
++	bool irq = !bt_sim && sweet_spi_attach(BT_UART_IRQ, false, bt_irq, NULL);
++	for (;;) {
++		bool work = false;
++		uint8_t made[260];
++		for (uint32_t m; (m = bt_made_take(made, sizeof(made))) != 0;) {
++			bt_sim ? bt_from_chip(made, m) : bt_up(made, m);
++			work = true;
++		}
++		if (!bt_sim && bt_rx_poll()) {
++			work = true;
++		}
++		while (bt_in_r != bt_in_w) {
++			pkt[n++] = bt_in[bt_in_r++ % sizeof(bt_in)];
++			uint32_t need = bt_length(pkt, n);
++			if (need == ~0u || need > sizeof(pkt) || pkt[0] == 0x01) {
++				if (noise++ < 10) {
++					BT_LOG("receive: byte %#x is no packet", pkt[0]);
++				}
++				n = 0;
++			} else if (need != 0 && n == need) {
++				bt_from_chip(pkt, n);
++				n = 0;
++			}
++		}
++		if (work) {
++			quiet = 0;
++			continue;
++		}
++		/* Interrupts wake us. The time limit is for a lost one, and for a phone where they do not come at all. */
++		uint32_t ms = bt_sim || (irq && bt_irqs != 0) ? 100 : quiet < 300 ? 1 : 10;
++		quiet += ms;
++		if (n != 0 && quiet >= 300) {
++			BT_LOG("receive: %u bytes of an unfinished packet dropped (type %u)", n, pkt[0]);
++			n = 0;
++		}
++		assert_wait_timeout((event_t)&bt_wake_event, THREAD_UNINT, ms, NSEC_PER_MSEC);
++		IOLockLock(bt_lock);
++		bool more = bt_made_r != bt_made_w;
++		IOLockUnlock(bt_lock);
++		if (more) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++		} else if (irq) {
++			bt_wr(UD_IMR, UD_EV_STALE | UD_EV_LEVEL);
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++/* ---- the chip's start on the phone */
++
++/* Supplies as in Xiaomi's device tree (bt_wcn3990), all as votes to the power processor. */
++static bool
++bt_power(void)
++{
++	if (!sagit_rpm_select()) {
++		return false;
++	}
++	bool io = sweet_rpm_smpa(3, 1352000), xtal = sweet_rpm_smpa(5, 2040000);
++	bool core = sweet_rpm_ldoa_load(7, 1800000, 100), pa = sweet_rpm_ldoa_load(17, 1304000, 100);
++	bool ldo = sweet_rpm_ldoa_load(25, 3312000, 100);
++	bool clock = sweet_rpm_kv_both("RF_CLK2", 0x616B6C63u, 5, 0x6E657773u, 1) &&       /* "clka": "swen", "pccb" */
++	    sweet_rpm_kv_both("RF_CLK2 pin", 0x616B6C63u, 5, 0x62636370u, 1);
++	bool chip = sweet_rpm_kv_both("BOB", 0x62626F62u, 1, 0x6E657773u, 1) &&             /* "bobb": "swen", "pcv1" */
++	    sweet_rpm_kv_both("BOB pin 1", 0x62626F62u, 1, 0x31766370u, 3600000);
++	BT_LOG("supplies: io %d crystal %d core %d amplifier %d 3.3 V %d clock %d chip %d", io, xtal, core, pa, ldo, clock, chip);
++	return core && pa && ldo && clock;
++}
++
++static uint8_t *
++bt_file(struct fat *fat, const char *path, uint32_t *size)
++{
++	struct fat_file ff = {};
++	if (!fat_open_path(fat, path, &ff) || ff.dir || ff.size < 16 || ff.size > 0x100000) {
++		BT_LOG("firmware file %s is missing", path);
++		return NULL;
++	}
++	uint8_t *p = (uint8_t *)IOMallocData(ff.size);
++	if (p != NULL && fat_read(fat, &ff, 0, p, ff.size) != 0) {
++		IOFreeData(p, ff.size);
++		p = NULL;
++	}
++	*size = ff.size;
++	return p;
++}
++
++static bool
++bt_chip_start(const uint8_t address[6])
++{
++	bt_step = "power";
++	if (!bt_power()) {
++		return false;
++	}
++	bt_step = "port";
++	bt_gcc = (volatile uint8_t *)ml_io_map(GCC_PA, 0x90000);
++	bt_uart = (volatile uint8_t *)ml_io_map(BT_UART_PA, 0x1000);
++	volatile uint8_t *pins = (volatile uint8_t *)ml_io_map(BT_PINS_PA, 0x4000);
++	if (bt_gcc == NULL || bt_uart == NULL || pins == NULL) {
++		return false;
++	}
++	io_wr(bt_gcc, GCC_BRANCH_VOTE, io_rd(bt_gcc, GCC_BRANCH_VOTE) | 1u << 17);
++	bt_uart_clock(192, 15625);
++	io_wr(bt_gcc, GCC_UART3, io_rd(bt_gcc, GCC_UART3) | 1);
++	if (!io_wait_clear(bt_gcc, GCC_BLSP1_AHB, 1u << 31) || !io_wait_clear(bt_gcc, GCC_UART3, 1u << 31)) {
++		BT_LOG("clocks do not run (bus %#x, port %#x)", io_rd(bt_gcc, GCC_BLSP1_AHB), io_rd(bt_gcc, GCC_UART3));
++		return false;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		io_wr(pins, 0x1000 * i, BT_PIN_FUNCTION << 2);          /* 2 mA, no pull */
++	}
++	IOSleep(10);
++	bt_step = "no answer";
++	bool awake = false;
++	for (unsigned i = 0; i < 3 && !awake; i++) {
++		awake = bt_wake(&bt_chip);
++	}
++	if (!awake) {
++		BT_LOG("the chip does not answer (status %#x, events %#x)", bt_rd(UD_SR), bt_rd(UD_ISR));
++		return false;
++	}
++	BT_LOG("chip: product %#x rom %#x patch %#x soc %#x, firmware %02x", bt_chip.product, bt_chip.rom, bt_chip.patch, bt_chip.soc,
++	    bt_chip.version);
++	bt_step = "firmware files";
++	struct fat *fat = (struct fat *)IOMallocData(sizeof(*fat));
++	uint8_t *patch = NULL, *nvm = NULL;
++	uint32_t patch_size = 0, nvm_size = 0;
++	char name[32];
++	bool ok = false;
++	if (fat != NULL && fat_mount(fat, "bluetooth")) {
++		snprintf(name, sizeof(name), "image/crbtfw%02x.tlv", bt_chip.version);
++		patch = bt_file(fat, name, &patch_size);
++		snprintf(name, sizeof(name), "image/crnv%02x.bin", bt_chip.version);
++		nvm = bt_file(fat, name, &nvm_size);
++	}
++	if (patch != NULL && nvm != NULL) {
++		bt_step = "firmware";
++		bt_speed_up(&bt_chip);
++		ok = bt_start(&bt_chip, patch, patch_size, nvm, nvm_size, address);
++	}
++	if (patch != NULL) {
++		IOFreeData(patch, patch_size);
++	}
++	if (nvm != NULL) {
++		IOFreeData(nvm, nvm_size);
++	}
++	if (fat != NULL) {
++		IOFreeData(fat, sizeof(*fat));
++	}
++	return ok;
++}
++
++/* ---- what iOS looks for in the device list */
++class SagitBluetoothNub : public IOService
++{
++	OSDeclareDefaultStructors(SagitBluetoothNub);
++};
++OSDefineMetaClassAndStructors(SagitBluetoothNub, IOService);
++
++/* The Wi-Fi module's maker: with it iOS picks the settings for its Bluetooth chip (MobileGestalt WifiVendor). */
++class AppleOLYHAL : public IOService
++{
++	OSDeclareDefaultStructors(AppleOLYHAL);
++};
++OSDefineMetaClassAndStructors(AppleOLYHAL, IOService);
++
++static IOService *bt_nub;
++
++static void
++bt_property(IORegistryEntry *e, const char *key, const void *data, unsigned size)
++{
++	OSData *d = OSData::withBytes(data, size);
++	if (d != NULL) {
++		e->setProperty(key, d);
++		d->release();
++	}
++}
++
++static void
++bt_publish(const uint8_t address[6])
++{
++	IOService *platform = IOService::getPlatform();
++	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	if (chosen != NULL) {
++		bt_property(chosen, "mac-address-bluetooth0", address, 6);
++		chosen->release();
++	}
++	AppleOLYHAL *maker = OSTypeAlloc(AppleOLYHAL);
++	if (maker != NULL && maker->init() && platform != NULL) {
++		maker->setProperty("vendor-id", "Murata");
++		if (maker->attach(platform)) {
++			maker->registerService();
++		}
++	}
++	OSSafeReleaseNULL(maker);
++	SagitBluetoothNub *nub = OSTypeAlloc(SagitBluetoothNub);
++	if (nub != NULL && nub->init() && platform != NULL) {
++		uint32_t encoding = 3, speed = 3000000;
++		nub->setName("bluetooth");
++		bt_property(nub, "name", "bluetooth", 10);
++		bt_property(nub, "local-mac-address", address, 6);
++		bt_property(nub, "transport-encoding", &encoding, 4);
++		bt_property(nub, "transport-speed", &speed, 4);
++		if (nub->attach(platform)) {
++			nub->registerService();
++			bt_nub = nub;                       /* keeps the reference */
++			return;
++		}
++	}
++	OSSafeReleaseNULL(nub);
++	BT_LOG("the device could not be published");
++}
++
++/* A made-up address of the "locally administered" kind; the phone's own lies in the modem's memory. */
++static const uint8_t bt_address[6] = { 0x02, 0x53, 0x41, 0x47, 0x49, 0x54 };
++
++static void
++bt_thread(__unused void *arg, __unused wait_result_t w)
++{
++	thread_set_thread_name(current_thread(), "sagit bluetooth");
++	if (!bt_sim && !bt_chip_start(bt_address)) {
++		BT_LOG("not started: %s", bt_step);
++		bt_failed = true;
++		if (bt_nub != NULL) {
++			bt_nub->terminate();
++		}
++		thread_terminate(current_thread());
++		return;
++	}
++	bt_step = "ready";
++	bt_ready = true;
++	BT_LOG("ready%s", bt_sim ? " (simulated)" : "");
++	bt_serve();
++}
++
++/* For the strip (sweet_perf.c). False without sagit_bt. */
++bool
++sagit_bt_state(char *out, size_t size)
++{
++	if (!sagit_bt_on) {
++		return false;
++	}
++	if (!bt_ready) {
++		snprintf(out, size, "BLUETOOTH %s%s", bt_failed ? "STOPPED: " : "starts: ", bt_step);
++	} else {
++		snprintf(out, size, "BLUETOOTH %s%s, iOS %s, %u in %u out | irq %u, bad %u/%u/%u", bt_step, bt_sim ? " SIM" : bt_chip.fast ? "" : " slow",
++		    bt_user ? "on" : "off", bt_up_count, bt_down_count, bt_irqs, bt_resyncs, bt_overruns, bt_lost);
++	}
++	return true;
++}
++
++void
++sagit_bluetooth_init(void)
++{
++	int on = 0;
++	thread_t t;
++	if (!PE_parse_boot_argn("sagit_bt", &on, sizeof(on)) || (on != 1 && on != 9)) {
++		return;
++	}
++	(void)PE_parse_boot_argn("sagit_btlog", &bt_trace, sizeof(bt_trace));
++	bt_sim = on == 9;
++	bt_lock = IOLockAlloc();
++	bt_send_lock = IOLockAlloc();
++	if (bt_lock == NULL || bt_send_lock == NULL || !bt_register()) {
++		return;
++	}
++	sagit_bt_on = true;
++	bt_publish(bt_address);                         /* before iOS starts: it looks once */
++	if (kernel_thread_start_priority(bt_thread, NULL, 80, &t) == KERN_SUCCESS) {        /* above the apps, below real time */
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SagitBtLink.h b/iokit/Kernel/arm/SagitBtLink.h
+new file mode 100644
+index 0000000..de908b2
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitBtLink.h
+@@ -0,0 +1,523 @@
++/*
++ * SagitBtLink.h: the wire to the Mi 6's Bluetooth chip (WCN3990) and the chip's start.
++ *
++ * The chip hangs on the UART "BLSP1 UART3" (a UARTDM 1.4 block): 115200 baud at first, 3.2 Mbit/s once it agreed to it.
++ * Start of the chip: a wake byte at 2400 baud and one at 115200, version question, new speed, two firmware files (the patch
++ * and its settings), address, HCI reset. Register meanings and the order are those of Linux (msm_serial.c, hci_qca.c, btqca.c).
++ *
++ * No kernel calls in here, so the same code runs on the PC against a simulated port (tests/test-bt-link.c). The including file
++ * provides: bt_rd(offset), bt_wr(offset, value), bt_delay(us), bt_sleep(ms), bt_uart_clock(m, n) and BT_LOG(format, ...).
++ */
++
++/* UARTDM 1.4 */
++#define UD_MR1                  0x00
++#define UD_MR2                  0x04
++#define UD_SR                   0x08            /* read */
++#define UD_CSR                  0x08            /* write: the bit rate */
++#define UD_CR                   0x10
++#define UD_ISR                  0x14            /* read: events, masked or not */
++#define UD_IMR                  0x14            /* write: which events interrupt */
++#define UD_IPR                  0x18
++#define UD_TFWR                 0x1C
++#define UD_RFWR                 0x20
++#define UD_DMRX                 0x34
++#define UD_RX_SNAP              0x38
++#define UD_DMEN                 0x3C
++#define UD_NCF_TX               0x40
++#define UD_RXFS                 0x50
++#define UD_FIFO                 0x70
++
++#define UD_SR_RX_READY          (1u << 0)
++#define UD_SR_TX_READY          (1u << 2)
++#define UD_SR_TX_EMPTY          (1u << 3)
++#define UD_SR_OVERRUN           (1u << 4)
++#define UD_EV_STALE             (1u << 3)
++#define UD_EV_LEVEL             (1u << 4)
++#define UD_CR_RX_ON             (1u << 0)
++#define UD_CR_TX_ON             (1u << 2)
++#define UD_CMD(n)               ((uint32_t)(n) << 4)
++#define UD_CMD_RESET_RX         UD_CMD(1)
++#define UD_CMD_RESET_TX         UD_CMD(2)
++#define UD_CMD_RESET_ERR        UD_CMD(3)
++#define UD_CMD_RESET_BREAK      UD_CMD(4)
++#define UD_CMD_RESET_CTS        UD_CMD(7)
++#define UD_CMD_RESET_STALE      UD_CMD(8)
++#define UD_CMD_SET_RFR          UD_CMD(13)
++#define UD_CMD_RESET_RFR        UD_CMD(14)
++#define UD_CMD_PROTECTION       UD_CMD(16)
++#define UD_CMD_STALE_ON         UD_CMD(80)
++
++#define UD_MR1_FLOW             (48u | 1u << 6 | 1u << 7)       /* the chip may send up to 48 words; its line gates ours */
++#define UD_MR2_8N1              (3u << 4 | 1u << 2)
++#define UD_IPR_LAST             0x20u
++
++/* ---- receive */
++static uint8_t bt_in[16384];
++static uint32_t bt_in_r, bt_in_w;               /* free running; only the receiving thread touches them */
++static uint32_t bt_taken;                       /* bytes read since the last end of a burst */
++static uint32_t bt_resyncs, bt_overruns, bt_lost;
++
++static void
++bt_in_put(uint32_t word, unsigned n)
++{
++	for (unsigned i = 0; i < n; i++) {
++		if (bt_in_w - bt_in_r == sizeof(bt_in)) {
++			bt_lost++;
++		} else {
++			bt_in[bt_in_w++ % sizeof(bt_in)] = (uint8_t)(word >> (8 * i));
++		}
++	}
++}
++
++static void
++bt_rx_arm(void)
++{
++	bt_wr(UD_DMRX, 0xFFFFFF);
++	bt_wr(UD_CR, UD_CMD_STALE_ON);
++}
++
++/*
++ * Moves what has arrived into bt_in. The FIFO holds words of four bytes. The last word of a burst can hold fewer; the port
++ * pushes it only after the line was quiet for a while ("stale") and then says how many bytes the burst had (RX_SNAP).
++ * Until then one word always stays in the FIFO: with an empty FIFO the port reports no end and starts its count over, and the
++ * next burst would be cut in the wrong place (Linux leaves words behind for the same reason: it reads only up to its level).
++ * True if something came.
++ */
++static bool
++bt_rx_poll(void)
++{
++	static uint32_t late;
++	uint32_t before = bt_in_w, words = bt_rd(UD_RXFS) & 0x7F;       /* before the event: only whole words */
++	if ((bt_rd(UD_SR) & UD_SR_OVERRUN) != 0) {
++		bt_wr(UD_CR, UD_CMD_RESET_ERR);
++		bt_overruns++;
++	}
++	if ((bt_rd(UD_ISR) & UD_EV_STALE) == 0) {
++		if (words < 2) {
++			return false;
++		}
++		for (uint32_t n = 1; n < words; n++, bt_taken += 4) {
++			bt_in_put(bt_rd(UD_FIFO), 4);
++		}
++		bt_rx_arm();                            /* after every batch, as Linux does; without it the end event stays away */
++		return true;
++	}
++	uint32_t total = bt_rd(UD_RX_SNAP);
++	int32_t have = 4 * (int32_t)(bt_rd(UD_RXFS) & 0x7F);
++	int32_t left = (int32_t)(total - bt_taken);
++	if (left > have && left <= have + 16 && late < 3) {
++		late++;                                 /* the last words are still on their way into the FIFO; the event stays set */
++		return false;
++	}
++	late = 0;
++	if (left < 0 || left > have) {
++		/* should not happen; then the FIFO is the rest and only its last word can be a part one */
++		left = have == 0 ? 0 : have - 4 + (int32_t)((total & 3) != 0 ? total & 3 : 4);
++		if (bt_resyncs++ < 10) {
++			BT_LOG("receive: count %u does not fit %u read, %d in the FIFO: taking %d", total, bt_taken, have, left);
++		}
++	}
++	for (; left > 0; left -= 4) {                   /* by count: a part word sets no ready bit */
++		bt_in_put(bt_rd(UD_FIFO), left < 4 ? (unsigned)left : 4);
++	}
++	bt_taken = 0;
++	bt_wr(UD_CR, UD_CMD_RESET_STALE);
++	bt_rx_arm();
++	return bt_in_w != before;
++}
++
++static void
++bt_rx_flush(void)
++{
++	for (unsigned i = 0; i < 128 && (bt_rd(UD_SR) & UD_SR_RX_READY) != 0; i++) {
++		(void)bt_rd(UD_FIFO);
++	}
++	bt_wr(UD_CR, UD_CMD_RESET_STALE);
++	bt_rx_arm();
++	bt_in_r = bt_in_w;
++	bt_taken = 0;
++}
++
++/* ---- the port */
++static void
++bt_flow(bool on)
++{
++	bt_wr(UD_MR1, on ? UD_MR1_FLOW : 0);
++	bt_wr(UD_CR, on ? UD_CMD_SET_RFR : UD_CMD_RESET_RFR);   /* off: the chip must hold back */
++}
++
++/* rate: the divider code. stale: characters of silence that end a burst. Flow control is off afterwards. */
++static void
++bt_port(uint32_t rate, uint32_t stale)
++{
++	static const uint32_t reset[] = { UD_CMD_PROTECTION, UD_CMD_RESET_RX, UD_CMD_RESET_TX, UD_CMD_RESET_ERR,
++		UD_CMD_RESET_BREAK, UD_CMD_RESET_CTS, UD_CMD_RESET_RFR };
++	bt_wr(UD_IMR, 0);
++	bt_wr(UD_CSR, rate);
++	bt_wr(UD_IPR, (stale & 0x1F) | UD_IPR_LAST | (stale >> 5) << 7);
++	bt_wr(UD_RFWR, 16);
++	bt_wr(UD_TFWR, 10);
++	for (unsigned i = 0; i < sizeof(reset) / sizeof(reset[0]); i++) {
++		bt_wr(UD_CR, reset[i]);
++	}
++	bt_wr(UD_DMEN, 0);
++	bt_wr(UD_MR1, 0);
++	bt_wr(UD_MR2, UD_MR2_8N1);
++	bt_wr(UD_CR, UD_CR_TX_ON | UD_CR_RX_ON);
++	bt_wr(UD_CR, UD_CMD_RESET_STALE);
++	bt_rx_arm();
++	bt_taken = 0;
++}
++
++static bool
++bt_tx_wait(uint32_t bit)
++{
++	for (unsigned i = 0; i < 20; i++) {
++		if ((bt_rd(UD_SR) & bit) != 0) {
++			return true;
++		}
++		bt_delay(5);
++	}
++	for (unsigned ms = 0; ms < 1000; ms++) {        /* the chip may hold us back for long: sleep, do not spin */
++		bt_sleep(1);
++		if ((bt_rd(UD_SR) & bit) != 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++bt_write(const uint8_t *p, uint32_t n)
++{
++	if (n == 0) {
++		return true;
++	}
++	if (!bt_tx_wait(UD_SR_TX_EMPTY)) {
++		goto stuck;
++	}
++	bt_wr(UD_NCF_TX, n);
++	(void)bt_rd(UD_NCF_TX);
++	for (uint32_t at = 0; at < n; at += 4) {
++		uint32_t word = 0;
++		for (uint32_t i = 0; i < 4 && at + i < n; i++) {
++			word |= (uint32_t)p[at + i] << (8 * i);
++		}
++		if (!bt_tx_wait(UD_SR_TX_READY)) {
++			goto stuck;
++		}
++		bt_wr(UD_FIFO, word);
++	}
++	return true;
++stuck:
++	BT_LOG("send: the chip takes nothing (status %#x), %u bytes dropped", bt_rd(UD_SR), n);
++	bt_wr(UD_CR, UD_CMD_RESET_TX);
++	bt_wr(UD_CR, UD_CR_TX_ON);
++	return false;
++}
++
++/* ---- HCI during the start: one command, then its answer */
++static int
++bt_byte(unsigned ms)
++{
++	for (unsigned t = 0;; t++) {
++		if (bt_in_r != bt_in_w || bt_rx_poll()) {
++			return bt_in[bt_in_r++ % sizeof(bt_in)];
++		}
++		if (t >= ms * 5) {
++			return -1;
++		}
++		bt_delay(200);
++	}
++}
++
++/* The next event: its length, -1 when none came in time. Data packets (the chip's own log) are skipped. */
++static int
++bt_event(uint8_t *code, uint8_t param[255], unsigned ms)
++{
++	for (;;) {
++		int type = bt_byte(ms);
++		if (type < 0) {
++			return -1;
++		}
++		if (type == 0x02) {
++			int h[4];
++			for (unsigned i = 0; i < 4; i++) {
++				h[i] = bt_byte(50);
++				if (h[i] < 0) {
++					return -1;
++				}
++			}
++			for (int i = h[2] | h[3] << 8; i > 0; i--) {
++				(void)bt_byte(50);
++			}
++		} else if (type == 0x04) {
++			int c = bt_byte(50), n = c < 0 ? -1 : bt_byte(50);
++			for (int i = 0; i < n; i++) {
++				int b = bt_byte(50);
++				if (b < 0) {
++					return -1;
++				}
++				param[i] = (uint8_t)b;
++			}
++			if (n >= 0) {
++				*code = (uint8_t)c;
++			}
++			return n;
++		}
++		/* anything else is noise from the change of speed */
++	}
++}
++
++static bool
++bt_command(uint16_t opcode, const uint8_t *param, uint8_t n)
++{
++	uint8_t pkt[4 + 255] = { 0x01, (uint8_t)opcode, (uint8_t)(opcode >> 8), n };
++	for (unsigned i = 0; i < n; i++) {
++		pkt[4 + i] = param[i];
++	}
++	return bt_write(pkt, 4u + n);
++}
++
++/* A command with its Command Complete (out: status and the rest) or a failing Command Status. The length, -1: none came. */
++static int
++bt_ask(uint16_t opcode, const uint8_t *param, uint8_t n, uint8_t out[255])
++{
++	uint8_t code = 0, ev[255];
++	if (!bt_command(opcode, param, n)) {
++		return -1;
++	}
++	for (unsigned k = 0; k < 8; k++) {
++		int len = bt_event(&code, ev, 1000);
++		if (len < 0) {
++			break;
++		}
++		if (code == 0x0e && len >= 4 && (ev[1] | ev[2] << 8) == opcode) {
++			for (int i = 3; i < len; i++) {
++				out[i - 3] = ev[i];
++			}
++			return len - 3;
++		}
++		if (code == 0x0f && len >= 4 && (ev[2] | ev[3] << 8) == opcode && ev[0] != 0) {
++			out[0] = ev[0];
++			return 1;
++		}
++	}
++	BT_LOG("command %#06x: no answer (status %#x, events %#x)", opcode, bt_rd(UD_SR), bt_rd(UD_ISR));
++	return -1;
++}
++
++/* A Qualcomm loader command (0xFC00) and its event {0xff: 0, kind, data}. */
++static int
++bt_loader(const uint8_t *param, uint8_t n, uint8_t kind, uint8_t out[255], bool wait)
++{
++	uint8_t code = 0, ev[255];
++	if (!bt_command(0xFC00, param, n)) {
++		return -1;
++	}
++	for (unsigned k = 0; wait && k < 8; k++) {
++		int len = bt_event(&code, ev, 1500);
++		if (len < 0) {
++			return -1;
++		}
++		if (code == 0xff && len >= 2 && ev[0] == 0 && ev[1] == kind) {
++			for (int i = 2; i < len; i++) {
++				out[i - 2] = ev[i];
++			}
++			return len - 2;
++		}
++	}
++	return wait ? -1 : 0;
++}
++
++/* ---- the firmware files */
++#define BT_SEGMENT              243
++
++/*
++ * The settings file is a list of entries {id 16, length 16, 8 bytes, data}. Entry 17 holds the transport: no sleep protocol on
++ * the wire (we do not speak it) and the speed the chip keeps after its reset. Entry 27: no deep sleep.
++ */
++static unsigned
++bt_settings(uint8_t *p, uint32_t size, uint8_t speed)
++{
++	unsigned found = 0;
++	for (uint32_t at = 0; at + 12 <= size;) {
++		uint32_t id = p[at] | p[at + 1] << 8, n = p[at + 2] | p[at + 3] << 8;
++		uint8_t *d = p + at + 12;
++		if (n > size - at - 12) {
++			break;
++		}
++		if (id == 17 && n >= 3) {
++			d[0] &= 0x7F;
++			d[2] = speed;
++			found |= 1;
++		} else if (id == 27 && n >= 1) {
++			d[0] &= 0xFE;
++			found |= 2;
++		}
++		at += 12 + n;
++	}
++	return found;
++}
++
++/* {type 8, length 24, body}: type 1 the patch, 2 settings, 4 a list of such parts. False: not a file we know. */
++static bool
++bt_file_prepare(uint8_t *p, uint32_t size, bool patch, uint8_t speed)
++{
++	uint32_t n = size < 4 ? 0 : (uint32_t)(p[1] | p[2] << 8 | p[3] << 16);
++	if (n == 0 || n > size - 4) {
++		return false;
++	}
++	if (patch) {
++		return p[0] == 1 && n >= 16;
++	}
++	unsigned found = 0;
++	if (p[0] == 2) {
++		found = bt_settings(p + 4, n, speed);
++	} else if (p[0] == 4) {
++		for (uint32_t at = 4; at + 4 <= 4 + n;) {
++			uint32_t part = (uint32_t)(p[at + 1] | p[at + 2] << 8 | p[at + 3] << 16);
++			if (part > 4 + n - (at + 4)) {
++				break;
++			}
++			if (p[at] == 2) {
++				found |= bt_settings(p + at + 4, part, speed);
++			}
++			at += 4 + part;
++		}
++	}
++	return (found & 1) != 0;        /* without entry 17 the chip would answer at a speed we do not know */
++}
++
++static bool
++bt_download(const char *what, const uint8_t *p, uint32_t size, bool patch)
++{
++	/* the patch says whether every piece is answered (0) or only the last one */
++	bool every = !patch || p[4 + 10] == 0;
++	uint8_t cmd[2 + BT_SEGMENT], out[255];
++	for (uint32_t at = 0; at < size; at += BT_SEGMENT) {
++		uint32_t n = size - at < BT_SEGMENT ? size - at : BT_SEGMENT;
++		bool wait = every || at + n == size;
++		cmd[0] = 0x1E;
++		cmd[1] = (uint8_t)n;
++		for (uint32_t i = 0; i < n; i++) {
++			cmd[2 + i] = p[at + i];
++		}
++		int len = bt_loader(cmd, (uint8_t)(2 + n), 0x04, out, wait);
++		if (len < 0 || (wait && len >= 1 && out[0] != 0)) {
++			BT_LOG("%s: stopped at byte %u of %u (%s %d)", what, at, size, len < 0 ? "no answer" : "refused with", len < 0 ? 0 : out[0]);
++			return false;
++		}
++	}
++	BT_LOG("%s: %u bytes loaded", what, size);
++	return true;
++}
++
++/* ---- the start */
++struct bt_chip {
++	uint32_t product, soc;
++	uint16_t patch, rom;
++	uint8_t version;                        /* of the firmware files: crbtfwNN.tlv and crnvNN.bin */
++	bool fast;
++	uint8_t hci, lmp;                       /* after the start */
++	uint16_t maker;
++};
++
++static bool
++bt_wake(struct bt_chip *c)
++{
++	uint8_t byte = 0xC0, ask = 0x19, r[255];
++	bt_uart_clock(192, 15625);              /* 7.3728 MHz */
++	bt_port(0x33, 31);                      /* 2400 baud: "off" */
++	(void)bt_write(&byte, 1);
++	(void)bt_tx_wait(UD_SR_TX_EMPTY);
++	bt_sleep(10);
++	bt_port(0xCC, 31);                      /* 115200: "on" */
++	byte = 0xFC;
++	(void)bt_write(&byte, 1);
++	(void)bt_tx_wait(UD_SR_TX_EMPTY);
++	bt_delay(200);
++	bt_flow(true);
++	bt_sleep(100);
++	bt_rx_flush();
++	int n = bt_loader(&ask, 1, 0x02, r, true);
++	if (n < 12) {
++		return false;
++	}
++	c->product = (uint32_t)(r[0] | r[1] << 8 | r[2] << 16) | (uint32_t)r[3] << 24;
++	c->patch = (uint16_t)(r[4] | r[5] << 8);
++	c->rom = (uint16_t)(r[6] | r[7] << 8);
++	c->soc = (uint32_t)(r[8] | r[9] << 8 | r[10] << 16) | (uint32_t)r[11] << 24;
++	c->version = (uint8_t)((c->rom & 0xF00) >> 4 | (c->rom & 0xF));
++	return true;
++}
++
++/* 3.2 Mbit/s on both sides. The chip confirms at the new speed; without that both stay at 115200. */
++static void
++bt_speed_up(struct bt_chip *c)
++{
++	uint8_t code = 0x11, ev = 0, r[255];
++	bt_flow(false);                         /* the chip keeps its answer until our side has changed too */
++	(void)bt_command(0xFC48, &code, 1);
++	(void)bt_tx_wait(UD_SR_TX_EMPTY);
++	bt_sleep(3);
++	bt_uart_clock(32, 375);                 /* 51.2 MHz */
++	bt_port(0xFF, 1023);                    /* a burst ends after 3.2 ms of silence, longer than a poll may be late */
++	bt_in_r = bt_in_w;
++	bt_flow(true);
++	for (unsigned k = 0; k < 4 && bt_event(&ev, r, 150) >= 0; k++) {
++		c->fast = true;
++		if (ev == 0xff || ev == 0x0e) {
++			break;
++		}
++	}
++	if (!c->fast) {
++		bt_flow(false);
++		bt_uart_clock(192, 15625);
++		bt_port(0xCC, 31);
++		bt_in_r = bt_in_w;
++		bt_flow(true);
++	}
++	BT_LOG("speed: %s", c->fast ? "3.2 Mbit/s" : "stays at 115200, the chip did not confirm more");
++}
++
++/* The two files (changed in place), HCI reset, address (as written, first byte first). */
++static bool
++bt_start(struct bt_chip *c, uint8_t *patch, uint32_t patch_size, uint8_t *nvm, uint32_t nvm_size, const uint8_t address[6])
++{
++	uint8_t r[255];
++	if (!bt_file_prepare(patch, patch_size, true, 0) || !bt_file_prepare(nvm, nvm_size, false, c->fast ? 0x11 : 0)) {
++		BT_LOG("the firmware files have an unknown form");
++		return false;
++	}
++	if (!bt_download("patch", patch, patch_size, true)) {
++		return false;
++	}
++	bt_sleep(10);
++	if (!bt_download("settings", nvm, nvm_size, false)) {
++		return false;
++	}
++	int n = bt_ask(0x0C03, NULL, 0, r);             /* HCI reset */
++	if (n < 1 || r[0] != 0) {
++		BT_LOG("reset: %s", n < 1 ? "no answer" : "refused");
++		return false;
++	}
++	n = bt_ask(0x1001, NULL, 0, r);                 /* read local version */
++	if (n >= 9 && r[0] == 0) {
++		c->hci = r[1];
++		c->lmp = r[4];
++		c->maker = (uint16_t)(r[5] | r[6] << 8);
++	}
++	/* the address: answered by a vendor event or a Command Complete, so ask for it back instead */
++	(void)bt_command(0xFC14, address, 6);
++	uint8_t ev = 0;
++	for (unsigned k = 0; k < 4 && bt_event(&ev, r, 200) >= 0 && ev != 0x0e && ev != 0xff; k++) {
++	}
++	n = bt_ask(0x1009, NULL, 0, r);
++	bool same = n >= 7 && r[0] == 0;
++	for (unsigned i = 0; i < 6; i++) {
++		same = same && r[6 - i] == address[i];
++	}
++	BT_LOG("address %s", same ? "set" : "NOT taken");
++	return true;
++}
+diff --git a/iokit/Kernel/arm/SagitBtSim.h b/iokit/Kernel/arm/SagitBtSim.h
+new file mode 100644
+index 0000000..991dd40
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitBtSim.h
+@@ -0,0 +1,122 @@
++/*
++ * SagitBtSim.h: a simulated Bluetooth controller for the VM (sagit_bt=9), enough for bluetoothd to start and to search: it
++ * answers every command, and a search finds one loudspeaker. Nothing can be connected. Used by SagitBluetooth.cpp only.
++ */
++static const uint8_t bt_sim_peer[6] = { 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 };   /* lowest byte first, as on the wire */
++static const char bt_sim_name[] = "VM loudspeaker";
++
++static void
++bt_sim_status(uint16_t opcode, uint8_t status)
++{
++	uint8_t p[7] = { 0x04, 0x0f, 4, status, 1, (uint8_t)opcode, (uint8_t)(opcode >> 8) };
++	bt_make(p, sizeof(p));
++}
++
++static void
++bt_sim_packet(const uint8_t *p, uint32_t n)
++{
++	uint8_t r[248] = {};
++	if (p[0] == 0x02 && n >= 5) {                   /* data: taken, one buffer free again */
++		uint8_t e[8] = { 0x04, 0x13, 5, 1, p[1], (uint8_t)(p[2] & 0x0F), 1, 0 };
++		bt_make(e, sizeof(e));
++		return;
++	}
++	if (p[0] != 0x01 || n < 4) {
++		return;
++	}
++	uint16_t opcode = (uint16_t)(p[1] | p[2] << 8);
++	const uint8_t *a = p + 4;
++	switch (opcode) {
++	case 0x1001:                                    /* version: 5.0, Qualcomm; bt_from_chip() changes it */
++		r[0] = 9; r[3] = 9; r[4] = 0x1D; r[6] = 0xBE; r[7] = 2;
++		bt_make_done(opcode, r, 8);
++		return;
++	case 0x1002:                                    /* commands: the classic and first LE ones */
++		memset(r, 0xFF, 29);
++		bt_make_done(opcode, r, 64);
++		return;
++	case 0x1003: {                                  /* features */
++		static const uint8_t f[8] = { 0xFF, 0xFE, 0x8F, 0xFE, 0xDB, 0xFF, 0x5B, 0x87 };
++		bt_make_done(opcode, f, 8);
++		return;
++	}
++	case 0x1004:                                    /* features, page a[0] */
++		r[0] = a[0]; r[1] = 2;
++		if (a[0] == 0) {
++			static const uint8_t f[8] = { 0xFF, 0xFE, 0x8F, 0xFE, 0xDB, 0xFF, 0x5B, 0x87 };
++			memcpy(r + 2, f, 8);
++		} else if (a[0] == 1) {
++			r[2] = 0x0F;
++		}
++		bt_make_done(opcode, r, 10);
++		return;
++	case 0x1005: {                                  /* buffers: 1021 x 8, voice 64 x 8 */
++		static const uint8_t b[7] = { 0xFD, 0x03, 64, 8, 0, 8, 0 };
++		bt_make_done(opcode, b, 7);
++		return;
++	}
++	case 0x1009: {
++		static const uint8_t own[6] = { 0x54, 0x49, 0x47, 0x41, 0x53, 0x02 };
++		bt_make_done(opcode, own, 6);
++		return;
++	}
++	case 0x2002:                                    /* LE buffers: 251 x 8 */
++		r[0] = 251; r[2] = 8;
++		bt_make_done(opcode, r, 3);
++		return;
++	case 0x2003:                                    /* LE features: encryption, length extension */
++		r[0] = 0x21;
++		bt_make_done(opcode, r, 8);
++		return;
++	case 0x200F: case 0x202A:                       /* list sizes */
++		r[0] = 32;
++		bt_make_done(opcode, r, 1);
++		return;
++	case 0x2018:                                    /* random number */
++		read_random(r, 8);
++		bt_make_done(opcode, r, 8);
++		return;
++	case 0x201C:
++		memset(r, 0xFF, 5);
++		bt_make_done(opcode, r, 8);
++		return;
++	case 0x202F: {
++		static const uint8_t m[8] = { 251, 0, 0x48, 0x08, 251, 0, 0x48, 0x08 };
++		bt_make_done(opcode, m, 8);
++		return;
++	}
++	case 0x0401: {                                  /* search: one answer with a name, then the end */
++		uint8_t e[258] = { 0x04, 0x2F, 255, 1 };
++		bt_sim_status(opcode, 0);
++		memcpy(e + 4, bt_sim_peer, 6);
++		e[10] = 1; e[12] = 0x14; e[13] = 0x04; e[14] = 0x24;                    /* loudspeaker */
++		e[17] = (uint8_t)-50;
++		e[18] = sizeof(bt_sim_name); e[19] = 0x09;
++		memcpy(e + 20, bt_sim_name, sizeof(bt_sim_name) - 1);
++		uint8_t *u = e + 19 + sizeof(bt_sim_name);
++		u[0] = 3; u[1] = 0x03; u[2] = 0x0B; u[3] = 0x11;                        /* plays music (A2DP sink) */
++		bt_make(e, sizeof(e));
++		uint8_t done[4] = { 0x04, 0x01, 1, 0 };
++		bt_make(done, sizeof(done));
++		return;
++	}
++	case 0x0419: {                                  /* the name of a device */
++		uint8_t e[258] = { 0x04, 0x07, 255, 0 };
++		bt_sim_status(opcode, 0);
++		memcpy(e + 4, a, 6);
++		if (memcmp(a, bt_sim_peer, 6) == 0) {
++			memcpy(e + 10, bt_sim_name, sizeof(bt_sim_name));
++		}
++		bt_make(e, sizeof(e));
++		return;
++	}
++	case 0x0405: case 0x200D: case 0x2043:          /* connections: refused, "page timeout" */
++		bt_sim_status(opcode, 0x04);
++		return;
++	}
++	if (opcode >> 10 == 1) {                        /* the other link commands start something */
++		bt_sim_status(opcode, 0);
++	} else {
++		bt_make_done(opcode, r, 40);
++	}
++}
+diff --git a/iokit/Kernel/arm/SagitFat.h b/iokit/Kernel/arm/SagitFat.h
+index 51ebe9e..27732fc 100644
+--- a/iokit/Kernel/arm/SagitFat.h
++++ b/iokit/Kernel/arm/SagitFat.h
+@@ -1,6 +1,6 @@
+ /*
+  * SagitFat.h: read-only access to the firmware partitions for the drivers that start the phone's other processors
+- * (SagitModem.cpp, SagitAudio.cpp). FAT16/32 with short and long names, one FAT block cached, over sweet_ufs.c's
++ * (SagitModem.cpp, SagitAudio.cpp, SagitBluetooth.cpp). FAT16/32 with short and long names, one FAT block cached, over sweet_ufs.c's
+  * read-only partition calls. Everything is static: each driver that includes it has its own block buffer, so a
+  * driver may use it from its own thread only.
+  */
+@@ -18,7 +18,7 @@ static uint8_t part_blk[4096] __attribute__((aligned(16)));     /* the including
+ static bool
+ part_open(const char *name, struct part *p)
+ {
+-	static const char *const allowed[] = { "modem", "modemst1", "modemst2", "fsg", "fsc" };
++	static const char *const allowed[] = { "modem", "modemst1", "modemst2", "fsg", "fsc", "bluetooth" };
+ 	for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+ 		if (strcmp(name, allowed[i]) != 0) {
+ 			continue;
+diff --git a/iokit/Kernel/arm/SagitModem.cpp b/iokit/Kernel/arm/SagitModem.cpp
+index a58e436..00bd5eb 100644
+--- a/iokit/Kernel/arm/SagitModem.cpp
++++ b/iokit/Kernel/arm/SagitModem.cpp
+@@ -568,6 +568,9 @@ m2(void)
+ /* M3: the MBA runs. */
+ extern "C" bool sweet_rpm_rail_level(uint32_t type, uint32_t level);
+ extern "C" bool sweet_rpm_sagit_clocks(unsigned *refused);
++extern "C" volatile bool sagit_bt_on;                                    /* SagitBluetooth.cpp */
++extern "C" volatile uint32_t sagit_serror_open, sagit_serror_count;       /* osfmk/arm64/sleh.c */
++extern "C" volatile uint64_t sagit_serror_first[3];
+ static volatile uint32_t *q6, *rmb;
+ 
+ static inline uint32_t rd32(volatile uint32_t *b, uint32_t off) { return b[off / 4]; }
+@@ -2836,8 +2839,9 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+ 			 * and the mission mode. Boots 116-119 kept it on and the modem starved 9.5 s later.
+ 			 */
+ 			{
+-				bool o5 = sweet_rpm_ldoa_off(5), o7 = sweet_rpm_ldoa_off(7);
+-				bool o17 = sweet_rpm_ldoa_off(17), o25 = sweet_rpm_ldoa_off(25);
++				/* Bluetooth sits in the same chip and shares all but the first: Android's votes for it keep those on. */
++				bool o5 = sweet_rpm_ldoa_off(5), o7 = sagit_bt_on || sweet_rpm_ldoa_off(7);
++				bool o17 = sagit_bt_on || sweet_rpm_ldoa_off(17), o25 = sagit_bt_on || sweet_rpm_ldoa_off(25);
+ 				LOG("M7: t=%u ms: WLAN power off (as icnss at FW_READY): L5 %s L7 %s L17 %s L25 %s", g_ms,
+ 				    o5 ? "off" : "FAILED", o7 ? "off" : "FAILED", o17 ? "off" : "FAILED", o25 ? "off" : "FAILED");
+ 				/*
+@@ -3127,7 +3131,8 @@ static void
+ w_rails(void)
+ {
+ 	bool l5 = sweet_rpm_ldoa_load(5, 800000, 100), l7 = sweet_rpm_ldoa_load(7, 1800000, 100);
+-	bool l17 = sweet_rpm_ldoa_load(17, 1304000, 100), l25 = sweet_rpm_ldoa_load(25, 3104000, 100);        /* sagit: 3.104 to 3.312 V */
++	/* sagit: 3.104 to 3.312 V; Bluetooth asks for the upper end and Android gives both the larger vote */
++	bool l17 = sweet_rpm_ldoa_load(17, 1304000, 100), l25 = sweet_rpm_ldoa_load(25, sagit_bt_on ? 3312000 : 3104000, 100);
+ 	/* the clocks (QDSS, RF_CLK2 and its pin control, IPA among them): sweet_rpm_sagit_clocks(), called before */
+ 	LOG("M7: WLAN rails (100 mA each) L5 0.8 V %s, L7 1.8 V %s, L17 1.304 V %s, L25 3.104 V %s", l5 ? "ok" : "FAILED",
+ 	    l7 ? "ok" : "FAILED", l17 ? "ok" : "FAILED", l25 ? "ok" : "FAILED");
+@@ -4893,8 +4898,11 @@ sagit_modem_state(char *out, size_t size)
+ 	if (step == NULL) {
+ 		return false;
+ 	}
+-	snprintf(out, size, "WIFI %s | mobile radio %s | %s, %u networks", step, rg.lost ? "NOT SURE: STOPPED" : rg.off ? "off" : rg.here ? "asking" : "-",
++	int n = snprintf(out, size, "WIFI %s | mobile radio %s | %s, %u networks", step, rg.lost ? "NOT SURE: STOPPED" : rg.off ? "off" : rg.here ? "asking" : "-",
+ 	    wmi_ready ? "radio ready" : w_mission ? "radio starts" : w_step, nbss);
++	if (sagit_serror_count != 0 && n > 0 && (size_t)n < size) {
++		snprintf(out + n, size - (size_t)n, " | %u bus errors", sagit_serror_count);
++	}
+ 	return true;
+ }
+ 
+@@ -4947,6 +4955,7 @@ modem_thread(void *arg, wait_result_t wr __unused)
+ 		w_rails();                              /* before the modem boots (flame lesson 6) */
+ 	}
+ 	mt_step = "3 modem's loader";
++	sagit_serror_open = 1;
+ 	if (level >= 4 && !m3()) {
+ 		mt_step = "STOPPED at 3";
+ 		LOG("M3 failed: stop (the modem may hold the MBA carve-out until a reset)");
+diff --git a/iokit/Kernel/arm/SagitModemPage.h b/iokit/Kernel/arm/SagitModemPage.h
+index e1c185f..d4e8ed2 100644
+--- a/iokit/Kernel/arm/SagitModemPage.h
++++ b/iokit/Kernel/arm/SagitModemPage.h
+@@ -1,7 +1,7 @@
+ /*
+  * What the modem client says, for one photo: the first 20 rows of the start and the last 32, 67 columns, shown by sweet_perf.c instead of the
+- * other diagnostics (Volume Up held for 2 s) while sagit_wifi is on. Written by the modem thread only. Every row always ends with a 0, so the
+- * reader needs no lock; it may see half a new row once. The console gets everything as before.
++ * other diagnostics (Volume Up held for 2 s) while sagit_wifi is on. Every row always ends with a 0, so the reader needs no lock; it may see half
++ * a new row once. The console gets everything as before. SagitBluetooth.cpp includes this too, for a page of its own (MP_ROWS).
+  */
+ #include <stdarg.h>
+ #define MP_COLS 67
+@@ -10,6 +10,9 @@
+ 
+ static char mp_row[MP_HEAD + MP_TAIL][MP_COLS + 1];
+ static uint32_t mp_n;                           /* rows written so far */
++#ifndef MP_ROWS
++#define MP_ROWS sagit_modem_rows
++#endif
+ 
+ static void mp_log(const char *fmt, ...) __printflike(1, 2);
+ static void
+@@ -21,29 +24,28 @@ mp_log(const char *fmt, ...)
+ 	vsnprintf(line, sizeof(line), fmt, ap);
+ 	va_end(ap);
+ 	IOLog("%s", line);
+-	const char *p = strncmp(line, "SAGIT MODEM: ", 13) == 0 ? line + 13 : line;
++	const char *p = strncmp(line, "SAGIT MODEM: ", 13) == 0 ? line + 13 : strncmp(line, "SAGIT BT: ", 10) == 0 ? line + 10 : line;
+ 	size_t left = strlen(p);
+ 	while (left > 0 && p[left - 1] == '\n') {
+ 		left--;
+ 	}
+ 	for (unsigned part = 0; left > 0 && part < 4; part++) { /* long ones go on in the next row, two columns in */
+ 		size_t in = part ? 2 : 0, n = MIN(left, MP_COLS - in);
+-		uint32_t at = __atomic_load_n(&mp_n, __ATOMIC_RELAXED);
++		uint32_t at = __atomic_fetch_add(&mp_n, 1, __ATOMIC_ACQ_REL);
+ 		char *r = mp_row[at < MP_HEAD ? at : MP_HEAD + (at - MP_HEAD) % MP_TAIL];
+ 		r[0] = ' ';
+ 		r[1] = ' ';
+ 		memcpy(r + in, p, n);
+ 		r[in + n] = 0;
+-		__atomic_store_n(&mp_n, at + 1, __ATOMIC_RELEASE);
+ 		p += n;
+ 		left -= n;
+ 	}
+ }
+ 
+ /* Rows for the overlay, oldest first. 0: the modem client is off. */
+-extern "C" unsigned sagit_modem_rows(const char **rows, unsigned max);
++extern "C" unsigned MP_ROWS(const char **rows, unsigned max);
+ unsigned
+-sagit_modem_rows(const char **rows, unsigned max)
++MP_ROWS(const char **rows, unsigned max)
+ {
+ 	uint32_t n = __atomic_load_n(&mp_n, __ATOMIC_ACQUIRE), out = 0;
+ 	for (uint32_t i = 0; i < MIN(n, MP_HEAD) && out < max; i++) {
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 0477724..718a2ab 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -19,6 +19,7 @@ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitc
+ iokit/Kernel/arm/SweetGPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/SagitModem.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/SagitAudio.cpp                                  optional iokitcpp
++iokit/Kernel/arm/SagitBluetooth.cpp                              optional iokitcpp
+ iokit/Kernel/arm/SagitButton.cpp                                 optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 66754c5..8d22f4f 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -441,9 +441,38 @@ kernel_integrity_error_handler(uint32_t esr, vm_offset_t far)
+ #pragma clang diagnostic pop
+ #endif
+ 
++#if defined(SWEET)
++/*
++ * While the phone's modem starts, the bus can report errors for accesses that are the modem's (seen on another phone with the
++ * same Wi-Fi chip: esr 0xbf000002 when its processor leaves reset). They say nothing about this kernel's state. SagitModem.cpp
++ * opens this before the start; the first 64 are counted, anything beyond is a real fault and ends the kernel as usual.
++ */
++volatile uint32_t sagit_serror_open, sagit_serror_count;
++volatile uint64_t sagit_serror_first[3];        /* syndrome, address, program counter */
++
++static bool
++sagit_serror_record(arm_saved_state_t *state, uint32_t esr, vm_offset_t far)
++{
++	if (!sagit_serror_open || sagit_serror_count >= 64) {
++		return false;
++	}
++	if (os_atomic_inc_orig(&sagit_serror_count, relaxed) == 0) {
++		sagit_serror_first[0] = esr;
++		sagit_serror_first[1] = far;
++		sagit_serror_first[2] = is_saved_state64(state) ? saved_state64(state)->pc : 0;
++	}
++	return true;
++}
++#endif
++
+ static void
+ arm64_platform_error(arm_saved_state_t *state, uint32_t esr, vm_offset_t far, platform_error_source_t source)
+ {
++#if defined(SWEET)
++	if (source == PLAT_ERR_SRC_ASYNC && sagit_serror_record(state, esr, far)) {
++		return;
++	}
++#endif
+ #if CONFIG_KERNEL_INTEGRITY
+ 	kernel_integrity_error_handler(esr, far);
+ #endif
+-- 
+2.53.0
+
