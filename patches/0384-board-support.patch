@@ -1,0 +1,166 @@
+From 840fe541aab510678103877d3ddbd23e24235d26 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:20:04 +0100
+Subject: [PATCH] Three pictures: ask the controller which one it reads, repeat
+ its refresh setting if it needs that; build tag fl0384
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h            |  2 +-
+ iokit/Kernel/arm/SagitFlip.h      | 45 +++++++++++++++++++++----------
+ iokit/Kernel/arm/SagitFlipPanel.h | 10 +++----
+ 3 files changed, 37 insertions(+), 20 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index d87d024..c710cd1 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "fl0383"
++#define SAGIT_BUILD_TAG "fl0384"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/Kernel/arm/SagitFlip.h b/iokit/Kernel/arm/SagitFlip.h
+index fbe800a..a35200d 100644
+--- a/iokit/Kernel/arm/SagitFlip.h
++++ b/iokit/Kernel/arm/SagitFlip.h
+@@ -3,8 +3,10 @@
+  * the kernel then changes VIG0's source address and the panel takes the new one at its next refresh: no frame is ever half old, half new.
+  *
+  * Only two registers are written: VIG0's SRC0_ADDR and CTL0_FLUSH (bit 0). Size, format, pitch, clocks, DSI link stay as the bootloader left
+- * them. The controller refreshes the panel by itself (autorefresh), so no CTL_START. Everything the CPU draws (error screen, full diagnostics,
+- * dimmed picture, frames the GPU did not enlarge) goes to picture 0, the bootloader's.
++ * them. The controller refreshes the panel by itself (autorefresh), so no CTL_START; Xiaomi's driver for this phone does without it too then
++ * (mdss_mdp_intf_cmd.c, __mdss_mdp_kickoff) and writes AUTOREFRESH_CONFIG again: so do we, but only if the address is not taken otherwise.
++ * SSPP_CURRENT_SRC0_ADDR tells what the panel is really reading.
++ * Everything the CPU draws (error screen, full diagnostics, dimmed picture, frames the GPU did not enlarge) goes to picture 0, the bootloader's.
+  *
+  * No locks and no hardware in here: the caller holds the flip lock and passes a register reader. Also compiled by the host test.
+  */
+@@ -13,7 +15,7 @@
+ namespace SagitFlip {
+ enum : uint32_t {
+ 	N = 3, Base = 0x9d400000u, Step = 0x800000u, Pitch = 4320, Rows = 1920, Bytes = Pitch * Rows, Panel = (1920u << 16) | 1080,
+-	Ctl = 0x1000, Top = 0x1014, Flush = 0x1018, Vig = 0x4000, Source = 0x4014, Count = 0x70014, Auto = 0x70030, Video = 0x6a800,
++	Ctl = 0x1000, Top = 0x1014, Flush = 0x1018, Vig = 0x4000, Source = 0x4014, Current = 0x40a4, Count = 0x70014, Auto = 0x70030, Video = 0x6a800,
+ 	VigFlush = 1,
+ };
+ /* Inside both reserved splash ranges, below the sensor pad's workspace. XNU never hands this memory out. */
+@@ -28,11 +30,12 @@ static inline bool after(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0;
+ 
+ struct Table {
+ 	Blit b[N];
+-	uint32_t want, old, frame, number, lentRows;    /* want: written last. old: the panel may still be reading it while pending */
++	uint32_t want, old, frame, number, lentRows, refresh;    /* want: written last. old: the panel may still be reading it while pending */
+ 	int lent;                                       /* handed to the renderer, not submitted yet */
+ 	int next;                                       /* chosen for the screen, its GPU work is being waited for */
+ 	uint64_t at, turn, stuck;                       /* time of the last change; one refresh and the longest wait, in the same unit */
+ 	bool on, pending, ahead;
++	bool live, again;                               /* Current can be believed; refresh has to be written at every change */
+ 	bool cpu;                                       /* the CPU is making picture 0: the renderer gets another one */
+ 	Why why;
+ 	uint32_t flips, homes, waits;
+@@ -47,21 +50,36 @@ struct Table {
+ 		if (((top >> 4) & 15u) != 2u) { return Mode; }          /* INTF1 */
+ 		return ((top >> 17) & 1u) ? (r.read(Auto) >> 31 ? Fine : Mode) : (r.read(Video) & 1u) ? Fine : Mode;
+ 	}
+-	void start(uint64_t oneTurn) {
++	template <class Reg> void start(Reg &r, uint64_t oneTurn) {
+ 		*this = Table();
+-		lent = next = -1; turn = oneTurn; stuck = oneTurn * 5; on = true;
++		live = r.read(Current) == Base;
++		if ((r.read(Top) >> 17) & 1u) { refresh = r.read(Auto); }
++		lent = next = -1; turn = oneTurn; stuck = oneTurn * 3; on = true;
+ 	}
+ 	void stop(Why reason) { if (on) { on = false; why = reason; } }
+ 
++	template <class Reg> void go(Reg &r) {
++		r.write(Flush, VigFlush);
++		if (again) { r.write(Auto, refresh); }
++		r.barrier();
++	}
+ 	/* Has the panel begun a refresh from the new address? Then nobody reads the old picture any more. */
+ 	template <class Reg> void settle(Reg &r, uint64_t now) {
+ 		if (!pending) { return; }
+-		if (r.read(Flush) & VigFlush) {
+-			if (now - at > stuck) { stop(Stuck); }
+-			return;
++		bool taken = false;
++		if (live) {
++			taken = r.read(Current) == address(want);
++		} else if (!(r.read(Flush) & VigFlush)) {
++			uint32_t c = r.read(Count);
++			taken = (c != ~0u && (c >> 16) != frame) || now - at >= turn;
++		}
++		if (taken) {
++			pending = false; old = want;
++		} else if (now - at > stuck) {
++			if (!refresh || again) { stop(Stuck); return; }
++			again = true; at = now;                 /* one more chance, the way the original driver does it */
++			go(r);
+ 		}
+-		uint32_t c = r.read(Count);
+-		if ((c != ~0u && (c >> 16) != frame) || now - at >= turn) { pending = false; old = want; }
+ 	}
+ 	bool busy(uint32_t i) const { return i == want || (pending && i == old) || (cpu && i == 0) || (int)i == next; }
+ 
+@@ -125,8 +143,7 @@ struct Table {
+ 			next = -1;
+ 			return -1;
+ 		}
+-		r.write(Flush, VigFlush);
+-		r.barrier();
++		go(r);
+ 		old = want; want = i; at = now; frame = r.read(Count) >> 16; pending = true;
+ 		next = -1;
+ 		flips++;
+@@ -137,7 +154,7 @@ struct Table {
+ 	/* Screen off, error screen: to picture 0 at once, whatever is under way. */
+ 	template <class Reg> void force(Reg &r, uint64_t now) {
+ 		if (want == 0) { return; }
+-		r.write(Source, Base); r.barrier(); r.write(Flush, VigFlush); r.barrier();
++		r.write(Source, Base); r.barrier(); go(r);
+ 		old = want; want = 0; at = now; frame = r.read(Count) >> 16; pending = true; homes++;
+ 	}
+ };
+diff --git a/iokit/Kernel/arm/SagitFlipPanel.h b/iokit/Kernel/arm/SagitFlipPanel.h
+index bcf9145..0ebe7eb 100644
+--- a/iokit/Kernel/arm/SagitFlipPanel.h
++++ b/iokit/Kernel/arm/SagitFlipPanel.h
+@@ -107,7 +107,7 @@ flip_show(uintptr_t zero, uint32_t i)
+ 		if (!fast_strip_valid) { strip_visibility(strip_key); }
+ 		fast_strip_valid = true;
+ 	}
+-	for (unsigned t = 0; t < 100; t++) {
++	for (unsigned t = 0; t < 160; t++) {
+ 		IOLockLock(flip_lock);
+ 		int done = flip.show(flip_io, mach_absolute_time(), i);
+ 		IOLockUnlock(flip_lock);
+@@ -165,8 +165,8 @@ flip_note(char *out, size_t size, bool full)
+ {
+ 	if (!flip_lock && !flip.why) { return false; }
+ 	if (full) {
+-		snprintf(out, size, "FLIP %s n%u home%u wait%u why%u at%u", flip_live() ? "on" : "off", flip.flips, flip.homes, flip.waits,
+-		    flip.why, flip.want);
++		snprintf(out, size, "FLIP %s n%u home%u wait%u why%u at%u%s%s", flip_live() ? "on" : "off", flip.flips, flip.homes, flip.waits,
++		    flip.why, flip.want, flip.live ? " live" : "", flip.again ? " again" : "");
+ 	} else {
+ 		snprintf(out, size, flip_live() ? "flip%u" : "one!%u", flip_live() ? flip.flips : (uint32_t)flip.why);
+ 	}
+@@ -206,7 +206,7 @@ AppleCLCD::flipStart(void)
+ 	if (!flip_map || !lock) { return; }
+ 	uint64_t turn;
+ 	nanoseconds_to_absolutetime(17000000, &turn);
+-	flip.start(turn);
++	flip.start(flip_io, turn);
+ 	__atomic_store_n(&flip_lock, lock, __ATOMIC_RELEASE);
+-	IOLog("SAGIT FLIP: three pictures, TOP %x AUTO %x\n", flip_io.read(Top), flip_io.read(Auto));
++	IOLog("SAGIT FLIP: three pictures, TOP %x AUTO %x live %u\n", flip_io.read(Top), flip_io.read(Auto), flip.live);
+ }
+-- 
+2.53.0
+
