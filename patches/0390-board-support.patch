@@ -1,0 +1,78 @@
+From 54f5aaf82d9964129187d01d56e0bde22bbf6241 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:13:43 +0100
+Subject: [PATCH] Network family: link events carry the family, unit and name
+ in full (they were 4 bytes short inside the kernel build); build tag fl0390
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h                     |  2 +-
+ iokit/IOKit/network/IONetworkInterface.cpp | 24 ++++++++++++++--------
+ 2 files changed, 17 insertions(+), 9 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index f680648..9bbf2e2 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "fl0389"
++#define SAGIT_BUILD_TAG "fl0390"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/iokit/IOKit/network/IONetworkInterface.cpp b/iokit/IOKit/network/IONetworkInterface.cpp
+index 9bc174f..cec3681 100644
+--- a/iokit/IOKit/network/IONetworkInterface.cpp
++++ b/iokit/IOKit/network/IONetworkInterface.cpp
+@@ -998,11 +998,19 @@ bool IONetworkInterface::inputEvent(UInt32 type, void * data)
+ {
+     bool      success = true;
+ 
++    /*
++     * SAGIT: inside the kernel's own build kern_event_msg ends before event_data (XNU_KERN_EVENT_DATA_IS_VLA), as a kext it has one
++     * word of it. The family went into event_data[0]: here that was the unit's place, the message 4 bytes short, and configd threw every
++     * link event away (it wants the 24 bytes of net_event_data). So the family has a place of its own, with either definition.
++     */
+     struct {
+-        kern_event_msg  header;
++        uint32_t        header[KEV_MSG_HEADER_SIZE / sizeof(uint32_t)];
++        uint32_t        family;
+         uint32_t        unit;
+         char            if_name[IFNAMSIZ];
+     } event;
++    struct kern_event_msg * header = (struct kern_event_msg *) &event;
++    static_assert(sizeof(event) == KEV_MSG_HEADER_SIZE + 24, "net_event_data");
+ 
+     const IONetworkLinkEventData * linkData;
+ 
+@@ -1033,17 +1041,17 @@ bool IONetworkInterface::inputEvent(UInt32 type, void * data)
+                 (type == kIONetworkEventTypeLinkDown))
+             {
+ 				bzero(&event, sizeof(event));
+-                event.header.total_size    = sizeof(event);
+-                event.header.vendor_code   = KEV_VENDOR_APPLE;
+-                event.header.kev_class     = KEV_NETWORK_CLASS;
+-                event.header.kev_subclass  = KEV_DL_SUBCLASS;
+-                event.header.event_code    = (type == kIONetworkEventTypeLinkUp) ?
++                header->total_size         = sizeof(event);
++                header->vendor_code        = KEV_VENDOR_APPLE;
++                header->kev_class          = KEV_NETWORK_CLASS;
++                header->kev_subclass       = KEV_DL_SUBCLASS;
++                header->event_code         = (type == kIONetworkEventTypeLinkUp) ?
+                                              KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
+-				event.header.event_data[0] = ifnet_family(_backingIfnet);
++                event.family               = ifnet_family(_backingIfnet);
+                 event.unit                 = ifnet_unit(_backingIfnet);
+                 strncpy(&event.if_name[0], ifnet_name(_backingIfnet), IFNAMSIZ);
+ 
+-                ifnet_event(_backingIfnet, &event.header);
++                ifnet_event(_backingIfnet, header);
+ 
+                 retain();
+                 if (thread_call_enter1(_inputEventThreadCall, (thread_call_param_t)(uintptr_t)type) == TRUE)
+-- 
+2.53.0
+
