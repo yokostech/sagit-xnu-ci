@@ -1,0 +1,73 @@
+From 5eece36f8ce125e2afd68698b957a51165dcecc8 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:24:43 +0100
+Subject: [PATCH] Wi-Fi page: the steps first, the file service's lines in six
+ rows of their own
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/SagitModemPage.h | 24 ++++++++++++++++++------
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/iokit/Kernel/arm/SagitModemPage.h b/iokit/Kernel/arm/SagitModemPage.h
+index d4e8ed2..2ac2862 100644
+--- a/iokit/Kernel/arm/SagitModemPage.h
++++ b/iokit/Kernel/arm/SagitModemPage.h
+@@ -1,15 +1,19 @@
+ /*
+- * What the modem client says, for one photo: the first 20 rows of the start and the last 32, 67 columns, shown by sweet_perf.c instead of the
+- * other diagnostics (Volume Up held for 2 s) while sagit_wifi is on. Every row always ends with a 0, so the reader needs no lock; it may see half
++ * What the modem client says, for one photo: the first 14 rows of the start and the last 34, 67 columns, shown by sweet_perf.c instead of the
++ * other diagnostics (Volume Up held for 2 s) while sagit_wifi is on. The modem's file and name service (M5, M6) talks so much that it pushed the
++ * Wi-Fi steps off the page (photo of 23 December 2026): after the start it has 6 rows of its own at the end. Every row always ends with a 0, so the reader needs no lock; it may see half
+  * a new row once. The console gets everything as before. SagitBluetooth.cpp includes this too, for a page of its own (MP_ROWS).
+  */
+ #include <stdarg.h>
+ #define MP_COLS 67
+-#define MP_HEAD 20u
+-#define MP_TAIL 32u
++#define MP_HEAD 14u
++#define MP_TAIL 34u
++#define MP_LOW 6u
+ 
+ static char mp_row[MP_HEAD + MP_TAIL][MP_COLS + 1];
+ static uint32_t mp_n;                           /* rows written so far */
++static char mp_low[MP_LOW][MP_COLS + 1];
++static uint32_t mp_low_n;
+ #ifndef MP_ROWS
+ #define MP_ROWS sagit_modem_rows
+ #endif
+@@ -25,14 +29,15 @@ mp_log(const char *fmt, ...)
+ 	va_end(ap);
+ 	IOLog("%s", line);
+ 	const char *p = strncmp(line, "SAGIT MODEM: ", 13) == 0 ? line + 13 : strncmp(line, "SAGIT BT: ", 10) == 0 ? line + 10 : line;
++	bool low = (strncmp(p, "M5:", 3) == 0 || strncmp(p, "M6:", 3) == 0) && __atomic_load_n(&mp_n, __ATOMIC_ACQUIRE) >= MP_HEAD;
+ 	size_t left = strlen(p);
+ 	while (left > 0 && p[left - 1] == '\n') {
+ 		left--;
+ 	}
+ 	for (unsigned part = 0; left > 0 && part < 4; part++) { /* long ones go on in the next row, two columns in */
+ 		size_t in = part ? 2 : 0, n = MIN(left, MP_COLS - in);
+-		uint32_t at = __atomic_fetch_add(&mp_n, 1, __ATOMIC_ACQ_REL);
+-		char *r = mp_row[at < MP_HEAD ? at : MP_HEAD + (at - MP_HEAD) % MP_TAIL];
++		uint32_t at = __atomic_fetch_add(low ? &mp_low_n : &mp_n, 1, __ATOMIC_ACQ_REL);
++		char *r = low ? mp_low[at % MP_LOW] : mp_row[at < MP_HEAD ? at : MP_HEAD + (at - MP_HEAD) % MP_TAIL];
+ 		r[0] = ' ';
+ 		r[1] = ' ';
+ 		memcpy(r + in, p, n);
+@@ -60,5 +65,12 @@ MP_ROWS(const char **rows, unsigned max)
+ 			rows[out++] = mp_row[MP_HEAD + i % MP_TAIL];
+ 		}
+ 	}
++	uint32_t w = __atomic_load_n(&mp_low_n, __ATOMIC_ACQUIRE);
++	if (w > 0 && out < max) {
++		rows[out++] = "--- files and names:";
++	}
++	for (uint32_t i = w > MP_LOW ? w - MP_LOW : 0; i < w && out < max; i++) {
++		rows[out++] = mp_low[i % MP_LOW];
++	}
+ 	return out;
+ }
+-- 
+2.53.0
+

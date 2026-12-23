@@ -1,0 +1,224 @@
+From 49507f1696ae949c2187b4c0cb3897df8da7619e Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:14:31 +0100
+Subject: [PATCH] Center pad: way out when two chip events arrive together,
+ faster reading while a finger rests, loop testable on a PC
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_fpc.c | 169 ++++++++++++++++++++++++++++++++------------
+ 1 file changed, 124 insertions(+), 45 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index bfaafbc..6edf733 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -465,6 +465,7 @@ nav_rpc(unsigned op, uint32_t id, uint32_t len)
+ /* Keep the application reply separate from the SCM and QSEE return values.
+  * One worker, copied before teardown issues another command. */
+ static char nav_detail[24];
++static bool nav_void;                                           /* Goodix: the app found no event it knows */
+ static int
+ nav_error(unsigned cmd, char field, uint32_t code)
+ {
+@@ -542,7 +543,10 @@ nav_command(bool goodix, uint32_t cmd, uint32_t size)
+ 		if (req[17] && req[17] != NAV_UNTOUCHED) { return nav_error(cmd, 'e', req[17]); }
+ 		if (cmd == 1000 && (p[25] < 1 || p[25] > 3)) { return nav_error(cmd, 'p', p[25]); }
+ 		if (cmd != 1016) { return 0; }
+-		if (p[223768/4] != 4 && p[223768/4] != 5) { return (int)(p[24] & 6u); }
++		if (p[223768/4] != 4 && p[223768/4] != 5) {
++			nav_void = p[24] == 0;
++			return (int)(p[24] & 6u);
++		}
+ 	}
+ 	return -1;
+ }
+@@ -593,6 +597,7 @@ nav_init(bool g)
+ static bool
+ nav_sample(bool g, bool *down)
+ {
++	nav_void = false;
+ 	int r = g ? nav_command(true, 1016, 223776) : nav_fpc(0);
+ 	if (g && !r) { return true; }
+ 	if (g ? (r != 2 && r != 4) : (r != 0 && r != 1)) { return false; }
+@@ -602,6 +607,120 @@ nav_sample(bool g, bool *down)
+ 	return true;
+ }
+ 
++/*
++ * Goodix, a finger on the pad: the chip raises "navigation" (0x0008) again and again and "finger up" (0x0200) once. With both
++ * waiting, 0x0208, the app says "invalid original irq type", answers no event and leaves the chip's register as it is: the
++ * same for ever, no second press until the next start (its own log in homepad-20261223; the phone on 23 December 2026: one
++ * press, then none). The way out is the app's own: after a reset the chip says 0x0400, and the app sets it up again, looks
++ * whether a finger is there and waits for the next one.
++ */
++struct nav_stuck {
++	unsigned seen, resets;
++};
++static bool
++nav_stuck(struct nav_stuck *s, bool pin)
++{
++	/* The pin stays up while the chip has something to say. Twice, as an event may come between the answer and this look. */
++	s->seen = nav_void && pin ? s->seen + 1 : 0;
++	return s->seen >= 2;
++}
++static void
++nav_restart(struct nav_stuck *s, volatile uint32_t *rst, volatile uint32_t *irq, bool *down)
++{
++	bool now = false;
++	s->seen = 0;
++	s->resets++;
++	rst[1] = 0;
++	delay(200);
++	rst[1] = 2;
++	fpc_sleep_ms(6);
++	irq[3] = 0;
++	(void)nav_sample(true, &now);                           /* the app answers the reset; trouble shows at the next look */
++	*down = false;                                          /* beside "navigation" only "up" can have been waiting */
++}
++static uint32_t
++nav_ms(void)
++{
++	clock_sec_t sec;
++	clock_nsec_t ns;
++	clock_get_system_nanotime(&sec, &ns);
++	return (uint32_t)sec * 1000 + (uint32_t)ns / 1000000;
++}
++
++/*
++ * The pad is Home for the rest of the boot. Not its end: a finger that rests on it for 7 s (Home is let go, the side key
++ * works, and the pad again after it was free once), a burst of edges (a pause), one bad answer, a chip that is stuck.
++ * True: it ended with a storm of edges.
++ */
++static bool
++nav_loop(bool g, volatile uint32_t *rst, volatile uint32_t *irq, unsigned *presses)
++{
++	bool down = false, armed = g, held = false;
++	unsigned count = 0, idle = 0, storm = 0, pauses = 0, bad = 0, vain = 0, wait = 0, shown = ~0u;
++	uint32_t since = 0, heard = 0;
++	struct nav_stuck stuck = { 0, 0 };
++	irq[2] = (3 << 5) | (1 << 4) | (1 << 2) | 2;
++	irq[3] = 0;
++	for (;;) {
++		fpc_status("%s nav %u", g ? "Goodix" : "FPC", count);
++		if (count + 1000 * stuck.resets != shown) {
++			shown = count + 1000 * stuck.resets;
++			if (stuck.resets) { fpc_mark("Fnav%u%sr%u", count, g ? "g" : "", stuck.resets); }
++			else { fpc_mark("Fnav%u%s", count, g ? "g" : ""); }
++		}
++		*presses = count;
++		/* A finger is there: fetch each event at once, two together are the trouble described above. */
++		bool fast = g && armed && down;
++		fpc_sleep_ms(fast ? 3 : armed ? 12 : 60);
++		if (!(irq[3] & 1)) {
++			storm = 0;
++			if (++idle < (!armed ? 1u : fast ? 20u : down ? 5u : 80u)) { continue; }
++			pauses = 0;
++		} else if (++storm > (fast ? 400u : 32u)) {
++			if (++pauses > 20) { return true; }
++			fpc_sleep_ms(250);
++			storm = 0;
++			continue;
++		}
++		idle = 0;
++		irq[3] = 0;
++		if (!nav_sample(g, &down)) {
++			if (quarantine || ++bad > 3) { return false; }
++			fpc_sleep_ms(100);
++			continue;
++		}
++		bad = 0;
++		uint32_t now = nav_ms();
++		if (!nav_void) { heard = now; vain = 0; }
++		if (g && nav_stuck(&stuck, irq[1] & 1)) {
++			/* resets that lead to nothing: once a second is enough */
++			if (++vain > 5) { fpc_sleep_ms(1000); }
++			nav_restart(&stuck, rst, irq, &down);
++		}
++		if (down) {
++			wait = 0;                       /* the finger that rested is seen again: its "up" is what counts */
++		} else if (wait) {
++			wait--;
++		} else {
++			armed = true;
++		}
++		if (armed) {
++			if (down && !held) { count++; since = heard = now; }
++			sagit_home_event(true, down);
++		}
++		held = down && armed;
++		/* Goodix: "up" can be lost where the pin does not tell; a finger that says nothing for 2.5 s is looked for again. */
++		if (held && (now - since > 7000 || (g && now - heard > 2500))) {
++			sagit_home_retire();
++			armed = held = false;
++			if (g) {
++				nav_restart(&stuck, rst, irq, &down);
++				wait = 5;               /* 0.3 s: a finger that is still there is no new press */
++			}
++		}
++	}
++}
++
+ static bool
+ nav_poll(volatile uint32_t *r, uint32_t mask, uint32_t value)
+ {
+@@ -672,52 +791,12 @@ nav_run(void)
+ 			why = result;
+ 		}
+ 		if (ready) {
+-			/*
+-			 * The pad is Home for the rest of the boot. Not its end: a finger that rests on it for 7 s (Home is let go,
+-			 * the side key works, and the pad again after it was free once), a burst of edges (a pause), one bad answer.
+-			 */
+-			bool down = false, armed = g != 0;
+-			unsigned active = 0, count = 0, idle = 0, storm = 0, pauses = 0, bad = 0, marked = ~0u;
+-			irq[2] = (3 << 5) | (1 << 4) | (1 << 2) | 2;
+-			irq[3] = 0;
+-			for (;;) {
+-				fpc_status("%s nav %u", g ? "Goodix" : "FPC", count);
+-				if (count != marked) { marked = count; fpc_mark("Fnav%u", count); }
+-				fpc_sleep_ms(armed ? 12 : 60);
+-				if (!(irq[3] & 1)) {
+-					storm = 0;
+-					if (++idle < (!armed ? 1u : down ? 5u : 80u)) { continue; }
+-					pauses = 0;
+-				} else if (++storm > 32) {
+-					if (++pauses > 20) { break; }
+-					fpc_sleep_ms(250);
+-					storm = 0;
+-					continue;
+-				}
+-				idle = 0;
+-				irq[3] = 0;
+-				if (!nav_sample(g != 0, &down)) {
+-					if (quarantine || ++bad > 3) { break; }
+-					fpc_sleep_ms(100);
+-					continue;
+-				}
+-				bad = 0;
+-				if (!down) { armed = true; }
+-				if (armed) {
+-					if (down && !active) { count++; }
+-					sagit_home_event(true, down);
+-				}
+-				active = down ? active + 1 : 0;
+-				if (active > 120) {
+-					sagit_home_retire();
+-					armed = false;
+-					active = 0;
+-				}
+-			}
++			unsigned count = 0;
++			bool storm = nav_loop(g != 0, rst, irq, &count);
+ 			sagit_home_retire();
+-			fpc_mark("Fstop%u%s", count, storm > 32 ? "st" : "");
++			fpc_mark("Fstop%u%s", count, storm ? "st" : "");
+ 			snprintf(result, sizeof(result), "%c stop %u %.18s", g ? 'G' : 'F', count,
+-			    storm > 32 ? "storm" : nav_detail[0] ? nav_detail : fpc_state);
++			    storm ? "storm" : nav_detail[0] ? nav_detail : fpc_state);
+ 			why = result;
+ 		}
+ 		if (appid && !quarantine) {
+-- 
+2.53.0
+

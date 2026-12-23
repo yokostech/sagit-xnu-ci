@@ -1,0 +1,47 @@
+From d6f6683ac7c8863c7c7613b04faecdbd18bd7b2d Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:14:31 +0100
+Subject: [PATCH] Wi-Fi: a checksum complaint about the board data is not an
+ error (as Linux)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/SagitModem.cpp | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/SagitModem.cpp b/iokit/Kernel/arm/SagitModem.cpp
+index 780fa9d..bcee34c 100644
+--- a/iokit/Kernel/arm/SagitModem.cpp
++++ b/iokit/Kernel/arm/SagitModem.cpp
+@@ -2511,6 +2511,7 @@ static void w_rails(void);
+  * registers here: before mission mode a register read hangs the bus.
+  */
+ #define QMI_IND                 4
++#define QMI_ERR_MALFORMED       1
+ #define WLFW_IND_REGISTER       0x20
+ #define WLFW_FW_READY_IND       0x21
+ #define WLFW_WLAN_MODE          0x22
+@@ -2960,11 +2961,19 @@ wlfw_rx(const uint8_t *d, uint32_t len)
+ 		}
+ 		break;
+ 	case WLFW_BDF_DOWNLOAD:
+-		if (!ok) {
++		/*
++		 * The last segment makes the firmware check the file's checksum. If that fails it says "malformed message" (1) and uses the
++		 * file all the same: Linux goes on too (ath10k_qmi_bdf_dnld_send_sync), as on some boards every released file fails the
++		 * check. Seen on the Mi 6 on 23 December 2026: segments 0 to 2 fine, 3, the last one, error 1.
++		 */
++		if (!ok && !(err == QMI_ERR_MALFORMED && w_bdf_off >= w_bdf_len)) {
+ 			LOG("M7: t=%u ms: bdf segment %u FAILED err %u", g_ms, w_bdf_seg - 1, err);
+ 			w_step = "bdf download FAILED";
+ 			break;
+ 		}
++		if (!ok) {
++			LOG("M7: t=%u ms: the firmware dislikes the board data's checksum and goes on", g_ms);
++		}
+ 		if (w_bdf_off < w_bdf_len) {
+ 			w_bdf_segment();
+ 			break;
+-- 
+2.53.0
+
