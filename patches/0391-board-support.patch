@@ -1,0 +1,101 @@
+From 36f029b6cab162d79a9c20dc8c418334cf755481 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:49:06 +0100
+Subject: [PATCH] A start program that dies twice is left out for the next
+ starts
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_data.h | 23 ++++++++++++++++++-----
+ bsd/dev/sagit_try.h  |  5 +++--
+ 2 files changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/bsd/dev/sagit_data.h b/bsd/dev/sagit_data.h
+index 9a6963a..d908118 100644
+--- a/bsd/dev/sagit_data.h
++++ b/bsd/dev/sagit_data.h
+@@ -198,16 +198,29 @@ tr_store(void)
+ 	bzero(b, UFS_BLOCK);                    /* the volume's key was in it */
+ }
+ 
++/*
++ * /usr/libexec/sagit-start is process 1 until it becomes launchd, and the kernel stops when process 1 dies. smooth6 did that at every start
++ * of the phone (24 December 2026). So this part ends when the change is made, however long the volume took, and not after a minute.
++ */
++static bool
++tr_launchd(void)
++{
++	char name[MAXCOMLEN + 1] = "";
++	proc_name(1, name, (int)sizeof(name));
++	return strcmp(name, "launchd") == 0;
++}
++
+ static void
+ tr_worker(__unused void *arg, __unused wait_result_t w)
+ {
+ 	for (;;) {
+ 		(void)tsleep(&tr_until, PZERO, "sagittry", 2 * hz);
+ 		uint64_t now = mach_absolute_time();
+-		bool store = false;
++		bool store = false, saving = tr_until[SAGIT_TRY_SAVE] != 0 && tr_answer[SAGIT_TRY_SAVE] == 1;
++		bool started = saving && tr_launchd();
+ 		lck_mtx_lock(&sweet_ufs_lock);
+ 		for (unsigned i = 0; i < SAGIT_TRY_N; i++) {
+-			if (tr_until[i] != 0 && now >= tr_until[i]) {
++			if (tr_until[i] != 0 && (i == SAGIT_TRY_SAVE && saving ? started : now >= tr_until[i])) {
+ 				tr_until[i] = 0;
+ 				sagit_try_good(&tr, i);
+ 				store = true;
+@@ -425,7 +438,7 @@ sagit_data_code(char *out, size_t size)
+ 	if (sd.asked == 0) {
+ 		return;
+ 	}
+-	if (sd.mode == 0 || !sd.open || sd.result == 2) {
++	if (sd.mode == 0 || !sd.open || sd.result == 2 || tr_answer[SAGIT_TRY_SAVE] == 2) {
+ 		strlcpy(out, "NOT SAVED ", size);
+ 	} else if (sd.result != 1) {
+ 		strlcpy(out, "SAVE? ", size);
+@@ -441,10 +454,10 @@ sagit_data_code(char *out, size_t size)
+ 	}
+ }
+ 
+-/* kern_exec.c: whether to start /usr/libexec/sagit-start before launchd. */
++/* kern_exec.c, once: whether to start /usr/libexec/sagit-start before launchd. Not when it was still process 1 at the end of the last two starts. */
+ bool sagit_data_wanted(void);
+ bool
+ sagit_data_wanted(void)
+ {
+-	return sd.mode != 0;
++	return sd.mode != 0 && sagit_try_begin(SAGIT_TRY_SAVE);
+ }
+diff --git a/bsd/dev/sagit_try.h b/bsd/dev/sagit_try.h
+index de06846..5c09ae5 100644
+--- a/bsd/dev/sagit_try.h
++++ b/bsd/dev/sagit_try.h
+@@ -2,12 +2,13 @@
+  * A phone that starts from its own storage has nobody next to it with a cable: a new part that takes the whole system down would do so at
+  * every start. So the data volume's label block remembers which parts were in their first minute. A part that was still in it when the last
+  * two starts ended is left out, and tried again after five good starts. Another kernel starts with a clean record.
++ * SAVE is the data volume itself: its part is over as soon as process 1 has become launchd (sagit_data.h).
+  * Only the rules are here (tests/test-try.py runs them on a PC); sagit_data.h reads and writes the record.
+  */
+ #ifndef SAGIT_TRY_H
+ #define SAGIT_TRY_H
+ 
+-enum { SAGIT_TRY_BT, SAGIT_TRY_SENSORS, SAGIT_TRY_PAD, SAGIT_TRY_PANEL, SAGIT_TRY_WIFI, SAGIT_TRY_N };
++enum { SAGIT_TRY_BT, SAGIT_TRY_SENSORS, SAGIT_TRY_PAD, SAGIT_TRY_PANEL, SAGIT_TRY_WIFI, SAGIT_TRY_SAVE, SAGIT_TRY_N };
+ #define SAGIT_TRY_GOOD_S        60u             /* a part that ran this long is fine */
+ #define SAGIT_TRY_ENDS          2u
+ #define SAGIT_TRY_REST          5u
+@@ -20,7 +21,7 @@ struct sagit_try {
+ 	uint32_t crc;                           /* crc32 of everything before it */
+ };
+ 
+-static const char *const sagit_try_name[SAGIT_TRY_N] = { "BT", "MOTION", "PAD", "GPU+", "WIFI" };
++static const char *const sagit_try_name[SAGIT_TRY_N] = { "BT", "MOTION", "PAD", "GPU+", "WIFI", "SAVE" };
+ 
+ static inline void
+ sagit_try_load(struct sagit_try *t, const void *from, const char *tag)
+-- 
+2.53.0
+
