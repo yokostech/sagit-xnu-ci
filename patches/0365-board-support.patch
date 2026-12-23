@@ -1,0 +1,107 @@
+From f0224f9f2d8cbcf9ee355ba4ea8e2fdf8ffe37a7 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:38:53 +0100
+Subject: [PATCH] sagit: the compositor after a hand-over gets the GLES library
+ too
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h |  2 +-
+ bsd/dev/sweet_gpu.c    | 14 ++++++++++++--
+ bsd/dev/sweet_gpu.h    |  1 +
+ bsd/kern/kern_exec.c   |  4 +++-
+ 4 files changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 9972338..62d8f09 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "kg0364"
++#define SAGIT_BUILD_TAG "kg0365"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 7bf26aa..b20ba52 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -290,6 +290,7 @@ static bool rearmed;                    /* a later service of this boot (V0 retr
+ static bool leaving;
+ static uint32_t handovers;
+ static bool handed_note;                /* its line is out */
++static bool again;                      /* the next backboardd gets the GLES library, once per hand-over */
+ static bool handover_done(void);
+ 
+ /* The overlay's ZAP row: double-buffered, written by the worker, copied once a second. */
+@@ -3234,9 +3235,10 @@ sagit_renderer_handover(const char *why)
+ 		/* the service itself ended */
+ 	} else if (leaving) {
+ 		ok = true;                      /* the first reason counts */
+-	} else if (handovers < (uint32_t)most && ns > 5 * NSEC_PER_SEC) {
++	} else if ((handovers < (uint32_t)most || (most > 0 && ns > 600 * NSEC_PER_SEC)) && ns > 5 * NSEC_PER_SEC) {
+ 		ok = true;
+-		handovers++;
++		handovers = ns > 600 * NSEC_PER_SEC ? 1 : handovers + 1;        /* ten good minutes: counts anew */
++		__atomic_store_n(&again, true, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&wait_end, 0, __ATOMIC_RELEASE);     /* the next open waits anew */
+ 		__atomic_store_n(&leaving, true, __ATOMIC_RELEASE);
+ 	}
+@@ -3253,6 +3255,13 @@ sagit_renderer_handover(const char *why)
+ 	return ok;
+ }
+ 
++/* kern_exec.c, at a start of backboardd: does the GPU wait for it after a hand-over? True once for each. */
++bool
++sagit_renderer_again(void)
++{
++	return __atomic_exchange_n(&again, false, __ATOMIC_ACQ_REL) && sagit_renderer_live();
++}
++
+ /* The leaving client's buffers are freed: idle and clean, the service is free for the next one. */
+ static bool
+ handover_done(void)
+@@ -4727,6 +4736,7 @@ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offs
+ 	__atomic_store_n(&frames_since, 0, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&leaving, false, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&handed_note, false, __ATOMIC_RELEASE);
++	__atomic_store_n(&again, false, __ATOMIC_RELEASE);
+ 	smmu_last_fsr = 0;      /* a new service: SweetGPU's FAULT row must not name an older fault */
+ 	smmu_last_far = 0;
+ 	smmu_last_fsynr = 0;
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index bf38d28..90638ba 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -58,6 +58,7 @@ extern const char *sagit_renderer_reason;
+ bool sagit_renderer_live(void);
+ void sagit_renderer_retire(const char *reason);
+ bool sagit_renderer_handover(const char *why);  /* true: the GPU stays on for the next compositor */
++bool sagit_renderer_again(void);                /* true once after it: that compositor gets the GLES library */
+ bool sagit_renderer_claim(void);
+ void sagit_renderer_release(void);
+ bool sagit_renderer_unmap(uint64_t va);
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 403d941..ca6db76 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -513,10 +513,12 @@ sweet_exec_env(struct image_params *imgp, int ptr_size)
+ 	extern bool sagit_renderer;
+ 	extern unsigned sagit_renderer_faults;
+ 	const char *entry = spec;
++	extern bool sagit_renderer_again(void);
+ 	static bool compositor_attempted;
++	/* the first start of this boot, and the one after each hand-over (sweet_gpu.c): the GPU waits for it */
+ 	if (sagit_renderer && !__atomic_load_n(&sagit_renderer_faults, __ATOMIC_ACQUIRE) &&
+ 	    !strcmp(path, "/usr/libexec/backboardd") &&
+-	    !__atomic_exchange_n(&compositor_attempted, true, __ATOMIC_ACQ_REL)) {
++	    (!__atomic_exchange_n(&compositor_attempted, true, __ATOMIC_ACQ_REL) || sagit_renderer_again())) {
+ 		entry = "backboardd:DYLD_INSERT_LIBRARIES=/usr/lib/sagit-gles.dylib";
+ 	} else if (state != 2) {
+ 		return 0;
+-- 
+2.53.0
+
