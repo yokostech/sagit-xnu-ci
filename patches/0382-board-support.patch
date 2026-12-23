@@ -1,0 +1,706 @@
+From cf5918f99c2fd7ed47908b5daf559371c5ec3875 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:15:17 +0100
+Subject: [PATCH] Three pictures: the panel changes to a finished one at its
+ refresh, no frame is half old and half new (sagit_flip=1)
+
+The GPU enlarges into a picture that the panel is not reading; the kernel changes VIG0's source address and flushes. Everything the CPU
+draws stays in the first picture. The blit's source surface is the one the library named, not a guess.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sweet_gpu.c                   |  14 +-
+ bsd/dev/sweet_gpu.h                   |   2 +
+ iokit/Kernel/arm/SagitFlip.h          | 145 ++++++++++++++++++
+ iokit/Kernel/arm/SagitFlipPanel.h     | 212 ++++++++++++++++++++++++++
+ iokit/Kernel/arm/SagitPanel.h         |   7 +-
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  40 ++++-
+ iokit/Kernel/arm/SweetGPU.cpp         |  31 ++--
+ osfmk/console/serial_console.c        |   4 +
+ 8 files changed, 438 insertions(+), 17 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitFlip.h
+ create mode 100644 iokit/Kernel/arm/SagitFlipPanel.h
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index c3c43bb..fbee6a8 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -4665,9 +4665,9 @@ sagit_panel_ready(void)
+ /* The inherited framebuffer only. No caller-supplied physical address.
+  * One private sink page absorbs GMEM's last partial 64-pixel block. */
+ static bool
+-a540_panel_target(void)
++a540_panel_picture(uint32_t picture)
+ {
+-	const uint64_t base = A540_PROBE_FRAMEBUFFER;
++	const uint64_t base = A540_PROBE_FRAMEBUFFER + picture * 0x800000ull;   /* SagitFlip.h */
+ 	const uint32_t bytes = 4320u * 1920;
+ 	const uint64_t end = base + bytes;
+ 	if (!sagit_panel_configured() || !g_pad_pa[0] || (bytes & 4095u) ||
+@@ -4683,6 +4683,16 @@ a540_panel_target(void)
+ 	return true;
+ }
+ 
++static bool
++a540_panel_target(void)
++{
++	if (!a540_panel_picture(0)) { return false; }
++	for (uint32_t i = 1; i < sagit_panel_pictures(); i++) {
++		if (!a540_panel_picture(i)) { sagit_flip_stop(6); break; }      /* SagitFlip::Map: the first one alone, as before */
++	}
++	return true;
++}
++
+ static bool
+ a540_render_service(vm_offset_t gpu, vm_offset_t smmu, uint64_t scratch, vm_offset_t kva)
+ {
+diff --git a/bsd/dev/sweet_gpu.h b/bsd/dev/sweet_gpu.h
+index 6e42c7f..686fae0 100644
+--- a/bsd/dev/sweet_gpu.h
++++ b/bsd/dev/sweet_gpu.h
+@@ -153,6 +153,8 @@ bool sagit_tl_enabled(void);
+ extern int sagit_gpuff;                 /* SweetGPU.cpp: 1 written-page tracking on (sagit_gpuff=1), 0 off, -1 not asked yet */
+ extern uint64_t sagit_gpuff_stat[4];    /* submits, pages looked at, pages flushed, of them unmanaged */
+ bool sagit_panel_configured(void);
++uint32_t sagit_panel_pictures(void);    /* 1, or 3 with sagit_flip=1 */
++void sagit_flip_stop(uint32_t why);
+ bool sagit_panel_allowed(void);
+ uint32_t sagit_panel_rows(void);        /* screen rows the GPU may write now: 1920, 1872 with the status strip, 0 none */
+ bool sagit_panel_ready(void);
+diff --git a/iokit/Kernel/arm/SagitFlip.h b/iokit/Kernel/arm/SagitFlip.h
+new file mode 100644
+index 0000000..fbe800a
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitFlip.h
+@@ -0,0 +1,145 @@
++/*
++ * sagit_flip=1 (with sagit_gpuscale=1): three pictures instead of one. The GPU always enlarges into a picture that the panel is not reading,
++ * the kernel then changes VIG0's source address and the panel takes the new one at its next refresh: no frame is ever half old, half new.
++ *
++ * Only two registers are written: VIG0's SRC0_ADDR and CTL0_FLUSH (bit 0). Size, format, pitch, clocks, DSI link stay as the bootloader left
++ * them. The controller refreshes the panel by itself (autorefresh), so no CTL_START. Everything the CPU draws (error screen, full diagnostics,
++ * dimmed picture, frames the GPU did not enlarge) goes to picture 0, the bootloader's.
++ *
++ * No locks and no hardware in here: the caller holds the flip lock and passes a register reader. Also compiled by the host test.
++ */
++#ifndef SAGIT_FLIP_H
++#define SAGIT_FLIP_H
++namespace SagitFlip {
++enum : uint32_t {
++	N = 3, Base = 0x9d400000u, Step = 0x800000u, Pitch = 4320, Rows = 1920, Bytes = Pitch * Rows, Panel = (1920u << 16) | 1080,
++	Ctl = 0x1000, Top = 0x1014, Flush = 0x1018, Vig = 0x4000, Source = 0x4014, Count = 0x70014, Auto = 0x70030, Video = 0x6a800,
++	VigFlush = 1,
++};
++/* Inside both reserved splash ranges, below the sensor pad's workspace. XNU never hands this memory out. */
++static_assert(Base + Step * (N - 1) + Bytes <= 0x9f000000u && Bytes + 4096 <= Step, "three pictures");
++
++/* What is in a picture. number 0: nothing to show. seq: the GPU's submission. from: the submission that drew iOS's own frame. */
++struct Blit { uint32_t number, seq, from, id, rows, strip; };
++enum Way { Copy, Show, Keep };
++enum Why : uint32_t { Fine, Clock, Block, Layout, Mode, Smmu, Map, Stuck, Refused, Rescue };
++
++static inline bool after(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
++
++struct Table {
++	Blit b[N];
++	uint32_t want, old, frame, number, lentRows;    /* want: written last. old: the panel may still be reading it while pending */
++	int lent;                                       /* handed to the renderer, not submitted yet */
++	int next;                                       /* chosen for the screen, its GPU work is being waited for */
++	uint64_t at, turn, stuck;                       /* time of the last change; one refresh and the longest wait, in the same unit */
++	bool on, pending, ahead;
++	bool cpu;                                       /* the CPU is making picture 0: the renderer gets another one */
++	Why why;
++	uint32_t flips, homes, waits;
++
++	static uint32_t address(uint32_t i) { return Base + i * Step; }
++
++	/* Reads only. The bootloader's own picture, one pipe, a panel that is refreshed without our help. */
++	template <class Reg> static Why probe(Reg &r) {
++		if (r.read(Source) != Base || (r.read(Vig + 0x24) & 65535u) != Pitch || r.read(Vig) != Panel || r.read(Vig + 0xc) != Panel ||
++		    r.read(Vig + 8) || r.read(Vig + 0x10) || !(r.read(Ctl) & 7u) || (r.read(Flush) & VigFlush)) { return Layout; }
++		uint32_t top = r.read(Top);
++		if (((top >> 4) & 15u) != 2u) { return Mode; }          /* INTF1 */
++		return ((top >> 17) & 1u) ? (r.read(Auto) >> 31 ? Fine : Mode) : (r.read(Video) & 1u) ? Fine : Mode;
++	}
++	void start(uint64_t oneTurn) {
++		*this = Table();
++		lent = next = -1; turn = oneTurn; stuck = oneTurn * 5; on = true;
++	}
++	void stop(Why reason) { if (on) { on = false; why = reason; } }
++
++	/* Has the panel begun a refresh from the new address? Then nobody reads the old picture any more. */
++	template <class Reg> void settle(Reg &r, uint64_t now) {
++		if (!pending) { return; }
++		if (r.read(Flush) & VigFlush) {
++			if (now - at > stuck) { stop(Stuck); }
++			return;
++		}
++		uint32_t c = r.read(Count);
++		if ((c != ~0u && (c >> 16) != frame) || now - at >= turn) { pending = false; old = want; }
++	}
++	bool busy(uint32_t i) const { return i == want || (pending && i == old) || (cpu && i == 0) || (int)i == next; }
++
++	/* A picture for the GPU's next blit. -1: ask again after a moment, both others are still needed. */
++	template <class Reg> int pick(Reg &r, uint64_t now, uint32_t rows) {
++		settle(r, now);
++		int best = -1;
++		if (lent >= 0 && busy((uint32_t)lent)) { lent = -1; }   /* taken back for the CPU meanwhile */
++		best = lent;                                    /* asked again without a submission: the same one */
++		for (uint32_t i = 0; lent < 0 && i < N; i++) {
++			if (!busy(i) && (best < 0 || after(b[best].number, b[i].number))) { best = (int)i; }
++		}
++		if (best < 0) { return -1; }
++		/* It holds a frame that has not been on the screen yet: better wait for the old picture than lose it. */
++		if (pending && b[best].number && after(b[best].number, b[want].number)) { waits++; return -1; }
++		b[best] = Blit();
++		lent = best; lentRows = rows;
++		return best;
++	}
++	void submitted(uint32_t i, uint32_t n, uint32_t seq, uint32_t from, uint32_t id) {
++		if (i >= N) { return; }
++		b[i] = { n, seq, from, id, lentRows, 0 };
++		number = n;
++		if (lent == (int)i) { lent = -1; }
++	}
++
++	/* iOS shows surface id. fence: its new GPU frame, 0 when nothing new was drawn (then written is the newest one).
++	 * need: rows that must come from iOS (fewer while the status strip is there). */
++	Way way(uint32_t id, uint32_t fence, uint32_t written, bool usable, uint32_t need, uint32_t *which) {
++		next = -1;
++		if (!on || !usable) { return Copy; }
++		uint32_t f = fence ? fence : written;
++		int found = -1, newer = -1;
++		for (uint32_t i = 0; f && i < N; i++) {
++			if (!b[i].number || !b[i].from || b[i].rows < need) { continue; }
++			if (b[i].id == id && b[i].from == f) { found = (int)i; }
++			if (fence && after(b[i].from, fence) && (newer < 0 || after(b[newer].from, b[i].from))) { newer = (int)i; }
++		}
++		if (found >= 0) {
++			ahead = false;
++		} else {
++			/* Its picture was given to a later frame already: show that one. Once only, iOS may never present it. */
++			if (newer < 0 || ahead) { return Copy; }
++			ahead = true; found = newer;
++		}
++		*which = (uint32_t)found;
++		next = found;                                   /* not for the renderer until show() */
++		return (uint32_t)found == want ? Keep : Show;
++	}
++
++	/* 1: done. 0: the last change is not through yet, ask again after a moment. -1: refused, stay with picture 0. */
++	template <class Reg> int show(Reg &r, uint64_t now, uint32_t i) {
++		if (i == want) { next = -1; return 1; }
++		settle(r, now);
++		if (pending && on) { return 0; }
++		r.write(Source, address(i));
++		r.barrier();                                    /* the strip's pixels and the address before the go */
++		if (r.read(Source) != address(i)) {
++			r.write(Source, address(want));
++			stop(Refused);
++			next = -1;
++			return -1;
++		}
++		r.write(Flush, VigFlush);
++		r.barrier();
++		old = want; want = i; at = now; frame = r.read(Count) >> 16; pending = true;
++		next = -1;
++		flips++;
++		return 1;
++	}
++	/* The CPU has drawn into picture 0. */
++	void cpuDrew(void) { b[0] = Blit(); b[0].number = number; }
++	/* Screen off, error screen: to picture 0 at once, whatever is under way. */
++	template <class Reg> void force(Reg &r, uint64_t now) {
++		if (want == 0) { return; }
++		r.write(Source, Base); r.barrier(); r.write(Flush, VigFlush); r.barrier();
++		old = want; want = 0; at = now; frame = r.read(Count) >> 16; pending = true; homes++;
++	}
++};
++}
++#endif
+diff --git a/iokit/Kernel/arm/SagitFlipPanel.h b/iokit/Kernel/arm/SagitFlipPanel.h
+new file mode 100644
+index 0000000..bcf9145
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitFlipPanel.h
+@@ -0,0 +1,212 @@
++/*
++ * sagit_flip=1: SagitFlip.h on the real panel. Included by SweetFramebuffer.cpp after SagitPanel.h (registers, strip) and SagitBlit.h.
++ * flip_lock covers the table; fPresentLock is held by every caller that changes the picture on the screen.
++ */
++#include "SagitFlip.h"
++static SagitFlip::Table flip;
++static ScanIO flip_io;
++static IOLock *flip_lock;               /* NULL: one picture, everything as before */
++static uintptr_t flip_map;              /* pictures 1 and 2, for the strip's rows */
++static uint32_t flip_text, flip_strip[SagitFlip::N];    /* number of the strip's text, and which one each picture has */
++static bool flip_homing;                /* the CPU is drawing picture 0, the screen still shows another one */
++enum { FlipStripAt = 1872 };
++
++static bool
++flip_live(void)
++{
++	return flip_lock && flip.on;
++}
++/* The screen is not on the CPU's picture. */
++static bool
++flip_away(void)
++{
++	return flip_lock && flip.want != 0;
++}
++static inline bool
++flip_has_strip(void)
++{
++	return strip_n == 2 && fast_cpu;
++}
++static uintptr_t
++flip_picture(uintptr_t zero, uint32_t i)
++{
++	return i ? flip_map + (i - 1) * SagitFlip::Step : zero;
++}
++/* Where the strip goes now. */
++static uintptr_t
++flip_strip_target(uintptr_t zero)
++{
++	uint32_t i = flip_away() && !flip_homing ? flip.want : 0;
++	if (flip_lock) { flip_strip[i] = flip_text; }
++	return flip_picture(zero, i) + FlipStripAt * SagitFlip::Pitch;
++}
++
++extern "C" uint32_t
++sagit_panel_pictures(void)
++{
++	return flip_live() ? SagitFlip::N : 1;
++}
++extern "C" void
++sagit_flip_stop(uint32_t why)
++{
++	if (!flip_lock) { return; }
++	IOLockLock(flip_lock);
++	flip.stop((SagitFlip::Why)why);
++	IOLockUnlock(flip_lock);
++}
++/* SweetGPU, selector 17: the picture for the renderer's next blit, -1 for none this time. At most one refresh of waiting. */
++extern "C" int
++sagit_flip_pick(uint32_t rows)
++{
++	for (unsigned t = 0; flip_lock && t < 24; t++) {
++		IOLockLock(flip_lock);
++		int i = flip.on ? flip.pick(flip_io, mach_absolute_time(), rows) : flip.want ? -2 : 0;
++		IOLockUnlock(flip_lock);
++		if (i != -1) { return i < 0 ? -1 : i; }
++		IOSleep(1);
++	}
++	return flip_lock ? -1 : 0;
++}
++extern "C" void
++sagit_flip_submitted(uint32_t i, uint32_t number, uint32_t seq, uint32_t from, uint32_t id)
++{
++	if (!flip_lock || i >= SagitFlip::N) { return; }
++	IOLockLock(flip_lock);
++	if (flip.lentRows == SagitFlip::Rows) { flip_strip[i] = 0; }     /* drawn over */
++	flip.submitted(i, number, seq, from, id);
++	IOLockUnlock(flip_lock);
++}
++/* A panic draws into picture 0. Other CPUs are stopped: no lock. */
++extern "C" void
++sagit_flip_panic(void)
++{
++	if (flip_lock) { flip.force(flip_io, mach_absolute_time()); }
++}
++
++/* The screen goes off: picture 0 has just been made black, all of it. Show that one, at once. */
++static void
++flip_blank(void)
++{
++	if (!flip_lock) { return; }
++	IOLockLock(flip_lock);
++	flip.cpuDrew();
++	flip_strip[0] = 0;                      /* the strip's rows are black too */
++	flip.force(flip_io, mach_absolute_time());
++	IOLockUnlock(flip_lock);
++}
++
++/* fPresentLock held. Picture i is finished: put it on the screen. false: refused, the CPU has to draw. */
++static bool
++flip_show(uintptr_t zero, uint32_t i)
++{
++	if (flip_has_strip()) {
++		if (flip_strip[i] != flip_text || (i == flip.want && !fast_strip_valid)) {
++			scan_strip(flip_picture(zero, i) + FlipStripAt * SagitFlip::Pitch, true);
++			flip_strip[i] = flip_text;
++		}
++		if (!fast_strip_valid) { strip_visibility(strip_key); }
++		fast_strip_valid = true;
++	}
++	for (unsigned t = 0; t < 100; t++) {
++		IOLockLock(flip_lock);
++		int done = flip.show(flip_io, mach_absolute_time(), i);
++		IOLockUnlock(flip_lock);
++		if (done) { return done > 0; }
++		IOSleep(1);
++	}
++	sagit_flip_stop(SagitFlip::Stuck);
++	return false;
++}
++
++/* fPresentLock held. The CPU needs the whole picture 0: wait until neither the panel nor the GPU uses it. */
++static void
++flip_home_begin(void)
++{
++	flip_homing = true;
++	flip.homes++;
++	fast_strip_valid = false;
++	uint32_t seq = 0;
++	for (unsigned t = 0; t < 40; t++) {
++		IOLockLock(flip_lock);
++		flip.cpu = false;
++		flip.settle(flip_io, mach_absolute_time());
++		/* Also while the renderer has it and has not submitted yet: its work would come after the CPU's. */
++		bool busy = flip.on && (flip.busy(0) || flip.lent == 0);
++		flip.cpu = true;
++		seq = flip.b[0].seq;
++		IOLockUnlock(flip_lock);
++		if (!busy) { break; }
++		IOSleep(1);
++	}
++	if (seq && sagit_renderer_live()) { (void)sweet_gpu_wait(seq, 250); }
++}
++static void
++flip_home_end(uintptr_t zero)
++{
++	(void)flip_show(zero, 0);
++	flip_homing = false;
++	flip.cpu = false;
++	if (flip.want != 0) {                   /* refused: the address did not take. Picture 0 is still the only one the CPU has */
++		IOLockLock(flip_lock);
++		flip.force(flip_io, mach_absolute_time());
++		IOLockUnlock(flip_lock);
++	}
++}
++
++/* Volume Up held for 5 s: back to one picture for this start. */
++static void
++flip_rescue(void)
++{
++	sagit_flip_stop(SagitFlip::Rescue);
++	if (flip_away()) { strip_full_next = true; }
++}
++static bool
++flip_note(char *out, size_t size, bool full)
++{
++	if (!flip_lock && !flip.why) { return false; }
++	if (full) {
++		snprintf(out, size, "FLIP %s n%u home%u wait%u why%u at%u", flip_live() ? "on" : "off", flip.flips, flip.homes, flip.waits,
++		    flip.why, flip.want);
++	} else {
++		snprintf(out, size, flip_live() ? "flip%u" : "one!%u", flip_live() ? flip.flips : (uint32_t)flip.why);
++	}
++	return true;
++}
++
++/* Reads first; nothing is written before the first finished GPU picture. */
++void
++AppleCLCD::flipStart(void)
++{
++	using namespace SagitFlip;
++	uint32_t want = 0;
++	if (!panel_target || !PE_parse_boot_argn("sagit_flip", &want, sizeof(want)) || want != 1) { return; }
++	if (__builtin_arm_rsr64("CNTFRQ_EL0") != 19200000) { return; }  /* the VM has no display controller */
++	flip.why = Clock;
++	scan_gcc = ml_io_map(0x00109000, 0x1000);
++	uintptr_t mm = scan_mm = ml_io_map(0x0c8c0000, 0x10000);
++	if (!scan_powered()) { return; }
++	flip.why = Block;
++	uintptr_t mdss = ml_io_map(0x0c900000, 0x74000);
++	if (!mdss || *(volatile uint32_t *)mdss != 0x30000001u) { return; }
++	flip_io.base = mdss + 0x1000;
++	flip.why = Table::probe(flip_io);
++	if (flip.why != Fine) {
++		IOLog("SAGIT FLIP: left alone, reason %u: SRC %x stride %x CTL %x TOP %x AUTO %x\n", flip.why, flip_io.read(Source),
++		    flip_io.read(Vig + 0x24), flip_io.read(Ctl), flip_io.read(Top), flip_io.read(Auto));
++		return;
++	}
++	/* The display's own SMMU must be off for its stream: the other pictures are read by physical address. */
++	flip.why = Smmu;
++	if (!scan_clock(mm, 0x5024) || !scan_clock(mm, 0xe004) || !scan_clock(mm, 0xe008)) { return; }
++	ScanIO smmu = { ml_io_map(0x0cd00000, 0x40000) };
++	if (!smmu.base || !SagitScan::bypass(smmu)) { return; }
++	flip.why = Map;
++	flip_map = ml_io_map_wcomb(Base + Step, Step + Bytes);
++	IOLock *lock = IOLockAlloc();
++	if (!flip_map || !lock) { return; }
++	uint64_t turn;
++	nanoseconds_to_absolutetime(17000000, &turn);
++	flip.start(turn);
++	__atomic_store_n(&flip_lock, lock, __ATOMIC_RELEASE);
++	IOLog("SAGIT FLIP: three pictures, TOP %x AUTO %x\n", flip_io.read(Top), flip_io.read(Auto));
++}
+diff --git a/iokit/Kernel/arm/SagitPanel.h b/iokit/Kernel/arm/SagitPanel.h
+index 287306a..fd0ccb5 100644
+--- a/iokit/Kernel/arm/SagitPanel.h
++++ b/iokit/Kernel/arm/SagitPanel.h
+@@ -10,6 +10,8 @@ extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
+ extern "C" void sagit_overlay_alert(void);
+ extern "C" void sagit_scan_line(char *, size_t, bool);
+ extern "C" void sagit_scan_rescue(void);
++static void flip_rescue(void);                          /* SagitFlipPanel.h */
++static bool flip_note(char *out, size_t size, bool full);
+ 
+ static bool
+ scan_clock(uintptr_t base, unsigned offset)
+@@ -452,6 +454,7 @@ sagit_scan_rescue(void)
+ 	}
+ 	IOLockLock(fb->fPresentLock);
+ 	fb->scanRestore(9);
++	flip_rescue();
+ 	IOLockUnlock(fb->fPresentLock);
+ 	fb->redraw();
+ }
+@@ -471,7 +474,9 @@ sagit_scan_line(char *out, size_t size, bool full)
+ 	const char *edge = !__atomic_load_n(&scan.sync, __ATOMIC_ACQUIRE) ? "tm" :
+ 	    p.edge == Video ? "VB" : p.external ? "TE" : "PP";
+ 	const char *mode = !p.active ? "cpu" : slot(p.address) ? "flip" : "q3";
+-	if (full && scan.fenced) {
++	if (flip_note(out, size, full)) {
++		;
++	} else if (full && scan.fenced) {
+ 		snprintf(out, size, "SCAN %s %s line%u ok%u direct%u err%u",
+ 		    edge, mode, scan.queued.line, scan.latched, p.direct, scan.reason);
+ 	} else if (full) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a07039b..9d73b0b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -174,6 +174,7 @@ public:
+ 	void swap(const uint8_t *rec, uint64_t started);
+ 	bool present(const uint8_t *rec);
+ 	void scanStart(void);
++	void flipStart(void);
+ 	void scanRestore(unsigned error);
+ 	bool scanShow(SweetSurface *s, uintptr_t src);
+ 	void scanCheck(void);
+@@ -811,10 +812,16 @@ sagit_panel_rows(void)
+ 	if (rows) { __atomic_store_n(&panel_rows, rows, __ATOMIC_RELEASE); }
+ 	return rows;
+ }
++#include "SagitFlipPanel.h"
+ static void
+ panel_cpu_drew(void)
+ {
+ 	SagitBlit::cpuDrew(__atomic_load_n(&sagit_panel_begun, __ATOMIC_ACQUIRE));
++	if (flip_lock) {
++		IOLockLock(flip_lock);
++		flip.cpuDrew();
++		IOLockUnlock(flip_lock);
++	}
+ }
+ 
+ bool
+@@ -891,6 +898,7 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_vsync_hz", &vhz, sizeof(vhz));
+ 	sweet_fb_vsync_us = 1000000 / MAX(vhz, 10u);
+ 	scanStart();
++	flipStart();
+ 	if (scan.fenced && vhz == 60 && pacing == 3) {
+ 		/* Keep TOUCH and LIVE. Hardware IRQs with the timer as
+ 		 * watchdog must not race a second absolute 60 Hz thread. */
+@@ -1633,7 +1641,7 @@ AppleCLCD::overlay(const char *const *lines, uint32_t count)
+ 		/* Diagnostics are also a way out of a bad panel mode. */
+ 		bool restore = scan.plan.active;
+ 		scanRestore(0);
+-		if (fast_strip_valid) { strip_full_next = true; restore = true; }
++		if (fast_strip_valid || flip_away()) { strip_full_next = true; restore = true; }
+ 		fast_strip_valid = false;
+ 		strip_visibility(false);
+ 		strip_n = 0;
+@@ -1700,7 +1708,7 @@ AppleCLCD::stripCompose(void)
+ 	 * opaque strip after damage, and force a repaint when exiting. */
+ 	if (fast_cpu && fWidth == 750 && n == 2) {
+ 		if (!fast_strip_valid) {
+-			scan_strip(fPanel + (fPanelH - 48u) * fPanelStride, true);
++			scan_strip(flip_strip_target(fPanel), true);
+ 			fast_strip_valid = true;
+ 			strip_visibility(strip_key);
+ 		}
+@@ -1748,6 +1756,7 @@ AppleCLCD::overlayCompact(const char *const *lines, uint32_t count)
+ 	if (count != 2) { strip_visibility(false); }
+ 	if ((fast_strip_valid && count < 2) || (strip_n && !count)) { strip_full_next = true; }
+ 	fast_strip_valid = false;
++	if (++flip_text == 0) { flip_text = 1; }
+ 	strip_n = MIN(count, STRIP_ROWS);
+ 	for (uint32_t i = 0; i < strip_n; i++) {
+ 		strlcpy(strip_text[i], lines[i], sizeof(strip_text[i]));
+@@ -1822,6 +1831,7 @@ AppleCLCD::setPower(bool on)
+ 	if (inherited && !on) {
+ 		memset((void *)fPanel, 0, (size_t)fPanelStride * fPanelH);
+ 		panel_cpu_drew();
++		flip_blank();
+ 		sweet_fbcon_kick(true);
+ 	}
+ 	if (repaint) { presentPending(); }
+@@ -1998,7 +2008,19 @@ AppleCLCD::present(const uint8_t *rec)
+ 			SagitBlit::Last last = {panel, __atomic_load_n(&sagit_panel_from, __ATOMIC_ACQUIRE), __atomic_load_n(&sagit_panel_number, __ATOMIC_ACQUIRE)};
+ 			SagitBlit::Source from = {__atomic_load_n(&s->scaledSeq, __ATOMIC_ACQUIRE), __atomic_load_n(&s->scaledFrom, __ATOMIC_ACQUIRE),
+ 				__atomic_load_n(&s->scaledNumber, __ATOMIC_ACQUIRE), __atomic_load_n(&s->gpuWriteSeq, __ATOMIC_ACQUIRE)};
+-			SagitBlit::Way way = SagitBlit::way(last, from, fence, compatible && sagit_panel_allowed(), strip_full_next);
++			SagitBlit::Way way;
++			const bool flips = panel && flip_live();
++			uint32_t picture = 0;
++			if (flips) {
++				IOLockLock(flip_lock);
++				SagitFlip::Way turn = flip.way(id, fence, from.written, compatible && sagit_panel_allowed(),
++				    flip_has_strip() ? (uint32_t)FlipStripAt : (uint32_t)SagitFlip::Rows, &picture);
++				panel = turn == SagitFlip::Copy ? 0 : flip.b[picture].seq;      /* the only blit this frame needs */
++				IOLockUnlock(flip_lock);
++				way = turn == SagitFlip::Copy ? SagitBlit::Copy : turn == SagitFlip::Keep ? SagitBlit::Repeat : SagitBlit::Direct;
++			} else {
++				way = SagitBlit::way(last, from, fence, compatible && sagit_panel_allowed() && !flip_away(), strip_full_next);
++			}
+ 			bool scaled = way != SagitBlit::Copy;
+ 			if (!layer || fence) { frame.seq = scaled ? panel : fence; frame.id = id; }
+ 			uint64_t phase = mach_absolute_time();
+@@ -2025,7 +2047,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 				SagitBlit::seen = panel;
+ 				SagitPace::invalidate();
+ 			}
+-			if (panel && strip_n == 2 && __atomic_load_n(&panel_over_strip, __ATOMIC_ACQUIRE)) {
++			if (flips && scaled) {
++				if (flip_show(fPanel, picture)) { strip_full_next = false; } else { scaled = false; way = SagitBlit::Copy; }
++			}
++			if (panel && !flips && strip_n == 2 && __atomic_load_n(&panel_over_strip, __ATOMIC_ACQUIRE)) {
+ 				/* A blit from before the strip came back wrote its rows: paint it again, until a shorter blit is the newest. */
+ 				fast_strip_valid = false;
+ 				if (__atomic_load_n(&panel_rows, __ATOMIC_ACQUIRE) != 1920) { __atomic_store_n(&panel_over_strip, false, __ATOMIC_RELEASE); }
+@@ -2082,6 +2107,12 @@ AppleCLCD::present(const uint8_t *rec)
+ 				if (scan.plan.active) {
+ 					scanRestore(0);
+ 				}
++				/* The screen shows one of the GPU's pictures: the CPU makes picture 0 complete, then the panel goes there. */
++				if (flip_away() && !flip_homing) {
++					flip_home_begin();
++					SagitPace::invalidate();
++					strip_full_next = true;
++				}
+ 				if (strip_full_next && sx == dx && sy == dy && s->width == fWidth && s->height == fHeight &&
+ 				    (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow <= s->memory->getLength()) {
+ 					sx = sy = dx = dy = 0;
+@@ -2123,6 +2154,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ 	uint64_t stripAt = mach_absolute_time();
+ 	stripCompose();
++	if (flip_homing) { flip_home_end(fPanel); }
+ 	uint64_t kickAt = mach_absolute_time();
+ 	frame.strip = kickAt - stripAt;
+ 	if (fGpu && !fGpuTest) {
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index d98bdf5..18e8407 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -104,6 +104,8 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern "C" boolean_t pmap_is_modified(ppnum_t pn);
+ extern "C" void pmap_clear_modify(ppnum_t pn);
+ extern "C" bool sagit_try_begin(unsigned part);                         /* bsd/dev/sagit_data.h */
++extern "C" int sagit_flip_pick(uint32_t rows);                          /* SagitFlipPanel.h */
++extern "C" void sagit_flip_submitted(uint32_t picture, uint32_t number, uint32_t seq, uint32_t from, uint32_t id);
+ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
+ 
+ extern "C" void pmap_clear_refmod_options(ppnum_t pn, unsigned int mask, unsigned int options, void *arg);
+@@ -354,6 +356,7 @@ class SweetGPUUserClient : public IOUserClient {
+ 	bool fStatusOnly;               /* type 1: backboardd's watcher, selector 19 only, never claims */
+ 	uint32_t fGen;                  /* the generation of the service this client claimed */
+ 	bool fNotOff;                   /* waited once for the verified shutdown, in vain: the rest stay wired */
++	uint32_t fPanelSource;          /* surface of the next enlarged picture (selector 17) */
+ 	IOLock *fLock;
+ 	struct sweet_gpu_map fMaps[SWEET_GPU_MAX_MAPS];
+ 	struct sweet_gpu_bo *fBos;
+@@ -995,10 +998,14 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut, struct
+ 		}
+ 	}
+ 	sagit_gpuff_stat[0]++;
+-	uint32_t seq = 0, number = 0;
++	uint32_t seq = 0, number = 0, picture = 0;
+ 	int e;
+ 	for (uint32_t i = 0; fRenderer && i < h.nr_bos; i++) {
+-		if (bo(handles[i] & 0x7fffffffu)->panel && (handles[i] >> 31)) { number = __atomic_add_fetch(&sagit_panel_begun, 1u, __ATOMIC_ACQ_REL); break; }
++		if (bo(handles[i] & 0x7fffffffu)->panel && (handles[i] >> 31)) {
++			number = __atomic_add_fetch(&sagit_panel_begun, 1u, __ATOMIC_ACQ_REL);
++			picture = (uint32_t)((bo(handles[i] & 0x7fffffffu)->iova - 0x9d400000ull) / 0x800000u);
++			break;
++		}
+ 	}
+ 	if (s13) {
+ 		e = sweet_gpu_submit_diag(ib, h.nr_ibs, &seq, s13);
+@@ -1030,20 +1037,20 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut, struct
+ 	}
+ 	if (number) {
+ 		SweetSurface *src = NULL;
+-		bool ambiguous = false;
+-		for (uint32_t i = 0; i < h.nr_bos; i++) {
++		/* The one the library named when it asked for the target. iOS's two surfaces can be in one submission. */
++		for (uint32_t i = 0; i < h.nr_bos && !src; i++) {
+ 			struct sweet_gpu_bo *b = bo(handles[i] & 0x7fffffffu);
+-			if (b->surface && __atomic_load_n(&b->surface->displaySeen, __ATOMIC_ACQUIRE)) {
+-				ambiguous |= src && src != b->surface;
++			if (b->surface && b->surface->id == fPanelSource && __atomic_load_n(&b->surface->displaySeen, __ATOMIC_ACQUIRE)) {
+ 				src = b->surface;
+ 			}
+ 		}
+-		uint32_t from = src && !ambiguous ? __atomic_load_n(&src->gpuWriteSeq, __ATOMIC_ACQUIRE) : 0;
++		uint32_t from = src ? __atomic_load_n(&src->gpuWriteSeq, __ATOMIC_ACQUIRE) : 0;
+ 		if (from) {
+ 			__atomic_store_n(&src->scaledFrom, from, __ATOMIC_RELAXED);
+ 			__atomic_store_n(&src->scaledNumber, number, __ATOMIC_RELAXED);
+ 			__atomic_store_n(&src->scaledSeq, seq, __ATOMIC_RELEASE);
+ 		}
++		sagit_flip_submitted(picture, number, seq, from, from ? src->id : 0);
+ 		__atomic_store_n(&sagit_panel_from, from, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&sagit_panel_number, number, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&sagit_panel_last, seq, __ATOMIC_RELEASE);
+@@ -1178,21 +1185,25 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		uint32_t rows = seen ? sagit_panel_rows() : 0;
+ 		if (!rows || args->scalarOutputCount < 4) { break; }      /* a library that doesn't know about the strip's rows gets nothing */
+ 		if (!sagit_try_begin(3)) { break; }     /* SAGIT_TRY_PANEL: the last two starts ended in its first minute */
++		int picture = sagit_flip_pick(rows);    /* 0 unless sagit_flip=1 */
++		if (picture < 0) { break; }
++		const uint64_t target = 0x9d400000ull + (uint32_t)picture * 0x800000ull;
+ 		uint32_t handle = 0;
+ 		struct sweet_gpu_bo *b = NULL;
+ 		for (uint32_t i = 0; i < fBoCap; i++) {
+-			if (fBos[i].panel) { b = &fBos[i]; handle = i + 1; break; }
++			if (fBos[i].panel && fBos[i].iova == target) { b = &fBos[i]; handle = i + 1; break; }
+ 		}
+ 		if (!b) {
+ 			b = newBo(&handle);
+ 			if (!b) { break; }
+-			IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(0x9d400000ull, 4320u * 1920, kIODirectionInOut);
++			IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(target, 4320u * 1920, kIODirectionInOut);
+ 			if (!md) { break; }
+ 			b->panel = true;
+ 			b->md = md;
+-			b->iova = 0x9d400000ull;
++			b->iova = target;
+ 			b->size = 4320u * 1920 + 4096;
+ 		}
++		fPanelSource = (uint32_t)sid;
+ 		args->scalarOutput[0] = handle;
+ 		args->scalarOutput[1] = b->iova;
+ 		args->scalarOutput[2] = b->size;
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index c86b9e7..6aa1175 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -286,6 +286,10 @@ _cnputs(char *c, int size, bool poll)
+ 	if (sweet_console_muted && !panic_active()) {
+ 		return;
+ 	}
++	if (sweet_console_muted) {
++		extern void sagit_flip_panic(void);
++		sagit_flip_panic();                     /* the text goes to the first picture: show that one */
++	}
+ #endif
+ 
+ 	if (disableConsoleOutput) {
+-- 
+2.53.0
+
