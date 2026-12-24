@@ -1,0 +1,552 @@
+From 032c930b9a497b5a2fecb3a6439fd013349feebb Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:00:01 +0100
+Subject: [PATCH] Frames ahead: the presenter waits for the renderer's second
+ thread
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h                |   2 +-
+ bsd/dev/sweet_perf.c                  |   3 +
+ iokit/Kernel/arm/SagitAhead.h         |  76 ++++++++++++++
+ iokit/Kernel/arm/SagitFlip.h          |  39 ++++---
+ iokit/Kernel/arm/SagitFlipPanel.h     |  16 ++-
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  10 +-
+ iokit/Kernel/arm/SweetGPU.cpp         | 142 +++++++++++++++++++++++---
+ iokit/Kernel/arm/SweetSurface.cpp     |   4 +
+ iokit/Kernel/arm/SweetSurface.h       |   1 +
+ 9 files changed, 256 insertions(+), 37 deletions(-)
+ create mode 100644 iokit/Kernel/arm/SagitAhead.h
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 13369a0..7636ecb 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "fl0397"
++#define SAGIT_BUILD_TAG "fl0398"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 9f390f6..a5ac966 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -1100,6 +1100,9 @@ sagit_input_overlay_full(void)
+ 	char light[68];
+ 	extern bool sagit_light_line(char *out, size_t size);   /* SweetFramebuffer.cpp */
+ 	if (sagit_light_line(light, sizeof(light))) { rows[offset++] = light; }
++	char ahead[68];
++	extern bool sagit_ahead_line(char *out, size_t size);   /* SweetGPU.cpp */
++	if (sagit_ahead_line(ahead, sizeof(ahead))) { rows[offset++] = ahead; }
+ 	char sound[68];
+ 	if (sagit_audio_line(sound, sizeof(sound))) {   /* off without sagit_audio=N (SagitAudio.cpp) */
+ 		rows[offset++] = sound;
+diff --git a/iokit/Kernel/arm/SagitAhead.h b/iokit/Kernel/arm/SagitAhead.h
+new file mode 100644
+index 0000000..0f83dc4
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitAhead.h
+@@ -0,0 +1,76 @@
++/*
++ * SagitAhead.h: the compositor does not wait for its own second thread any more.
++ *
++ * Mesa's driver thread turns iOS's drawing calls into GPU commands. Until now the compositor's thread waited at the end of every frame until
++ * that thread and the GPU were done (glFinish), about 5 ms of 17, and only then told us to show the frame. The presenter can do that waiting:
++ * the renderer gives each frame a number before iOS swaps ("told"), its second thread reports the number once all of the frame's commands are
++ * with the kernel ("done"). The presenter first waits for the number and then, as always, for the GPU's fence.
++ *
++ * A frame may take long, the second thread also compiles shaders. After three waits of two seconds in vain the renderer goes back to waiting for
++ * itself. Plain counting, no locks: also compiled by the host test.
++ */
++#ifndef SAGIT_AHEAD_H
++#define SAGIT_AHEAD_H
++namespace SagitAhead {
++struct Count {
++	uint32_t told, done, late, frames, waited;      /* waited: frames the presenter really had to wait for */
++	bool off;
++
++	static bool reached(uint32_t done, uint32_t n) { return (int32_t)(done - n) >= 0; }
++	bool through(uint32_t n) const { return __atomic_load_n(&off, __ATOMIC_ACQUIRE) || reached(__atomic_load_n(&done, __ATOMIC_ACQUIRE), n); }
++	uint32_t last(void) const { return __atomic_load_n(&told, __ATOMIC_ACQUIRE); }
++	/* A renderer starts: nothing of the one before it is on its way any more. */
++	uint32_t begin(void) {
++		uint32_t n = last();
++		__atomic_store_n(&done, n, __ATOMIC_RELEASE);
++		return n;
++	}
++	bool tell(uint32_t n) {
++		if (n != last() + 1) { return false; }
++		__atomic_store_n(&told, n, __ATOMIC_RELEASE);
++		frames++;
++		return true;
++	}
++	bool finish(uint32_t n) {
++		if (reached(__atomic_load_n(&done, __ATOMIC_ACQUIRE), n) || !reached(last(), n)) { return false; }
++		__atomic_store_n(&done, n, __ATOMIC_RELEASE);
++		return true;
++	}
++	/* The presenter waited two seconds in vain. true: that was the last one, the renderer has to wait for itself again. */
++	bool missed(void) {
++		if (__atomic_add_fetch(&late, 1u, __ATOMIC_ACQ_REL) < 3) { return false; }
++		return !__atomic_exchange_n(&off, true, __ATOMIC_ACQ_REL);
++	}
++};
++
++/* Which of iOS's surfaces a picture for the screen is made of: named when the renderer asks for the picture, needed when its blit is submitted. */
++struct Names {
++	struct { uint32_t sid, of; uint8_t picture; bool on; } e[4];
++
++	void name(uint32_t picture, uint32_t sid, uint32_t of) {
++		int at = -1;
++		for (unsigned i = 0; i < 4; i++) {
++			if (e[i].on && e[i].picture == picture && (!of || !e[i].of || e[i].of == of)) { e[i].on = false; }  /* asked again */
++			if (!e[i].on && (at < 0 || e[at].on)) { at = (int)i; }
++			if (at < 0 || (e[at].on && (int32_t)(e[at].of - e[i].of) > 0)) { at = (int)i; }         /* all taken: the oldest */
++		}
++		e[at] = { sid, of, (uint8_t)picture, true };
++	}
++	/* The blit into this picture that is submitted now: the oldest one. 0: nobody asked. */
++	uint32_t take(uint32_t picture) {
++		int at = -1;
++		for (unsigned i = 0; i < 4; i++) {
++			if (e[i].on && e[i].picture == picture && (at < 0 || (int32_t)(e[at].of - e[i].of) > 0)) { at = (int)i; }
++		}
++		if (at < 0) { return 0; }
++		if (e[at].of) { e[at].on = false; }     /* without numbers: until the next name, as before */
++		return e[at].sid;
++	}
++	void through(uint32_t of) {
++		for (unsigned i = 0; i < 4; i++) {
++			if (e[i].on && e[i].of && Count::reached(of, e[i].of)) { e[i].on = false; }
++		}
++	}
++};
++}
++#endif
+diff --git a/iokit/Kernel/arm/SagitFlip.h b/iokit/Kernel/arm/SagitFlip.h
+index 3805bb5..0883060 100644
+--- a/iokit/Kernel/arm/SagitFlip.h
++++ b/iokit/Kernel/arm/SagitFlip.h
+@@ -56,8 +56,10 @@ untranslated(Reg &s, uint32_t see[5])
+ 
+ struct Table {
+ 	Blit b[N];
+-	uint32_t want, old, frame, number, lentRows, refresh;    /* want: written last. old: the panel may still be reading it while pending */
+-	int lent;                                       /* handed to the renderer, not submitted yet */
++	uint32_t want, old, frame, number, refresh;     /* want: written last. old: the panel may still be reading it while pending */
++	/* Handed to the renderer, its blit not submitted yet. of: which frame (SagitAhead.h), 0 from a renderer that finishes each frame before the
++	 * next. One that works ahead has asked for the next frame's picture before its second thread has submitted this one's blit. */
++	struct { bool out; uint32_t of, rows; } lent[N];
+ 	int next;                                       /* chosen for the screen, its GPU work is being waited for */
+ 	uint64_t at, turn, stuck;                       /* time of the last change; one refresh and the longest wait, in the same unit */
+ 	bool on, pending, ahead;
+@@ -80,7 +82,7 @@ struct Table {
+ 		*this = Table();
+ 		live = r.read(Current) == Base;
+ 		if ((r.read(Top) >> 17) & 1u) { refresh = r.read(Auto); }
+-		lent = next = -1; turn = oneTurn; stuck = oneTurn * 3; on = true;
++		next = -1; turn = oneTurn; stuck = oneTurn * 3; on = true;
+ 	}
+ 	void stop(Why reason) { if (on) { on = false; why = reason; } }
+ 
+@@ -109,27 +111,38 @@ struct Table {
+ 	}
+ 	bool busy(uint32_t i) const { return i == want || (pending && i == old) || (cpu && i == 0) || (int)i == next; }
+ 
+-	/* A picture for the GPU's next blit. -1: ask again after a moment, both others are still needed. */
+-	template <class Reg> int pick(Reg &r, uint64_t now, uint32_t rows) {
++	/* A picture for the GPU's next blit. -1: ask again after a moment, both others are still needed. of: the frame, 0 without numbers.
++	 * patient: a renderer that works ahead can also wait when no change is under way, its last frame is just not on the screen yet. */
++	template <class Reg> int pick(Reg &r, uint64_t now, uint32_t rows, uint32_t of = 0, bool patient = false) {
+ 		settle(r, now);
+ 		int best = -1;
+-		if (lent >= 0 && busy((uint32_t)lent)) { lent = -1; }   /* taken back for the CPU meanwhile */
+-		best = lent;                                    /* asked again without a submission: the same one */
+-		for (uint32_t i = 0; lent < 0 && i < N; i++) {
+-			if (!busy(i) && (best < 0 || after(b[best].number, b[i].number))) { best = (int)i; }
++		for (uint32_t i = 0; i < N; i++) {
++			if (!lent[i].out || (of && lent[i].of != of)) { continue; }
++			if (busy(i)) { lent[i].out = false; }   /* taken back for the CPU meanwhile */
++			else { best = (int)i; }                 /* asked again without a submission: the same one */
++		}
++		const bool same = best >= 0;
++		for (uint32_t i = 0; !same && i < N; i++) {
++			if (!busy(i) && !lent[i].out && (best < 0 || after(b[best].number, b[i].number))) { best = (int)i; }
+ 		}
+ 		if (best < 0) { return -1; }
+ 		/* It holds a frame that has not been on the screen yet: better wait for the old picture than lose it. */
+-		if (pending && b[best].number && after(b[best].number, b[want].number)) { waits++; return -1; }
++		if ((pending || patient) && b[best].number && after(b[best].number, b[want].number)) { waits++; return -1; }
+ 		b[best] = Blit();
+-		lent = best; lentRows = rows;
++		lent[best] = { true, of, rows };
+ 		return best;
+ 	}
+ 	void submitted(uint32_t i, uint32_t n, uint32_t seq, uint32_t from, uint32_t id) {
+ 		if (i >= N) { return; }
+-		b[i] = { n, seq, from, id, lentRows, 0 };
++		b[i] = { n, seq, from, id, lent[i].rows, 0 };
+ 		number = n;
+-		if (lent == (int)i) { lent = -1; }
++		lent[i].out = false;
++	}
++	/* Everything up to this frame has been submitted. A picture that is still lent to it was not drawn into after all. */
++	void through(uint32_t of) {
++		for (uint32_t i = 0; i < N; i++) {
++			if (lent[i].out && lent[i].of && !after(lent[i].of, of)) { lent[i].out = false; }
++		}
+ 	}
+ 
+ 	/* iOS shows surface id. fence: its new GPU frame, 0 when nothing new was drawn (then written is the newest one).
+diff --git a/iokit/Kernel/arm/SagitFlipPanel.h b/iokit/Kernel/arm/SagitFlipPanel.h
+index 8acae59..ed5f2d2 100644
+--- a/iokit/Kernel/arm/SagitFlipPanel.h
++++ b/iokit/Kernel/arm/SagitFlipPanel.h
+@@ -141,13 +141,13 @@ sagit_flip_stop(uint32_t why)
+ }
+ /* SweetGPU, selector 17: the picture for the renderer's next blit, -1 for none this time. At most one refresh of waiting. */
+ extern "C" int
+-sagit_flip_pick(uint32_t rows)
++sagit_flip_pick(uint32_t rows, uint32_t of)
+ {
+ 	static bool tried;
+ 	if (!tried) { tried = true; flip_start(); }
+ 	for (unsigned t = 0; flip_lock && t < 24; t++) {
+ 		IOLockLock(flip_lock);
+-		int i = flip.on ? flip.pick(flip_io, mach_absolute_time(), rows) : flip.want ? -2 : 0;
++		int i = flip.on ? flip.pick(flip_io, mach_absolute_time(), rows, of, of != 0 && t < 18) : flip.want ? -2 : 0;
+ 		IOLockUnlock(flip_lock);
+ 		if (i != -1) { return i < 0 ? -1 : i; }
+ 		IOSleep(1);
+@@ -159,10 +159,18 @@ sagit_flip_submitted(uint32_t i, uint32_t number, uint32_t seq, uint32_t from, u
+ {
+ 	if (!flip_lock || i >= SagitFlip::N) { return; }
+ 	IOLockLock(flip_lock);
+-	if (flip.lentRows == SagitFlip::Rows) { flip_strip[i] = 0; }     /* drawn over */
++	if (flip.lent[i].rows == SagitFlip::Rows) { flip_strip[i] = 0; } /* drawn over */
+ 	flip.submitted(i, number, seq, from, id);
+ 	IOLockUnlock(flip_lock);
+ }
++extern "C" void
++sagit_flip_through(uint32_t of)
++{
++	if (!flip_lock) { return; }
++	IOLockLock(flip_lock);
++	flip.through(of);
++	IOLockUnlock(flip_lock);
++}
+ /* A panic draws into picture 0. Other CPUs are stopped: no lock. */
+ extern "C" void
+ sagit_flip_panic(void)
+@@ -218,7 +226,7 @@ flip_home_begin(void)
+ 		flip.cpu = false;
+ 		flip.settle(flip_io, mach_absolute_time());
+ 		/* Also while the renderer has it and has not submitted yet: its work would come after the CPU's. */
+-		bool busy = flip.on && (flip.busy(0) || flip.lent == 0);
++		bool busy = flip.on && (flip.busy(0) || flip.lent[0].out);
+ 		flip.cpu = true;
+ 		seq = flip.b[0].seq;
+ 		IOLockUnlock(flip_lock);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e6519d9..8b29248 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -144,6 +144,7 @@ public:
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
+ 	uint64_t fSwapTime, fPendingTime, fPendingBegin;
++	uint32_t fPendingFrame;         /* the renderer's number for it (SagitAhead.h) */
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
+ 	IOLock       *fPresentLock;     /* swaps and panel copies, in order */
+@@ -730,8 +731,8 @@ sagit_frame_lines(char *a, char *b, size_t size)
+ 	}
+ 	uint32_t n = __atomic_load_n(&frame_dylib_n, __ATOMIC_ACQUIRE), v[16];
+ 	memcpy(v, frame_dylib, sizeof(v));
+-	if ((!tl_on && ns > 3 * NSEC_PER_SEC) || n < 15 || v[0] == 0) {
+-		snprintf(a, size, "FRAME no renderer counters%s", at ? " in 3 s" : " yet");
++	if (n < 15 || v[0] == 0) {
++		snprintf(a, size, "FRAME no renderer counters%s", at ? "" : " yet");
+ 	} else {
+ 		uint64_t span = v[0], used = 0;
+ 		uint32_t ms[6];
+@@ -1564,6 +1565,8 @@ static uint64_t sweet_fb_last_swap;
+ static uint64_t sweet_fb_swap_count;
+ 
+ extern "C" void sweet_user_backtrace(const char *tag);
++extern "C" uint32_t sagit_ahead_last(void);     /* SweetGPU.cpp */
++extern "C" void sagit_ahead_present(uint32_t n);
+ 
+ /*
+  * swap() only stores the record and wakes the presenter thread, which shows
+@@ -1589,6 +1592,7 @@ AppleCLCD::swap(const uint8_t *rec, uint64_t started)
+ 	absolutetime_to_nanoseconds(now - sweet_fb_last_swap, &ns);
+ 	fPendingTime = now;
+ 	fPendingBegin = started;
++	fPendingFrame = sagit_ahead_last();
+ 	sweet_fb_last_swap = now;
+ 	if (ns < 200 * NSEC_PER_MSEC) {         /* longer: idle, not a frame gap */
+ 		sweet_fb_stat_gap[ns < 20 * NSEC_PER_MSEC ? 0 : ns < 37 * NSEC_PER_MSEC ? 1 : ns < 54 * NSEC_PER_MSEC ? 2 : 3]++;
+@@ -1666,8 +1670,10 @@ AppleCLCD::presentPending(void)
+ 	fFollowAt = 0;
+ 	SagitPace::begin = fPendingBegin;
+ 	memcpy(rec, fPending, sizeof(rec));
++	const uint32_t number = fPendingFrame;
+ 	fDirty = false;
+ 	IOLockUnlock(fLock);
++	if (sagit_renderer) { sagit_ahead_present(number); }    /* its commands first, then (in present) the GPU */
+ 	uint64_t t0 = mach_absolute_time();
+ 	SagitContent::sampled = SagitContent::changed = false;
+ 	SagitContent::count = sagit_watch && !fGpu && fScaled;
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index a7bc0b5..4ece9c8 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -44,6 +44,7 @@
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include "SweetSurface.h"
++#include "SagitAhead.h"
+ #include <sys/errno.h>
+ #include "../../../bsd/dev/sweet_gpu.h"
+ 
+@@ -104,7 +105,8 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern "C" boolean_t pmap_is_modified(ppnum_t pn);
+ extern "C" void pmap_clear_modify(ppnum_t pn);
+ extern "C" bool sagit_try_begin(unsigned part);                         /* bsd/dev/sagit_data.h */
+-extern "C" int sagit_flip_pick(uint32_t rows);                          /* SagitFlipPanel.h */
++extern "C" int sagit_flip_pick(uint32_t rows, uint32_t of);             /* SagitFlipPanel.h */
++extern "C" void sagit_flip_through(uint32_t of);
+ extern "C" void sagit_flip_submitted(uint32_t picture, uint32_t number, uint32_t seq, uint32_t from, uint32_t id);
+ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
+ 
+@@ -330,6 +332,66 @@ struct sweet_gpu_map {
+ 	SweetSurface *surface;          /* retained, for surface mappings */
+ };
+ 
++static SagitAhead::Count ahead;
++static thread_t ahead_thread;           /* the renderer's second thread; only compared */
++static bool
++ahead_wanted(void)
++{
++	static int want = -1;
++	if (want < 0) {
++		uint32_t v = 1;
++		(void)PE_parse_boot_argn("sagit_ahead", &v, sizeof(v));
++		want = v == 1;
++	}
++	return want == 1;
++}
++extern "C" uint32_t
++sagit_ahead_last(void)
++{
++	return ahead.last();
++}
++/* Until the renderer has handed frame n to the GPU, or is gone, or ms have passed (false). */
++extern "C" bool
++sagit_ahead_wait(uint32_t n, uint32_t ms)
++{
++	if (ahead.through(n)) { return true; }
++	if (current_thread() == ahead_thread) { return true; }  /* it would wait for itself */
++	uint64_t end, slice;
++	nanoseconds_to_absolutetime(ms * NSEC_PER_MSEC, &end);
++	nanoseconds_to_absolutetime(5 * NSEC_PER_MSEC, &slice);
++	end += mach_absolute_time();
++	__atomic_add_fetch(&ahead.waited, 1u, __ATOMIC_RELAXED);
++	while (!ahead.through(n)) {
++		uint64_t now = mach_absolute_time();
++		if (!sagit_renderer_live()) { return false; }
++		if (now >= end) { return false; }
++		(void)assert_wait_deadline((event_t)&ahead.done, THREAD_UNINT, MIN(end, now + slice));
++		if (ahead.through(n)) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			break;
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	return true;
++}
++/* The presenter, before it shows frame n. */
++extern "C" void
++sagit_ahead_present(uint32_t n)
++{
++	while (!sagit_ahead_wait(n, 2000) && sagit_renderer_live()) {
++		bool off = ahead.missed();
++		printf("SWEET GPU: frame %u did not come within 2 s (last %u)%s\n", n, ahead.done, off ? ", no more work ahead" : "");
++	}
++}
++/* A row of the page: frames handed over early, how often the presenter had to wait for one, how often in vain. */
++extern "C" bool
++sagit_ahead_line(char *out, size_t size)
++{
++	if (!ahead_wanted()) { return false; }
++	snprintf(out, size, "AHEAD %s%u frames, waited %u, late %u", ahead.off ? "off " : "", ahead.frames, ahead.waited, ahead.late);
++	return true;
++}
++
+ struct sweet_gpu_bo {
+ 	uint64_t iova, size;
+ 	IOMemoryDescriptor *md;         /* own buffer or a surface's memory; wired */
+@@ -356,7 +418,7 @@ class SweetGPUUserClient : public IOUserClient {
+ 	bool fStatusOnly;               /* type 1: backboardd's watcher, selector 19 only, never claims */
+ 	uint32_t fGen;                  /* the generation of the service this client claimed */
+ 	bool fNotOff;                   /* waited once for the verified shutdown, in vain: the rest stay wired */
+-	uint32_t fPanelSource;          /* surface of the next enlarged picture (selector 17) */
++	SagitAhead::Names fNames;       /* surfaces of the enlarged pictures on their way (selector 17) */
+ 	IOLock *fLock;
+ 	struct sweet_gpu_map fMaps[SWEET_GPU_MAX_MAPS];
+ 	struct sweet_gpu_bo *fBos;
+@@ -1056,10 +1118,11 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut, struct
+ 	}
+ 	if (number) {
+ 		SweetSurface *src = NULL;
++		const uint32_t named = fNames.take(picture);
+ 		/* The one the library named when it asked for the target. iOS's two surfaces can be in one submission. */
+ 		for (uint32_t i = 0; i < h.nr_bos && !src; i++) {
+ 			struct sweet_gpu_bo *b = bo(handles[i] & 0x7fffffffu);
+-			if (b->surface && b->surface->id == fPanelSource && __atomic_load_n(&b->surface->displaySeen, __ATOMIC_ACQUIRE)) {
++			if (b->surface && b->surface->id == named && __atomic_load_n(&b->surface->displaySeen, __ATOMIC_ACQUIRE)) {
+ 				src = b->surface;
+ 			}
+ 		}
+@@ -1142,6 +1205,44 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		}
+ 		return kIOReturnSuccess;
+ 	}
++	/* SagitAhead.h. 0: may the renderer work ahead, and the number of the last frame; 1 number: iOS will swap this frame next (0 back: not any
++	 * more); 2 number: all of its commands are here; 3 id: this surface can be drawn into, a reader has to wait for frames on their way. */
++	if (selector == 23 && fRenderer && current_task() == fTask) {
++		if (args->scalarInputCount != 2 || args->scalarInput[1] > UINT32_MAX) { return kIOReturnBadArgument; }
++		uint32_t n = (uint32_t)args->scalarInput[1], out[2] = { 0, 0 };
++		switch (args->scalarInput[0]) {
++		case 0:
++			out[0] = ahead_wanted() && !ahead.off && sagit_renderer_live();
++			out[1] = ahead.begin();
++			sagit_flip_through(out[1]);
++			thread_wakeup((event_t)&ahead.done);
++			break;
++		case 1:
++			if (!ahead.tell(n)) { return kIOReturnBadArgument; }
++			out[0] = !ahead.off;
++			break;
++		case 2:
++			ahead_thread = current_thread();
++			IOLockLock(fLock);
++			fNames.through(n);
++			IOLockUnlock(fLock);
++			sagit_flip_through(n);
++			out[0] = ahead.finish(n);
++			thread_wakeup((event_t)&ahead.done);
++			break;
++		case 3: {
++			SweetSurface *s = sweet_surface_copy(n);
++			if (s) { __atomic_store_n(&s->drawn, 1u, __ATOMIC_RELEASE); }
++			out[0] = s != NULL;
++			OSSafeReleaseNULL(s);
++			break;
++		}
++		default:
++			return kIOReturnBadArgument;
++		}
++		for (uint32_t i = 0; i < 2 && i < args->scalarOutputCount; i++) { args->scalarOutput[i] = out[i]; }
++		return kIOReturnSuccess;
++	}
+ 	/* Opt-in, one client, private BOs only. Steps 1..7 from the offscreen test.
+ 	 * Only the last step with a completed submit can report success. */
+ 	if (selector == 22 && sagit_mtltest && fRenderer && current_task() == fTask) {
+@@ -1187,25 +1288,32 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		return kIOReturnNotReady;
+ 	}
+ 	IOReturn ret = kIOReturnBadArgument;
++	uint32_t rows = 0, of = 0;
++	int picture = -1;
++	if (selector == 17) {
++		/* Query a previously presented source, or get the panel target. This can wait for a free picture, up to one refresh: without
++		 * the client lock, the renderer's second thread submits the frame before in the meantime. */
++		if (!fRenderer || !sagit_panel_ready() || !sagit_panel_allowed() ||
++		    args->scalarInputCount != 1 || args->scalarOutputCount < 3) { return ret; }
++		uint64_t sid = args->scalarInput[0];
++		if (!sid || sid > UINT32_MAX) { return ret; }
++		SweetSurface *s = sweet_surface_copy((uint32_t)sid);
++		bool seen = s && __atomic_load_n(&s->displaySeen, __ATOMIC_ACQUIRE);
++		OSSafeReleaseNULL(s);
++		rows = seen ? sagit_panel_rows() : 0;
++		if (!rows || args->scalarOutputCount < 4) { return ret; }       /* a library that doesn't know about the strip's rows gets nothing */
++		if (!sagit_try_begin(3)) { return ret; }        /* SAGIT_TRY_PANEL: the last two starts ended in its first minute */
++		of = ahead.through(ahead.last()) ? 0 : ahead.last();    /* the frame being made, if its number is out */
++		picture = sagit_flip_pick(rows, of);            /* 0 unless sagit_flip=1 */
++		if (picture < 0) { return ret; }
++	}
+ 	IOLockLock(fLock);
+ 	if (fReleased || (fRenderer && !sagit_renderer_live_gen(fGen))) {
+ 		IOLockUnlock(fLock);
+ 		return kIOReturnNotReady;
+ 	}
+ 	switch (selector) {
+-	case 17: { /* Renderer only. Query a previously presented source, or get the fixed panel target. */
+-		if (!fRenderer || !sagit_panel_ready() || !sagit_panel_allowed() ||
+-		    args->scalarInputCount != 1 || args->scalarOutputCount < 3) { break; }
+-		uint64_t sid = args->scalarInput[0];
+-		if (!sid || sid > UINT32_MAX) { break; }
+-		SweetSurface *s = sweet_surface_copy((uint32_t)sid);
+-		bool seen = s && __atomic_load_n(&s->displaySeen, __ATOMIC_ACQUIRE);
+-		OSSafeReleaseNULL(s);
+-		uint32_t rows = seen ? sagit_panel_rows() : 0;
+-		if (!rows || args->scalarOutputCount < 4) { break; }      /* a library that doesn't know about the strip's rows gets nothing */
+-		if (!sagit_try_begin(3)) { break; }     /* SAGIT_TRY_PANEL: the last two starts ended in its first minute */
+-		int picture = sagit_flip_pick(rows);    /* 0 unless sagit_flip=1 */
+-		if (picture < 0) { break; }
++	case 17: { /* Renderer only: the panel target, chosen above. */
+ 		const uint64_t target = 0x9d400000ull + (uint32_t)picture * 0x800000ull;
+ 		uint32_t handle = 0;
+ 		struct sweet_gpu_bo *b = NULL;
+@@ -1222,7 +1330,7 @@ SweetGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			b->iova = target;
+ 			b->size = 4320u * 1920 + 4096;
+ 		}
+-		fPanelSource = (uint32_t)sid;
++		fNames.name((uint32_t)picture, (uint32_t)args->scalarInput[0], of);
+ 		args->scalarOutput[0] = handle;
+ 		args->scalarOutput[1] = b->iova;
+ 		args->scalarOutput[2] = b->size;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index b05bf82..238ee7b 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1117,6 +1117,8 @@ sweet_surface_drop_lines(SweetSurface *s)
+ 
+ extern "C" unsigned sagit_watch;
+ extern "C" void sagit_wait_mark(unsigned);
++extern "C" uint32_t sagit_ahead_last(void);     /* SweetGPU.cpp */
++extern "C" bool sagit_ahead_wait(uint32_t n, uint32_t ms);
+ IOReturn
+ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
+     void *, void *, void *)
+@@ -1127,6 +1129,8 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+ 		if (sagit_watch) { sagit_wait_mark(0); }
+ 		return kIOReturnNotFound;
+ 	}
++	/* The renderer works ahead (SagitAhead.h): its last frame may not be submitted yet, then gpuWriteSeq is an older one. */
++	if (sagit_renderer && __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE)) { (void)sagit_ahead_wait(sagit_ahead_last(), 100); }
+ 	/* Async GPU submissions (Job 1c): a CPU reader waits until the GPU finished writing it. */
+ 	uint32_t w = __atomic_load_n(&s->gpuWriteSeq, __ATOMIC_ACQUIRE);
+ 	if (sagit_renderer && w != 0) {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index b4d9643..aaef622 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -32,6 +32,7 @@ public:
+ 	uint32_t rendererFence;
+ 	uint32_t scanoutPA;             /* owned splash slot, zero for conventional buffers */
+ 	uint32_t displaySeen, scaledFrom, scaledSeq, scaledNumber, presentedSeq;
++	uint32_t drawn;                 /* the renderer has it as a target (SagitAhead.h) */
+ 	uint32_t cpuVisibleSeq;
+ 	uint32_t gpuWriteSeq;           /* last GPU submission writing it; the IOSurface lock waits for it (async, Job 1c) */
+ 	uint32_t width, height, bytesPerRow, offset, pixelFormat, allocSize;
+-- 
+2.53.0
+
