@@ -1,0 +1,187 @@
+From 610efc99a9ac9ce8a70b39ad2d09aee2535e10d1 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:36:20 +0100
+Subject: [PATCH] Center pad: second look at once after a restart, start again
+ when the loop ends; stronger clicks
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_fpc.c    | 66 +++++++++++++++++++++++++++++++++++-------
+ bsd/dev/sagit_haptic.c | 10 +++++--
+ 2 files changed, 63 insertions(+), 13 deletions(-)
+
+diff --git a/bsd/dev/sagit_fpc.c b/bsd/dev/sagit_fpc.c
+index 6edf733..b0d3ff6 100644
+--- a/bsd/dev/sagit_fpc.c
++++ b/bsd/dev/sagit_fpc.c
+@@ -439,19 +439,34 @@ nav_image(unsigned which)
+ 	return true;
+ }
+ 
++/* The pad's loop runs: hundreds of calls, none of them on the console (each line would cost more than the call), but timed. */
++static bool nav_quiet;
++static uint32_t nav_us, nav_us_max;
+ static bool
+ nav_rpc(unsigned op, uint32_t id, uint32_t len)
+ {
+ 	if (quarantine) { return false; }
+ 	uint64_t r[3] = {0};
+-	fpc_status("FPC: calling TrustZone %u", op);
+-	printf("FPC: calling TrustZone %u\n", op);
++	const uint64_t began = mach_absolute_time();
++	if (!nav_quiet) {
++		fpc_status("FPC: calling TrustZone %u", op);
++		printf("FPC: calling TrustZone %u\n", op);
++	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	int64_t rc = sagit_nav_call(op, id, len, r);
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	uint32_t result = (uint32_t)r[0];
+-	printf("FPC: TrustZone returned %lld result %#x\n", rc, result);
+-	fpc_status("ret %lld/%x", rc, result);
++	if (!nav_quiet || rc || result) {
++		printf("FPC: TrustZone returned %lld result %#x\n", rc, result);
++		fpc_status("ret %lld/%x", rc, result);
++	}
++	if (nav_quiet) {                                        /* for the diagnostics page: how long a call takes */
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++		uint32_t us = (uint32_t)MIN(ns / 1000, 999999ull);
++		nav_us = nav_us ? (nav_us * 7 + us) / 8 : us;
++		nav_us_max = MAX(nav_us_max, us);
++	}
+ 	if (rc || (op && (result == 1 || result == 2))) { quarantine = true; return false; }
+ 	if (!op) { whitelist = result >= 0x400000; return result != 0xffffffffu; }
+ 	if (result) { return false; }
+@@ -657,26 +672,34 @@ nav_loop(bool g, volatile uint32_t *rst, volatile uint32_t *irq, unsigned *press
+ {
+ 	bool down = false, armed = g, held = false;
+ 	unsigned count = 0, idle = 0, storm = 0, pauses = 0, bad = 0, vain = 0, wait = 0, shown = ~0u;
+-	uint32_t since = 0, heard = 0;
++	uint32_t since = 0, heard = 0, let = 0;
++	nav_quiet = true;
+ 	struct nav_stuck stuck = { 0, 0 };
+ 	irq[2] = (3 << 5) | (1 << 4) | (1 << 2) | 2;
+ 	irq[3] = 0;
+ 	for (;;) {
+-		fpc_status("%s nav %u", g ? "Goodix" : "FPC", count);
++		fpc_status("%s nav %u call %u/%uus", g ? "Goodix" : "FPC", count, nav_us, nav_us_max);
+ 		if (count + 1000 * stuck.resets != shown) {
+ 			shown = count + 1000 * stuck.resets;
+-			if (stuck.resets) { fpc_mark("Fnav%u%sr%u", count, g ? "g" : "", stuck.resets); }
++			/* the last number: the longest question to the sensor's app, in ms */
++			if (stuck.resets) { fpc_mark("Fnav%u%sr%uc%u", count, g ? "g" : "", stuck.resets, nav_us_max / 1000); }
+ 			else { fpc_mark("Fnav%u%s", count, g ? "g" : ""); }
+ 		}
+ 		*presses = count;
+ 		/* A finger is there: fetch each event at once, two together are the trouble described above. */
+ 		bool fast = g && armed && down;
+-		fpc_sleep_ms(fast ? 3 : armed ? 12 : 60);
+-		if (!(irq[3] & 1)) {
++		/* The chip says "navigation" all the time on this phone (24 December 2026: 13 presses, 13 resets), so every "up" comes
++		 * together with one: the second look must follow at once, no new edge will come. Then the pad is ready again within
++		 * about 20 ms, and the second press of a double press is not lost. */
++		bool again = stuck.seen != 0;
++		/* 0.6 s after a press the next one may come: look more often */
++		bool soon = g && armed && let && nav_ms() - let < 600;
++		fpc_sleep_ms(again ? 1 : fast || soon ? 3 : armed ? 12 : 60);
++		if (!(irq[3] & 1) && !again) {
+ 			storm = 0;
+-			if (++idle < (!armed ? 1u : fast ? 20u : down ? 5u : 80u)) { continue; }
++			if (++idle < (!armed ? 1u : fast ? 20u : down ? 5u : soon ? 320u : 80u)) { continue; }
+ 			pauses = 0;
+-		} else if (++storm > (fast ? 400u : 32u)) {
++		} else if (++storm > (fast || soon ? 400u : 32u)) {
+ 			if (++pauses > 20) { return true; }
+ 			fpc_sleep_ms(250);
+ 			storm = 0;
+@@ -695,6 +718,8 @@ nav_loop(bool g, volatile uint32_t *rst, volatile uint32_t *irq, unsigned *press
+ 		if (g && nav_stuck(&stuck, irq[1] & 1)) {
+ 			/* resets that lead to nothing: once a second is enough */
+ 			if (++vain > 5) { fpc_sleep_ms(1000); }
++			if (held) { sagit_home_event(true, false); let = now; }         /* iOS hears "up" before the reset, not after it */
++			held = false;
+ 			nav_restart(&stuck, rst, irq, &down);
+ 		}
+ 		if (down) {
+@@ -706,6 +731,7 @@ nav_loop(bool g, volatile uint32_t *rst, volatile uint32_t *irq, unsigned *press
+ 		}
+ 		if (armed) {
+ 			if (down && !held) { count++; since = heard = now; }
++			if (!down && held) { let = now; }
+ 			sagit_home_event(true, down);
+ 		}
+ 		held = down && armed;
+@@ -1022,6 +1048,21 @@ fpc_lookup_step(void)
+ 	fpc_status("done");
+ }
+ 
++/* The pad worked and then its loop ended (the sensor's app gave bad answers, or the pin would not be quiet): start it again
++ * instead of leaving the phone without a Home button. Not after a failed call into the secure world; at most four short runs in a row. */
++static void
++nav_keep(void)
++{
++	for (unsigned quick = 0, n = 1; quick < 4 && nav_outcome == 2 && !quarantine; n++) {
++		uint32_t t = nav_ms();
++		printf("FPC: the pad stopped (%s), start %u\n", fpc_code, n + 1);
++		fpc_sleep_ms(2000);
++		nav_outcome = 0;
++		nav_run();
++		quick = nav_ms() - t > 60000 ? 0 : quick + 1;
++	}
++}
++
+ extern bool sagit_try_begin(unsigned part);     /* sagit_data.h */
+ static void
+ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -1047,6 +1088,7 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (!nav_from_ram()) { fpc_status("RAM packet failed"); return; }
+ 		fpc_lookup_step();
+ 		nav_run();
++		nav_keep();
+ 		return;
+ 	}
+ 	fpc_buf = kalloc_data(FPC_BLOCK, Z_WAITOK | Z_ZERO);
+@@ -1081,6 +1123,7 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 		nav_outcome = 0;
+ 		fpc_try = nav_vendor == 2 ? 1 : 0;
+ 		nav_run();
++		nav_keep();
+ 		printf("FPC: attempt %c: %s\n", fpc_try ? 'G' : 'F', fpc_trail[fpc_try]);
+ 		fpc_try = -1;
+ 		if (fallback && nav_outcome == 1 && !quarantine) {
+@@ -1091,6 +1134,7 @@ fpc_thread(__unused void *arg, __unused wait_result_t wr)
+ 			nav_own = false;
+ 			fpc_try = 1;
+ 			nav_run();
++			nav_keep();
+ 			printf("FPC: attempt G: %s\n", fpc_trail[1]);
+ 			fpc_try = -1;
+ 			/* Keep both answers on the strip: FPC's first, then Goodix's (G...). */
+diff --git a/bsd/dev/sagit_haptic.c b/bsd/dev/sagit_haptic.c
+index 1d0eb3c..ca7a45a 100644
+--- a/bsd/dev/sagit_haptic.c
++++ b/bsd/dev/sagit_haptic.c
+@@ -608,11 +608,17 @@ hap_home(uint32_t ms, uint32_t step)
+ 	}
+ }
+ 
+-/* One tap as strong as a recording with this peak. */
++/*
++ * One click of the Home button, from a recording with this peak and length. iOS's strengths 1, 2 and 3 are made for the big motor of
++ * the iPhone 8; one to one, strength 1 is hardly there on this small one. So two steps stronger, a third longer, and never under 15
++ * (1740 mV); the top stays the last step under Xiaomi's limit.
++ */
+ void
+ sagit_haptic_tap(uint32_t peak, uint32_t ms)
+ {
+-	hap_home(ms < HAP_MIN_MS ? HAP_MIN_MS : ms > 40 ? 40 : ms, hap_step_for(peak));
++	uint32_t step = hap_step_for(peak) + 2;
++	ms += ms / 3;
++	hap_home(ms < HAP_MIN_MS ? HAP_MIN_MS : ms > 40 ? 40 : ms, step < 15 ? 15 : step > HAP_STEP_MAX ? HAP_STEP_MAX : step);
+ }
+ 
+ /* Home goes down, comes up: iOS's click if it has set one (Settings > General > Home Button), else our own. Thread context. */
+-- 
+2.53.0
+

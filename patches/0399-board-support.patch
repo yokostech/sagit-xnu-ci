@@ -1,0 +1,315 @@
+From 801062a1cdf0b33fc8aefa37dc58f8690c3d5cb1 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:36:20 +0100
+Subject: [PATCH] Backlight: describe the panel and take requests in candela;
+ diagnostics rows for light and USB
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_wled.c                  |  14 +++
+ bsd/dev/sweet_perf.c                  |   6 +
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 160 +++++++++++++++++++++++---
+ 3 files changed, 161 insertions(+), 19 deletions(-)
+
+diff --git a/bsd/dev/sagit_wled.c b/bsd/dev/sagit_wled.c
+index 4c6b76c..ce1dc47 100644
+--- a/bsd/dev/sagit_wled.c
++++ b/bsd/dev/sagit_wled.c
+@@ -76,6 +76,20 @@ sagit_wled_set(uint32_t level)
+ 	return ok;
+ }
+ 
++/* For the diagnostics page: what the light chip holds now. Reads only. */
++void sagit_wled_look(uint32_t level[2], uint32_t *module, uint32_t *resume);
++void
++sagit_wled_look(uint32_t level[2], uint32_t *module, uint32_t *resume)
++{
++	uint8_t m = 0;
++	lck_mtx_lock(&wled_lock);
++	if (!wled_get(0, &level[0])) { level[0] = 9999; }
++	if (!wled_get(1, &level[1])) { level[1] = 9999; }
++	*module = sweet_pmic_read(WLED_CTRL, 0x46, &m) ? m : 0x999;
++	*resume = resume_level;
++	lck_mtx_unlock(&wled_lock);
++}
++
+ void
+ sagit_wled_sleep(bool sleeping)
+ {
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index 3aa08fb..9f390f6 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -1094,6 +1094,12 @@ sagit_input_overlay_full(void)
+ 	char haptic[68], mtl[68];
+ 	sagit_haptic_line(haptic, sizeof(haptic));
+ 	rows[offset++] = haptic;
++	char usbrow[68];
++	extern bool sagit_usb_line(char *out, size_t size);     /* sweet_usb.c */
++	if (sagit_usb_line(usbrow, sizeof(usbrow))) { rows[offset++] = usbrow; }
++	char light[68];
++	extern bool sagit_light_line(char *out, size_t size);   /* SweetFramebuffer.cpp */
++	if (sagit_light_line(light, sizeof(light))) { rows[offset++] = light; }
+ 	char sound[68];
+ 	if (sagit_audio_line(sound, sizeof(sound))) {   /* off without sagit_audio=N (SagitAudio.cpp) */
+ 		rows[offset++] = sound;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 404842a..e6519d9 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -49,6 +49,9 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/IOInterruptEventSource.h>
++#include <libkern/c++/OSCollectionIterator.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSString.h>
+ #include "SagitScan.h"
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+@@ -224,6 +227,18 @@ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+  */
+ #define SWEET_BL_MAX            255
+ 
++/*
++ * SAGIT, 24 December 2026: the slider did nothing. Without a table of its own from the driver, CoreBrightness (iOS 16) makes one of 5, 140 and
++ * 400 candela, but has stored the panel's maximum as 1.0 just before. The first "100% allowed" of the temperature service is then read as one
++ * candela, and the light stays at the lowest step for good (read in its memory in the VM: slider 0.89, light 1/255). So the driver says what
++ * the panel is, and iOS asks for the light in candela ("brightness-nits", 16.16), the way it does on its own devices.
++ * The panel's figures are nominal: about 600 cd/m2 at full current, in proportion to the current below.
++ * sagit_nits=0: the old steps of 0 to 255, with a table that is right for them.
++ */
++#define SAGIT_NITS_MAX          600u
++#define SAGIT_NITS_MIN          2u
++static uint32_t sagit_nits = 1;
++
+ /*
+  * SAGIT, boot-arg sagit_bl. The slider works on:
+  *   1  the picture: the kernel darkens it while it scales it to the panel. The backlight and the PMIC are not touched.
+@@ -237,6 +252,21 @@ extern "C" void sagit_wled_sleep(bool sleeping);
+ extern "C" bool sagit_wled_set(uint32_t level);
+ #define SWEET_BL_STEP_MS        16
+ 
++/* "LIGHT iOS 128cd n12 fail0 other3 key X | chip 2064/2064 m80 r0": the row on the diagnostics page (without cd: of 255) */
++static struct { uint32_t asked, sets, fails, other; char key[20]; } bl_seen;
++extern "C" void sagit_wled_look(uint32_t level[2], uint32_t *module, uint32_t *resume);
++extern "C" bool sagit_light_line(char *out, size_t size);
++extern "C" bool
++sagit_light_line(char *out, size_t size)
++{
++	uint32_t level[2] = {0, 0}, module = 0, resume = 0;
++	if (sagit_bl != 2) { return false; }
++	sagit_wled_look(level, &module, &resume);
++	snprintf(out, size, "LIGHT iOS %u%s n%u fail%u other%u %.12s | chip %u/%u m%x r%u", bl_seen.asked, sagit_nits ? "cd" : "", bl_seen.sets,
++	    bl_seen.fails, bl_seen.other, bl_seen.key, level[0], level[1], module, resume);
++	return true;
++}
++
+ class AppleARMBacklight : public IOService {
+ 	OSDeclareDefaultStructors(AppleARMBacklight);
+ 
+@@ -246,6 +276,8 @@ class AppleARMBacklight : public IOService {
+ 	uint32_t            fLevel, fFrom, fTo;
+ 	uint64_t            fStart, fPeriod;        /* abs time */
+ 	uint32_t            fLogged;
++	uint32_t            fMax;                   /* the top of fLevel's scale: 4095 for the WLED, else 255 */
++	uint32_t            fNits;                  /* what iOS asked last, 16.16 */
+ 
+ 	static void fadeStep(OSObject *owner, IOTimerEventSource *sender);
+ 	void apply(uint32_t level);
+@@ -254,27 +286,77 @@ class AppleARMBacklight : public IOService {
+ public:
+ 	bool startBacklight(void);
+ 	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++
++private:
++	void describePanel(void);
++	void go(uint32_t to, uint64_t ms);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+ 
++static bool
++bl_number(OSDictionary *d, const char *key, uint64_t value)
++{
++	OSNumber *n = OSNumber::withNumber(value, 32);
++	bool ok = n != NULL && d->setObject(key, n);
++	OSSafeReleaseNULL(n);
++	return ok;
++}
++
++/* level: 0..255 as iOS knows it from the old interface; the temperature service reads both. */
+ void
+ AppleARMBacklight::publish(uint32_t level)
+ {
+ 	OSDictionary *b = OSDictionary::withCapacity(3);
+-	OSDictionary *p = OSDictionary::withCapacity(1);
+-	if (b != NULL && p != NULL) {
+-		OSNumber *n;
+-		n = OSNumber::withNumber(0ULL, 32); b->setObject("min", n); OSSafeReleaseNULL(n);
+-		n = OSNumber::withNumber(SWEET_BL_MAX, 32); b->setObject("max", n); OSSafeReleaseNULL(n);
+-		n = OSNumber::withNumber(level, 32); b->setObject("value", n); OSSafeReleaseNULL(n);
++	OSDictionary *m = OSDictionary::withCapacity(3);
++	OSDictionary *p = OSDictionary::withCapacity(2);
++	if (b != NULL && m != NULL && p != NULL) {
++		bl_number(b, "min", 0);
++		bl_number(b, "max", SWEET_BL_MAX);
++		bl_number(b, "value", level);
+ 		p->setObject("brightness", b);
++		if (sagit_bl == 2 && sagit_nits) {
++			bl_number(m, "min", SAGIT_NITS_MIN * 1000);
++			bl_number(m, "max", SAGIT_NITS_MAX * 1000);
++			bl_number(m, "value", (uint64_t)fNits * 1000 >> 16);
++			p->setObject("BrightnessMilliNits", m);
++		}
+ 		setProperty("IODisplayParameters", p);
+ 	}
+ 	OSSafeReleaseNULL(b);
++	OSSafeReleaseNULL(m);
+ 	OSSafeReleaseNULL(p);
+ }
+ 
++/* What CoreBrightness's DisplayCreateWithID reads: all numbers 16.16, the table at equally spaced places of the slider. */
++void
++AppleARMBacklight::describePanel(void)
++{
++	if (!sagit_nits) {
++		uint32_t steps[3] = { 0, 1u << 15, 1u << 16 };          /* the slider is the light: 0, one half, 1.0 */
++		setProperty("backlight-marketing-table", steps, sizeof(steps));
++		return;
++	}
++	/* even to the eye: 2 + 598 * (place / 8) ^ 2.2 candela */
++	static const uint16_t tenths[9] = { 20, 82, 303, 711, 1321, 2147, 3196, 4478, 6000 };
++	uint32_t table[9];
++	for (unsigned i = 0; i < 9; i++) { table[i] = (uint32_t)(((uint64_t)tenths[i] << 16) / 10); }
++	const uint32_t full = 25u << 16, half = full / 2;               /* mA of the LED string, nominal: only its ratio counts */
++	OSDictionary *d = OSDictionary::withCapacity(10);
++	if (d == NULL) { return; }
++	bool ok = bl_number(d, "current-for-max-backlight", full) && bl_number(d, "current-for-mid-backlight", half) &&
++	    bl_number(d, "hardware-max-current-limit", full) &&
++	    bl_number(d, "lMaxProduct", table[8]) && bl_number(d, "lMidProduct", table[4]) && bl_number(d, "lMinProduct", table[0]) &&
++	    bl_number(d, "lMaxPanel", table[8]) && bl_number(d, "lMidPanel", table[4]) && bl_number(d, "lMinPanel", table[0]) &&
++	    bl_number(d, "milliAmps2NitsScaleFactor", ((uint64_t)SAGIT_NITS_MAX << 16) / 25);
++	if (ok) {
++		setProperty("backlight-calibration-parameters", d);
++		setProperty("backlight-marketing-table", table, sizeof(table));
++		setProperty("new-backlight-architecture", true);
++	}
++	d->release();
++}
++
+ bool
+ AppleARMBacklight::startBacklight(void)
+ {
+@@ -283,9 +365,13 @@ AppleARMBacklight::startBacklight(void)
+ 	if (fWL == NULL || fFade == NULL || fWL->addEventSource(fFade) != kIOReturnSuccess) {
+ 		return false;
+ 	}
+-	fLevel = SWEET_BL_MAX;
++	(void)PE_parse_boot_argn("sagit_nits", &sagit_nits, sizeof(sagit_nits));
++	fMax = sagit_bl == 2 ? 4095 : SWEET_BL_MAX;
++	fLevel = fMax;
++	fNits = SAGIT_NITS_MAX << 16;
+ 	setProperty("backlight-control", true);
+-	publish(fLevel);
++	if (sagit_bl == 2) { describePanel(); }
++	publish(SWEET_BL_MAX);
+ 	registerService();
+ 	return true;
+ }
+@@ -299,10 +385,12 @@ AppleARMBacklight::apply(uint32_t level)
+ 	}
+ 	bool ok = true;
+ 	if (sagit_bl == 1) {
+-		sagit_dim_set(64 + level * 192 / SWEET_BL_MAX);         /* a quarter to all of each colour value */
++		sagit_dim_set(64 + level * 192 / fMax);                 /* a quarter to all of each colour value */
+ 	} else if (sagit_bl == 2) {
+ 		sagit_light_note();
+-		ok = sagit_wled_set(16 + level * (4095 - 16) / SWEET_BL_MAX);
++		ok = sagit_wled_set(16 + level * (4095 - 16) / fMax);
++		bl_seen.sets++;
++		bl_seen.fails += !ok;
+ 	} else {
+ 		ok = sweet_fbcon_dcs(0x51, (uint8_t)level);
+ 	}
+@@ -335,6 +423,21 @@ AppleARMBacklight::fadeStep(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ }
+ 
++/* The timer does it, on the work loop: a write to the light chip takes about 2 ms, and iOS asks from the thread that also handles touches. */
++void
++AppleARMBacklight::go(uint32_t to, uint64_t ms)
++{
++	fWL->runActionBlock(^IOReturn (void) {
++		fFade->cancelTimeout();
++		fFrom = fLevel;
++		fTo = to;
++		fStart = mach_absolute_time();
++		nanoseconds_to_absolutetime(MIN(ms, 5000ULL) * NSEC_PER_MSEC, &fPeriod);
++		fFade->setTimeoutUS(50);
++		return kIOReturnSuccess;
++	});
++}
++
+ IOReturn
+ AppleARMBacklight::setProperties(OSObject *properties)
+ {
+@@ -344,6 +447,24 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 	}
+ 	OSNumber *b = OSDynamicCast(OSNumber, d->getObject("brightness"));
+ 	OSNumber *f = OSDynamicCast(OSNumber, d->getObject("FadePeriod"));
++	OSNumber *n = OSDynamicCast(OSNumber, d->getObject("brightness-nits"));
++	if (n != NULL && sagit_bl == 2 && sagit_nits) {
++		/* candela, 16.16, 0 or less: dark (the light chip itself is never switched off) */
++		int32_t v = (int32_t)n->unsigned32BitValue();
++		uint64_t c = v < 0 ? 0 : MIN((uint32_t)v, SAGIT_NITS_MAX << 16);
++		uint32_t to = (uint32_t)(c * fMax / (SAGIT_NITS_MAX << 16));
++		bl_seen.asked = (uint32_t)((c + (1u << 15)) >> 16);
++		if (fLogged < 24 || (fLogged < 400 && fTo != to && (to == 0 || fTo == 0))) {
++			fLogged++;
++			IOLog("SWEET BL: iOS asks for %u.%02u cd, level %u of %u\n", (unsigned)(c >> 16), (unsigned)((c & 0xffff) * 100 >> 16), to, fMax);
++		}
++		go(to, 0);
++		if (fNits != (uint32_t)c) {
++			fNits = (uint32_t)c;
++			publish((uint32_t)(c * SWEET_BL_MAX / (SAGIT_NITS_MAX << 16)));
++		}
++		return kIOReturnSuccess;
++	}
+ 	if (fLogged < 40) {
+ 		fLogged++;
+ 		char name[32];
+@@ -354,20 +475,21 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 		    l ? (int)l->unsigned32BitValue() : -1);
+ 	}
+ 	if (b == NULL) {
++		OSCollectionIterator *i = OSCollectionIterator::withCollection(d);
++		OSString *k = i != NULL ? OSDynamicCast(OSString, i->getNextObject()) : NULL;
++		if (k != NULL) {
++			strlcpy(bl_seen.key, k->getCStringNoCopy(), sizeof(bl_seen.key));
++			if (bl_seen.other < 12) { IOLog("SWEET BL: no brightness in it, the key is %s\n", k->getCStringNoCopy()); }
++		}
++		bl_seen.other++;
++		OSSafeReleaseNULL(i);
+ 		return kIOReturnSuccess;
+ 	}
+ 	int32_t v = (int32_t)b->unsigned32BitValue();
+ 	uint32_t to = v < 0 ? 0 : MIN((uint32_t)v, SWEET_BL_MAX);
++	bl_seen.asked = to;
+ 	uint64_t ms = f != NULL ? ((uint64_t)f->unsigned32BitValue() * 1000) >> 16 : 0;
+-	fWL->runActionBlock(^IOReturn (void) {
+-		fFade->cancelTimeout();
+-		fFrom = fLevel;
+-		fTo = to;
+-		fStart = mach_absolute_time();
+-		nanoseconds_to_absolutetime(MIN(ms, 5000ULL) * NSEC_PER_MSEC, &fPeriod);
+-		fadeStep(this, fFade);
+-		return kIOReturnSuccess;
+-	});
++	go(to * fMax / SWEET_BL_MAX, ms);
+ 	publish(to);
+ 	return kIOReturnSuccess;
+ }
+-- 
+2.53.0
+

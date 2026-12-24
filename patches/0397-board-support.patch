@@ -1,0 +1,227 @@
+From fa28c5e2d03814e7e86696637c83a1731f77df9a Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:36:20 +0100
+Subject: [PATCH] USB device core: wake the PHY before the reset, restart it if
+ the reset hangs, say why it is off
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sweet_usb.c | 127 ++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 117 insertions(+), 10 deletions(-)
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index c4f7a8b..2d8806a 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -85,6 +85,26 @@ static const struct usb_clk {
+ #define QUSB2_PA                0x088e2000
+ #define QUSB2_SIZE              0x00000400
+ 
++/*
++ * Why the USB part is off, for the diagnostics page (24 December 2026: the phone said "USB off" and nobody could tell which step had failed).
++ * early: power and clocks before iOS starts; late: when the part starts. Reads of the clock controller only.
++ */
++enum { UD_OK, UD_MAP, UD_POWER, UD_CLOCK, UD_ID, UD_MEMORY, UD_RESET, UD_EP0 };
++static const char *const ud_why_text[] = { "", "map", "no power", "no clock", "no controller", "no memory", "reset stuck", "endpoint 0" };
++static int ud_why;
++static struct { uint32_t early, late, phy2, pll, dctl, dsts; int tries; } ud_saw;
++/* bit 7: power; bits 0 to 6: the seven clocks of usb_cbcr_sagit run */
++static uint32_t usb_rd(vm_offset_t base, uint32_t off);
++static uint32_t
++ud_power_bits(vm_offset_t gcc)
++{
++	uint32_t v = (usb_rd(gcc, GCC_USB30_PRIM_GDSCR) >> 31) << 7;
++	for (unsigned i = 0; i < 7; i++) {
++		v |= (usb_rd(gcc, usb_cbcr_sagit[i].off) & CBCR_CLK_OFF) ? 0 : 1u << i;
++	}
++	return v;
++}
++
+ static uint32_t
+ usb_rd(vm_offset_t base, uint32_t off)
+ {
+@@ -119,8 +139,10 @@ sweet_usb_probe(void)
+ 	vm_offset_t gcc = ml_io_map(sagit_usb ? sagit_usb_pa[0] : GCC_PA, GCC_SIZE);
+ 	if (gcc == 0) {
+ 		printf("SWEET USB: GCC map failed\n");
++		ud_why = UD_MAP;
+ 		return;
+ 	}
++	if (sagit_usb) { ud_saw.late = ud_power_bits(gcc); }
+ 	gdscr = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
+ 	printf("SWEET USB: GDSC usb30_prim 0x%08x (%s)\n", gdscr, (gdscr & (1u << 31)) ? "on" : "off");
+ 	for (unsigned i = 0; i < 7; i++) {
+@@ -132,6 +154,7 @@ sweet_usb_probe(void)
+ 	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
+ 	if (!clocks_on) {
+ 		printf("SWEET USB: controller unpowered or unclocked; DWC3 not read\n");
++		ud_why = gdscr & (1u << 31) ? UD_CLOCK : UD_POWER;
+ 		if (sagit_usb) {
+ 			sagit_usb_result = "SAGIT USB: RESULT: the bootloader left USB off. Nothing was switched on.";
+ 			printf("%s\n", sagit_usb_result);
+@@ -141,6 +164,7 @@ sweet_usb_probe(void)
+ 	vm_offset_t dwc = ml_io_map(sagit_usb ? sagit_usb_pa[1] : DWC3_PA, DWC3_SIZE);
+ 	if (dwc == 0) {
+ 		printf("SWEET USB: DWC3 map failed\n");
++		ud_why = UD_MAP;
+ 		return;
+ 	}
+ 	printf("SWEET USB: DWC3 GSNPSID 0x%08x GCTL 0x%08x GSTS 0x%08x GUSB2PHYCFG 0x%08x\n",
+@@ -157,6 +181,7 @@ sweet_usb_probe(void)
+ 		    "SAGIT USB: RESULT: USB is powered and clocked, controller NOT RECOGNISED";
+ 		printf("%s\n", sagit_usb_result);
+ 		if ((id >> 16) != 0x5533) {
++			ud_why = UD_ID;
+ 			return;
+ 		}
+ 	}
+@@ -1149,35 +1174,100 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 	}
+ }
+ 
++/*
++ * The controller's reset and its endpoint commands need the clock of the USB 2 PHY. The bootloader may leave the PHY free to sleep while no
++ * cable talks to it, and then both hang. Linux keeps it awake on this chip (msm8998.dtsi: snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk;
++ * dwc3/core.c clears SUSPHY of both PHYs before the reset). Settings of the controller, no clock and no supply.
++ */
++#define GUSB2PHYCFG             0xc200
++#define GUSB3PIPECTL            0xc2c0
++static void
++ud_phy_awake(void)
++{
++	dwc_wr(GUSB2PHYCFG, dwc_rd(GUSB2PHYCFG) & ~((1u << 6) | (1u << 8)));    /* SUSPHY, ENBLSLPM */
++	dwc_wr(GUSB3PIPECTL, dwc_rd(GUSB3PIPECTL) & ~(1u << 17));               /* SUSPHY */
++	delay(100);
++}
++
++static bool
++ud_soft_reset(void)
++{
++	int i;
++	dwc_wr(DCTL, (dwc_rd(DCTL) & ~DCTL_RUN_STOP) | DCTL_CSFTRST);
++	for (i = 0; i < 200 && (dwc_rd(DCTL) & DCTL_CSFTRST); i++) {
++		ud_sleep_ms(1);
++	}
++	ud_saw.tries++;
++	ud_saw.phy2 = dwc_rd(GUSB2PHYCFG);
++	ud_saw.dctl = dwc_rd(DCTL);
++	ud_saw.dsts = dwc_rd(DSTS);
++	printf("SWEET USB: soft reset %s after %d ms, GCTL 0x%08x DCFG 0x%08x GUSB2PHYCFG 0x%08x\n",
++	    (ud_saw.dctl & DCTL_CSFTRST) ? "STUCK" : "done", i, dwc_rd(GCTL), dwc_rd(DCFG), ud_saw.phy2);
++	return !(ud_saw.dctl & DCTL_CSFTRST);
++}
++
++/*
++ * Only when the reset hangs although the PHY may not sleep: start the PHY again, Linux's qusb2_phy_init with its table for the MSM8998
++ * (phy-qcom-qusb2.c). The fused trim of TUNE1 stays as the bootloader's value had it. Its reset bit is the only write to the clock
++ * controller; clocks and supplies stay as they are, and with the PHY's own bus clock off nothing is touched.
++ */
++static void
++ud_phy_restart(void)
++{
++	static const struct { uint16_t reg; uint8_t val; } table[] = {
++		{ 0x004, 0x13 }, { 0x18c, 0x7c }, { 0x02c, 0x80 }, { 0x184, 0x0a }, { 0x23c, 0xa5 }, { 0x240, 0x09 }, { 0x0b4, 0x19 },
++	};
++	vm_offset_t gcc = ml_io_map(sagit_usb_pa[0], GCC_SIZE), phy = ml_io_map(sagit_usb_pa[2], QUSB2_SIZE);
++	if (!gcc || !phy || (usb_rd(gcc, usb_cbcr_sagit[5].off) & CBCR_CLK_OFF)) {
++		return;
++	}
++	uint32_t tune1 = usb_rd(phy, 0x23c);
++	volatile uint32_t *bcr = (volatile uint32_t *)(gcc + 0x12000);          /* GCC_QUSB2PHY_PRIM_BCR */
++	*bcr = 1; (void)*bcr; delay(150);
++	*bcr = 0; (void)*bcr; delay(10);
++	volatile uint32_t *down = (volatile uint32_t *)(phy + 0x210);
++	*down = *down | 1u;
++	for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
++		*(volatile uint32_t *)(phy + table[i].reg) = table[i].reg == 0x23c && tune1 != 0 && tune1 < 0x100 ? tune1 : table[i].val;
++	}
++	*down = *down & ~1u;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	delay(300);
++	ud_saw.pll = usb_rd(phy, 0x1a0);
++	printf("SWEET USB: PHY started again, PLL status 0x%08x, TUNE1 0x%02x\n", ud_saw.pll, tune1);
++}
++
+ static void
+ sweet_usb_gadget_start(vm_offset_t dwc)
+ {
+ 	thread_t thread;
++	int i;
+ 
+ 	ud.dwc = dwc;
+ 	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		printf("SWEET USB: no DMA memory\n");
++		ud_why = UD_MEMORY;
+ 		return;
+ 	}
+ 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)ud.dma);
+ 	if (!pn) {
++		ud_why = UD_MEMORY;
+ 		return;
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
+ 	ud_if_create();
+ 
+-	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
+-	dwc_wr(DCTL, DCTL_CSFTRST);
+-	int i;
+-	for (i = 0; i < 500 && (dwc_rd(DCTL) & DCTL_CSFTRST); i++) {
+-		delay(1000);
+-	}
+-	printf("SWEET USB: soft reset %s after %d ms, GCTL 0x%08x DCFG 0x%08x\n",
+-	    (dwc_rd(DCTL) & DCTL_CSFTRST) ? "STUCK" : "done", i, dwc_rd(GCTL), dwc_rd(DCFG));
+-	if (dwc_rd(DCTL) & DCTL_CSFTRST) {
+-		return;
++	/* Device controller soft reset (PHY and global setup stay as ABL left them, except that the PHY may not sleep). */
++	if (sagit_usb) { ud_phy_awake(); }
++	if (!ud_soft_reset()) {
++		if (sagit_usb) { ud_phy_restart(); ud_phy_awake(); }
++		if (!sagit_usb || !ud_soft_reset()) {
++			ud_why = UD_RESET;
++			return;
++		}
+ 	}
++	if (sagit_usb) { ud_phy_awake(); }              /* the reset may have set them again */
+ 
+ 	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
+ 	dwc_wr(GEVNTADRHI, (uint32_t)((ud.dma_pa + UD_EVT) >> 32));
+@@ -1198,6 +1288,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	    ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (512u << 3), (1u << 8) | (1u << 10) | (1u << 25), 0) ||
+ 	    ud_epcmd(1, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
+ 		printf("SWEET USB: endpoint 0 setup failed\n");
++		ud_why = UD_EP0;
+ 		return;
+ 	}
+ 	dwc_wr(DALEPENA, 0x3);
+@@ -1272,6 +1363,8 @@ sagit_usb_init(void)
+ 		sweet_usb_probe();
+ 		return;
+ 	}
++	vm_offset_t gcc = ml_io_map(sagit_usb_pa[0], GCC_SIZE);
++	if (gcc != 0) { ud_saw.early = ud_power_bits(gcc); }
+ 	ud_late = MIN(ud_late, 600);
+ 	ud_late_state = 1;
+ 	if (kernel_thread_start(ud_late_thread, NULL, &thread) == KERN_SUCCESS) {
+@@ -1293,4 +1386,18 @@ sagit_usb_code(char *out, size_t size)
+ 	}
+ 	strlcpy(out, w, size);
+ }
++
++/* The row on the diagnostics page: "USB off: reset stuck | power ff>ff try2 phy40 pll1 dctl40000000 dsts0". False: not asked for. */
++bool sagit_usb_line(char *out, size_t size);
++bool
++sagit_usb_line(char *out, size_t size)
++{
++	char w[16];
++	sagit_usb_code(w, sizeof(w));
++	if (!ud_late_state) { return false; }
++	if (ud_late_state == 2 && ud.running) { ud_saw.dsts = dwc_rd(DSTS); }
++	snprintf(out, size, "%s%s| pwr %02x>%02x try%d phy%x pll%x ctl%x sts%x", ud_late_state == 3 ? "USB left out " : w, ud_why_text[ud_why], ud_saw.early,
++	    ud_saw.late, ud_saw.tries, ud_saw.phy2, ud_saw.pll, ud_saw.dctl, ud_saw.dsts);
++	return true;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+-- 
+2.53.0
+
