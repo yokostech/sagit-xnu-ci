@@ -1,0 +1,215 @@
+From 0ae388f70403627397bcedc66c5f14cbf70425f8 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:29:35 +0100
+Subject: [PATCH] Start the USB network late and only when the crash guard
+ agrees
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_try.h           |  4 +-
+ bsd/dev/sweet_perf.c          |  4 ++
+ bsd/dev/sweet_usb.c           | 80 +++++++++++++++++++++++++++++++++--
+ iokit/bsddev/IOKitBSDInit.cpp |  7 +--
+ 4 files changed, 84 insertions(+), 11 deletions(-)
+
+diff --git a/bsd/dev/sagit_try.h b/bsd/dev/sagit_try.h
+index 5c09ae5..016c267 100644
+--- a/bsd/dev/sagit_try.h
++++ b/bsd/dev/sagit_try.h
+@@ -8,7 +8,7 @@
+ #ifndef SAGIT_TRY_H
+ #define SAGIT_TRY_H
+ 
+-enum { SAGIT_TRY_BT, SAGIT_TRY_SENSORS, SAGIT_TRY_PAD, SAGIT_TRY_PANEL, SAGIT_TRY_WIFI, SAGIT_TRY_SAVE, SAGIT_TRY_N };
++enum { SAGIT_TRY_BT, SAGIT_TRY_SENSORS, SAGIT_TRY_PAD, SAGIT_TRY_PANEL, SAGIT_TRY_WIFI, SAGIT_TRY_SAVE, SAGIT_TRY_USB, SAGIT_TRY_N };
+ #define SAGIT_TRY_GOOD_S        60u             /* a part that ran this long is fine */
+ #define SAGIT_TRY_ENDS          2u
+ #define SAGIT_TRY_REST          5u
+@@ -21,7 +21,7 @@ struct sagit_try {
+ 	uint32_t crc;                           /* crc32 of everything before it */
+ };
+ 
+-static const char *const sagit_try_name[SAGIT_TRY_N] = { "BT", "MOTION", "PAD", "GPU+", "WIFI", "SAVE" };
++static const char *const sagit_try_name[SAGIT_TRY_N] = { "BT", "MOTION", "PAD", "GPU+", "WIFI", "SAVE", "USB" };
+ 
+ static inline void
+ sagit_try_load(struct sagit_try *t, const void *from, const char *tag)
+diff --git a/bsd/dev/sweet_perf.c b/bsd/dev/sweet_perf.c
+index dd3ecf5..3aa08fb 100644
+--- a/bsd/dev/sweet_perf.c
++++ b/bsd/dev/sweet_perf.c
+@@ -945,6 +945,10 @@ ov_compact(const char *extra2)
+ 		extern void sagit_data_code(char *out, size_t size);    /* sagit_data.h */
+ 		char saved[48];
+ 		sagit_data_code(saved, sizeof(saved));
++		extern void sagit_usb_code(char *out, size_t size);     /* sweet_usb.c */
++		char usb[12];
++		sagit_usb_code(usb, sizeof(usb));
++		strlcat(saved, usb, sizeof(saved));
+ 		/* "+" after the tag: in the last second the GPU put pictures on the screen itself (sagit_gpuscale=1) */
+ 		extern uint32_t sagit_panel_direct;     /* SweetFramebuffer.cpp */
+ 		static uint32_t direct_was;
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index b3a252b..b11456f 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -33,6 +33,7 @@
+ #include <sys/kpi_mbuf.h>
+ #include <sys/kpi_socket.h>
+ #include <sys/sockio.h>
++#include <sys/proc.h>
+ #include <net/if.h>
+ #include <net/if_types.h>
+ #include <net/ethernet.h>
+@@ -53,6 +54,7 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ #define CBCR_CLK_OFF            (1u << 31)
+ 
+ static uint32_t sagit_usb;
++static int ud_late_state;                       /* sagit_usb_at: 0 not asked for, 1 waits, 2 started, 3 left out */
+ /* GCC, DWC3, QUSB2 PHY, wrapper. A table in data, so the VM test can point it at plain memory. */
+ const char *sagit_usb_result = "SAGIT USB: not asked for (sagit_usb=0)";        /* printed again by sagit_cpuinfo.c */
+ uint32_t sagit_usb_pa[4] = { 0x00100000, 0x0a800000, 0x0c012000, 0x0a8f8800 };
+@@ -102,8 +104,9 @@ sweet_usb_probe(void)
+ 	static bool once;
+ 	(void)PE_parse_boot_argn("sagit_usb", &sagit_usb, sizeof(sagit_usb));
+ 	if (sagit_usb) {
+-		if (once) {
+-			return;
++		uint32_t at = 0;
++		if (once || (ud_late_state != 2 && PE_parse_boot_argn("sagit_usb_at", &at, sizeof(at)) && at)) {
++			return;                         /* sagit_usb_at: only ud_late_thread() starts it, not sweet_ufs.c */
+ 		}
+ 		once = true;
+ 		enabled = (int)sagit_usb;
+@@ -270,6 +273,7 @@ static struct {
+ 	enum { EP0_SETUP, EP0_DATA, EP0_WAIT_STATUS2, EP0_WAIT_STATUS3, EP0_STATUS } state;
+ 	bool        data_in;        /* data stage direction */
+ 	uint32_t    events;
++	bool        running;        /* the controller answers a PC */
+ 	bool        configured;
+ 	bool        halted;         /* failed endpoint stop, wait for a bus reset */
+ 	uint8_t     data_alt;       /* data interface alternate setting */
+@@ -1040,7 +1044,7 @@ ud_event(uint32_t ev)
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	uint32_t ticks = 0;
++	uint32_t ticks = 0, quiet = 0;
+ 	for (;;) {
+ 		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
+ 		if (count) {
+@@ -1054,12 +1058,16 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 				ud_event(ev);
+ 			}
+ 			dwc_wr(GEVNTCOUNT, count);
++			quiet = 0;
+ 		}
+ 		if (ud_halted() && ud.configured) { ud_unconfigure(); }
+ 		if ((++ticks % 30000) == 0) {
+ 			printf("SWEET USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
+ 		}
+-		ud_sleep_ms(1);
++		/* Looks every millisecond while the PC talks. After 2 s without a word, or without a PC, every 10 ms: 1000 wakeups a second for
++		 * nothing would cost battery. The first word then waits up to 10 ms; the hardware tells the PC to wait. */
++		if (quiet < 2000) { quiet++; }
++		ud_sleep_ms(quiet < 2000 ? 1 : 10);
+ 	}
+ }
+ 
+@@ -1206,6 +1214,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 		    usb_rd(qs, QSCRATCH_HS_PHY_CTRL), usb_rd(qs, QSCRATCH_SS_PHY_CTRL));
+ 	}
+ 
++	ud.running = true;
+ 	dwc_wr(DCTL, dwc_rd(DCTL) | DCTL_RUN_STOP);
+ 	for (i = 0; i < 500 && (dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
+ 		delay(1000);
+@@ -1220,4 +1229,67 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 		thread_deallocate(thread);
+ 	}
+ }
++
++/*
++ * Boot-arg sagit_usb_at=SECONDS: the USB part starts that long after launchd, on its own thread, and only if the crash guard agrees
++ * (sagit_try.h). iOS starts without waiting for it, and a phone that starts from its own storage can't get stuck on it.
++ */
++extern bool sagit_try_begin(unsigned part);     /* sagit_data.h */
++static uint32_t ud_late;                        /* seconds */
++
++static void
++ud_late_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	char name[MAXCOMLEN + 1];
++
++	do {
++		ud_sleep_ms(1000);
++		name[0] = 0;
++		proc_name(1, name, (int)sizeof(name));
++	} while (strcmp(name, "launchd") != 0);
++	ud_sleep_ms(ud_late * 1000);
++	if (!sagit_try_begin(6)) {                      /* SAGIT_TRY_USB */
++		ud_late_state = 3;
++	} else {
++		ud_late_state = 2;
++		sweet_usb_probe();
++	}
++	thread_terminate(current_thread());
++}
++
++void sagit_usb_init(void);
++void
++sagit_usb_init(void)
++{
++	thread_t thread;
++	uint32_t on = 0;
++
++	if (!PE_parse_boot_argn("sagit_usb", &on, sizeof(on)) || !on) {
++		return;
++	}
++	if (!PE_parse_boot_argn("sagit_usb_at", &ud_late, sizeof(ud_late)) || !ud_late) {
++		sweet_usb_probe();
++		return;
++	}
++	ud_late = MIN(ud_late, 600);
++	ud_late_state = 1;
++	if (kernel_thread_start(ud_late_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++/* For the diagnostics page: "USB on " (a PC has set it up), "USB ready " (no PC yet), "USB off " (no power after the start), "" (not asked for). */
++void sagit_usb_code(char *out, size_t size);
++void
++sagit_usb_code(char *out, size_t size)
++{
++	const char *w = "";
++
++	if (ud_late_state == 1) {
++		w = "USB waits ";
++	} else if (ud_late_state == 2) {
++		w = !ud.running ? "USB off " : ud.configured ? "USB on " : "USB ready ";
++	}
++	strlcpy(out, w, size);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 7f1f0c8..bdd8e59 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -797,11 +797,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		extern void sagit_wled_init(void), sagit_info_init(void);       // both off without their boot-args
+ 		sagit_wled_init();
+ 		sagit_info_init();
+-		uint32_t sagit_usb = 0;
+-		if (PE_parse_boot_argn("sagit_usb", &sagit_usb, sizeof(sagit_usb)) && sagit_usb) {
+-			extern void sweet_usb_probe(void);
+-			sweet_usb_probe();              // with any root: runs only once
+-		}
++		extern void sagit_usb_init(void);       // off without sagit_usb; with sagit_usb_at=SECONDS that long after launchd (bsd/dev/sweet_usb.c)
++		sagit_usb_init();
+ 		extern void sagit_power_init(void);     // the 10 s battery watch, off without its boot-arg (bsd/dev/sagit_power.c)
+ 		sagit_power_init();
+ 		extern void sagit_haptic_init(void);    // off without sagit_haptic=1 (bsd/dev/sagit_haptic.c)
+-- 
+2.53.0
+
