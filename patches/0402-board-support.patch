@@ -1,0 +1,28 @@
+From 0eb5853aeffdb7554f9576c9ab6bb06357da9ae9 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:33:06 +0100
+Subject: [PATCH] Flip: wait up to 100 ms for the first picture before the CPU
+ draws it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/SagitFlipPanel.h | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/SagitFlipPanel.h b/iokit/Kernel/arm/SagitFlipPanel.h
+index ed5f2d2..473e37b 100644
+--- a/iokit/Kernel/arm/SagitFlipPanel.h
++++ b/iokit/Kernel/arm/SagitFlipPanel.h
+@@ -221,7 +221,8 @@ flip_home_begin(void)
+ 	flip.homes++;
+ 	fast_strip_valid = false;
+ 	uint32_t seq = 0;
+-	for (unsigned t = 0; t < 40; t++) {
++	/* Up to six refreshes: a controller that needs its refresh setting written again takes the first change only after four. */
++	for (unsigned t = 0; t < 100; t++) {
+ 		IOLockLock(flip_lock);
+ 		flip.cpu = false;
+ 		flip.settle(flip_io, mach_absolute_time());
+-- 
+2.53.0
+
