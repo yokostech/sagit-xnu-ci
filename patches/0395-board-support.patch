@@ -1,0 +1,29 @@
+From 9c606f12087674d4ef8b73b3db057587f97f34aa Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:55:00 +0100
+Subject: [PATCH] A finished GPU picture counts even when its content is the
+ same
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 2f5facc..404842a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2148,6 +2148,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (rendered && !frame.gpu) { frame.why = "renderer retired"; }
+ 		if (!SagitContent::count || SagitContent::changed || !SagitContent::last) {
+ 			renderer_account(now, draw_ns, frame.gpu, frame.repeat);
++		} else if (frame.gpu) {
++			/* The same picture again, but the GPU finished it: that is what a new renderer has to show within three minutes. Without this a
++			 * renderer that starts anew on an unchanged (dark) screen lost the GPU for the rest of the boot (VM d7, "no shared GPU frame"). */
++			sagit_renderer_gpu_frame();
+ 		}
+ 	}
+ 	if (SagitPace::mode) {
+-- 
+2.53.0
+
