@@ -1,0 +1,26 @@
+From 84e2ecd7b02bc606639f7519a39225c713d44818 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:00:55 +0100
+Subject: [PATCH] SweetGPU: no MIN here
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/SweetGPU.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 4ece9c8..afdeea3 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -365,7 +365,7 @@ sagit_ahead_wait(uint32_t n, uint32_t ms)
+ 		uint64_t now = mach_absolute_time();
+ 		if (!sagit_renderer_live()) { return false; }
+ 		if (now >= end) { return false; }
+-		(void)assert_wait_deadline((event_t)&ahead.done, THREAD_UNINT, MIN(end, now + slice));
++		(void)assert_wait_deadline((event_t)&ahead.done, THREAD_UNINT, now + slice < end ? now + slice : end);
+ 		if (ahead.through(n)) {
+ 			clear_wait(current_thread(), THREAD_AWAKENED);
+ 			break;
+-- 
+2.53.0
+
