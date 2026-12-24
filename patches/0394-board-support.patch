@@ -1,0 +1,110 @@
+From 663442971004cb75746aca0d2caeedf86b7e1e95 Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:51:43 +0100
+Subject: [PATCH] Shorter waits for storage commands and a name for a refused
+ GPU submission
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sweet_ufs.c           | 12 ++++++++++--
+ bsd/dev/sweet_usb.c           |  1 +
+ iokit/Kernel/arm/SweetGPU.cpp | 19 +++++++++++++++++++
+ 3 files changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 64cbaad..2a4a384 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -98,6 +98,11 @@ extern void sweet_usb_probe(void);
+ #define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
+ #define CMD_SPIN_NS     (50ull * NSEC_PER_USEC)
+ #define CMD_SLEEP_NS    (200ull * NSEC_PER_USEC)
++/* The phone's photos of December show 306 to 351 us for an average read of 50 KB: 50 us of looking, then one whole sleep of 200 us, however
++ * early the chip was done. Until CMD_SHORT_NS after the start the sleeps are short; a command that takes longer (flush, erase, 1 MiB) gets
++ * the long ones as before. */
++#define CMD_STEP_NS     (30ull * NSEC_PER_USEC)
++#define CMD_SHORT_NS    (600ull * NSEC_PER_USEC)
+ 
+ struct utrd {
+ 	uint32_t dw0, dw1, dw2, dw3;
+@@ -316,8 +321,11 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	deadline += mach_absolute_time();
+ 	bool sleepable = su.wait && su.ready && ml_get_interrupts_enabled() &&
+ 	    !ml_at_interrupt_context() && get_preemption_level() == 0;
+-	uint64_t spin_until = 0, sleep_interval = 0;
++	uint64_t spin_until = 0, short_until = 0, step = 0, sleep_interval = 0;
+ 	if (sleepable) {
++		nanoseconds_to_absolutetime(CMD_STEP_NS, &step);
++		nanoseconds_to_absolutetime(CMD_SHORT_NS, &short_until);
++		short_until += mach_absolute_time();
+ 		nanoseconds_to_absolutetime(CMD_SPIN_NS, &spin_until);
+ 		spin_until += mach_absolute_time();
+ 		nanoseconds_to_absolutetime(CMD_SLEEP_NS, &sleep_interval);
+@@ -330,7 +338,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 			return ETIMEDOUT;
+ 		}
+ 		if (sleepable && now >= spin_until) {
+-			uint64_t wake = now + MIN(sleep_interval, deadline - now);
++			uint64_t wake = now + MIN(now < short_until ? step : sleep_interval, deadline - now);
+ 			/* Keep the mutex: slot 0 and the bounce buffer are still owned. */
+ 			if (assert_wait_deadline_with_leeway((event_t)&su.wait, THREAD_UNINT,
+ 			    TIMEOUT_URGENCY_SYS_CRITICAL, wake, 0) == THREAD_WAITING) {
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index b11456f..c4f7a8b 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -24,6 +24,7 @@
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
++#include <mach/thread_act.h>
+ #include <machine/machine_routines.h>
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index 18e8407..a7bc0b5 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -931,6 +931,23 @@ SweetGPUUserClient::faultRow(const struct sweet_gpu_ib *ib, uint32_t nib, const
+ 	}
+ }
+ 
++/* Why a submission was not taken, the first eight times: the renderer ends after one, and its own message has only the number. */
++static void
++submission_refused(const char *why, uint32_t which, uint32_t of, const SweetSurface *s)
++{
++	static uint32_t said;
++	if (__atomic_fetch_add(&said, 1u, __ATOMIC_RELAXED) >= 8) {
++		return;
++	}
++	char line[96];
++	int n = snprintf(line, sizeof(line), "sagit GLES: refused: %s, %u (%u)", why, which, of);
++	if (s != NULL && n > 0 && (size_t)n < sizeof(line)) {
++		snprintf(line + n, sizeof(line) - n, " %ux%u/%u", s->width, s->height, s->bytesPerRow);
++	}
++	printf("%s\n", line);
++	sagit_gles_note(line, strlen(line));
++}
++
+ /* Lock held. in: struct sweet_gpu_submit, ibs, handles. */
+ IOReturn
+ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut, struct sagit_s13_sample *s13)
+@@ -963,6 +980,7 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut, struct
+ 				    ib[j].iova - b->iova <= b->size - bytes;
+ 			}
+ 			if (!found) {
++				submission_refused("no listed buffer holds the commands", j, h.nr_ibs, NULL);
+ 				if (s13) { s13->val += sagit_s13_ns(tstage, sagit_s13_now()); }
+ 				return kIOReturnBadArgument;
+ 			}
+@@ -976,6 +994,7 @@ SweetGPUUserClient::submit(const void *in, size_t len, uint64_t *seqOut, struct
+ 	for (uint32_t i = 0; i < h.nr_bos; i++) {
+ 		struct sweet_gpu_bo *b = bo(fRenderer ? handles[i] & 0x7fffffffu : handles[i]);
+ 		if (b == NULL || (fRenderer && (handles[i] >> 31) && b->surface && b->surface->readOnly)) {
++			submission_refused(b == NULL ? "a buffer that does not exist" : "read-only pages listed for writing", handles[i] & 0x7fffffffu, h.nr_bos, b ? b->surface : NULL);
+ 			if (s13) { s13->val += sagit_s13_ns(tstage, sagit_s13_now()); }
+ 			return kIOReturnBadArgument;
+ 		}
+-- 
+2.53.0
+
