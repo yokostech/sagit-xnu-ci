@@ -1,0 +1,91 @@
+From 20a4e5e165b51cf2c813048f2d26c44be432a6dd Mon Sep 17 00:00:00 2001
+From: Sagit Kernel <sagit@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 06:14:18 +0100
+Subject: [PATCH] Wi-Fi: record who tears down a join and why the driver
+ rejoins; build tag fl0399
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bsd/dev/sagit_status.h  |  2 +-
+ bsd/dev/sailfish_wlan.c | 10 ++++++++++
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sagit_status.h b/bsd/dev/sagit_status.h
+index 7636ecb..6761c20 100644
+--- a/bsd/dev/sagit_status.h
++++ b/bsd/dev/sagit_status.h
+@@ -5,7 +5,7 @@
+ 
+ #define SAGIT_STATUS_ROWS 2
+ /* Owner, 2026-12-16: which build is running, on the boot console and the strip. */
+-#define SAGIT_BUILD_TAG "fl0398"
++#define SAGIT_BUILD_TAG "fl0399"
+ #define SAGIT_STATUS_COLS 88    /* 1080 / 12, minus one cell of margin each side */
+ 
+ struct sagit_status_in {
+diff --git a/bsd/dev/sailfish_wlan.c b/bsd/dev/sailfish_wlan.c
+index 710a892..8853b51 100644
+--- a/bsd/dev/sailfish_wlan.c
++++ b/bsd/dev/sailfish_wlan.c
+@@ -2945,6 +2945,7 @@ wl_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
+ 			memcpy(&kc, a + 64, 4);
+ 			printf("SAILFISH 80211: join: name of %u bytes, %s BSSID, key of %u bytes, cipher %u\n", sl,
+ 			    (a[48] | a[49] | a[50] | a[51] | a[52] | a[53]) ? "a given" : "any", kl, kc);
++			WL_SAY("wifid request: join (%u-byte name, key %u, cipher %u)", sl, kl, kc);
+ 			err = EINVAL;
+ 			if (sl && sl <= 32 && ((kc == 10 && kl >= 8 && kl <= 63) || (kc == 6 && kl == 32)) && wl_ready) {
+ 				lck_mtx_lock(wl_ifq_lock);
+@@ -2965,6 +2966,7 @@ wl_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
+ 			break;
+ 		}
+ 		case A80211_DISASSOCIATE:
++			WL_SAY("wifid request: disassociate");
+ 			lck_mtx_lock(wl_ifq_lock);
+ 			wl_req.leave = true;
+ 			lck_mtx_unlock(wl_ifq_lock);
+@@ -2976,6 +2978,7 @@ wl_a80211(int set, uint32_t type, int32_t *val, user_addr_t data, uint32_t *len)
+ 				err = err ? err : EINVAL;
+ 				break;
+ 			}
++			WL_SAY("wifid request: power %s", w[2] ? "on" : "off");
+ 			lck_mtx_lock(wl_ifq_lock);
+ 			wl_req.power_set = true;
+ 			wl_req.power_on = w[2] != 0;
+@@ -3243,6 +3246,7 @@ static void
+ wl_rejoin(const char *why)
+ {
+ 	printf("SAILFISH WLAN: connection lost (%s), rejoining\n", why);
++	WL_SAY("connection lost (%s), rejoining", why);
+ 	if (wl_net_up) {
+ 		wl_link_changed(false, true);
+ 	}
+@@ -3526,6 +3530,9 @@ wl_leave(void)
+ 		bzero(&wl_fw, sizeof(wl_fw));
+ 		return;
+ 	}
++	if (wl_fw.up || wl_fw.peer || wl_fw.vdev) {
++		WL_SAY("leave: up=%u peer=%u vdev=%u", wl_fw.up ? 1u : 0u, wl_fw.peer ? 1u : 0u, wl_fw.vdev ? 1u : 0u);
++	}
+ 	if (wl_fw.up) {
+ 		static uint8_t f[32];
+ 		uint8_t now[6];
+@@ -3829,6 +3836,8 @@ wl_requests(void)
+ 	q = wl_req;
+ 	bzero(&wl_req, sizeof(wl_req));
+ 	lck_mtx_unlock(wl_ifq_lock);
++	WL_SAY("taken: join=%u leave=%u power_set=%u on=%u net_up=%u", q.join ? 1u : 0u, q.leave ? 1u : 0u,
++	    q.power_set ? 1u : 0u, q.power_on ? 1u : 0u, wl_net_up ? 1u : 0u);
+ 	if (q.power_set && q.power_on != wl_power) {
+ 		/* ponytail: the radio stays powered; off only leaves and refuses scans and joins */
+ 		wl_power = q.power_on;
+@@ -3841,6 +3850,7 @@ wl_requests(void)
+ 	}
+ 	if ((q.leave || q.join) && wl_net_up) {
+ 		printf("SAILFISH WLAN: leaving \"%s\" (asked by wifid)\n", wl_ssid);
++		WL_SAY("teardown of joined link: join=%u leave=%u", q.join ? 1u : 0u, q.leave ? 1u : 0u);
+ 		wl_link_changed(false, false);
+ 		wl_leave();
+ 	}
+-- 
+2.53.0
+
